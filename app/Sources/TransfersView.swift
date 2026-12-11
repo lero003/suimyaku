@@ -42,6 +42,34 @@ struct TransfersView: View {
   }
 
   var body: some View {
+    transferDialogs
+      .onChange(of: filteredJobs.map(\.id)) { _, visibleIDs in
+        if let id = commands.selectedJobID, !visibleIDs.contains(id) {
+          commands.selectedJobID = nil
+        }
+      }
+      .onChange(of: commands.requestFocusSearchCount) {
+        if !queue.jobs.isEmpty { searchFocused = true }
+      }
+      .onChange(of: commands.requestDeleteCount) {
+        if let job = selectedJob, !queue.isRunning(job.id) {
+          deletionTarget = job
+        }
+      }
+      .onChange(of: commands.requestConfigureSelectedCount) {
+        if let job = selectedJob, !queue.isRunning(job.id), job.magnet == nil, !job.published {
+          configure(job)
+        }
+      }
+      .onChange(of: commands.requestBandwidthSelectedCount) {
+        if let job = selectedJob, !job.published {
+          bandwidth = job
+        }
+      }
+      .task(id: queue.usageRevision) { await monitorStagingUsage() }
+  }
+
+  private var transferLayout: some View {
     VStack(spacing: 0) {
       if !queue.jobs.isEmpty {
         filterBar
@@ -70,141 +98,141 @@ struct TransfersView: View {
       commands.selectedJobID = nil
       deletionTarget = nil
     }
-    .inspector(isPresented: $commands.showInspector) {
-      TransferInspectorView(
-        queue: queue,
-        job: selectedJob,
-        metadata: detailMetadata,
-        metadataError: metadataError,
-        tab: $commands.inspectorTab,
-        comparingHash: $comparingHash,
-        onConfigure: configure,
-        onOpenBandwidth: { bandwidth = $0 }
+  }
+
+  private var inspectorLayout: some View {
+    transferLayout
+      .inspector(isPresented: $commands.showInspector) {
+        TransferInspectorView(
+          queue: queue,
+          job: selectedJob,
+          metadata: detailMetadata,
+          metadataError: metadataError,
+          tab: $commands.inspectorTab,
+          comparingHash: $comparingHash,
+          onConfigure: configure,
+          onOpenBandwidth: { bandwidth = $0 }
+        )
+      }
+      .task(id: inspectorJobID) { await loadInspectorMetadata() }
+  }
+
+  private var inspectorJobID: UUID? {
+    commands.showInspector && selectedJob?.magnet == nil ? commands.selectedJobID : nil
+  }
+
+  private func loadInspectorMetadata() async {
+    detailMetadata = nil
+    metadataError = nil
+    comparingHash = ""
+    guard commands.showInspector, let id = commands.selectedJobID, queue.job(id)?.magnet == nil
+    else { return }
+    let url = queue.inputURL(id)
+    do {
+      let parsed = try await BlockingIO.run { check in
+        let data = try readBoundedFile(url, limit: TorrentMetadata.maxBytes)
+        try check()
+        return try TorrentMetadata(data)
+      }
+      guard !Task.isCancelled else { return }
+      if parsed.hash == selectedJob?.hash {
+        detailMetadata = parsed
+      } else {
+        metadataError = "保存されたメタデータのInfoHashが一致しません。"
+      }
+    } catch {
+      if !Task.isCancelled { metadataError = error.localizedDescription }
+    }
+  }
+
+  private var importControls: some View {
+    inspectorLayout
+      .fileImporter(
+        isPresented: $commands.showTorrentPicker,
+        allowedContentTypes: [UTType(filenameExtension: "torrent") ?? .data],
+        allowsMultipleSelection: true
+      ) { result in
+        switch result {
+        case .success(let urls): openURLs(urls)
+        case .failure(let error):
+          if (error as NSError).code != NSUserCancelledError { queue.notice = error.localizedDescription }
+        }
+      }
+      .onOpenURL { url in
+        queue.load()
+        openURLs([url])
+      }
+      .dropDestination(
+        for: URL.self,
+        action: { (urls: [URL], _: CGPoint) -> Bool in
+          openURLs(urls)
+          return !urls.isEmpty
+        },
+        isTargeted: { targeted in
+          withAnimation(.easeOut(duration: 0.15)) { dropTargeted = targeted }
+        }
       )
-    }
-    .task(
-      id: commands.showInspector && selectedJob?.magnet == nil ? commands.selectedJobID : nil
-    ) {
-      detailMetadata = nil
-      metadataError = nil
-      comparingHash = ""
-      guard commands.showInspector, let id = commands.selectedJobID, queue.job(id)?.magnet == nil
-      else { return }
-      let url = queue.inputURL(id)
-      do {
-        let parsed = try await BlockingIO.run { check in
-          let data = try readBoundedFile(url, limit: TorrentMetadata.maxBytes)
-          try check()
-          return try TorrentMetadata(data)
+  }
+
+  private var transferSheets: some View {
+    importControls
+      .sheet(item: $bandwidth) { job in
+        JobBandwidthSheet(queue: queue, job: job)
+      }
+      .sheet(item: $setup) { item in
+        if let job = queue.job(item.id) {
+          FileSelectionSheet(queue: queue, job: job, metadata: item.metadata)
         }
-        guard !Task.isCancelled else { return }
-        if parsed.hash == selectedJob?.hash {
-          detailMetadata = parsed
+      }
+      .sheet(isPresented: $commands.showMagnetSheet) {
+        MagnetSheet(magnet: $commands.magnetInput, publicDiscovery: $commands.publicMagnet) {
+          raw, isPublic in
+          addMagnet(raw, publicDiscovery: isPublic)
+        }
+      }
+  }
+
+  private var transferDialogs: some View {
+    transferSheets
+      .confirmationDialog("ジョブの削除", isPresented: Binding(
+        get: { deletionTarget != nil }, set: { if !$0 { deletionTarget = nil } }
+      ), presenting: deletionTarget) { job in
+        if job.stagingCleared == true {
+          Button("一覧から削除", role: .destructive) { remove(job.id, staging: false) }
         } else {
-          metadataError = "保存されたメタデータのInfoHashが一致しません。"
+          Button("一覧から削除") { remove(job.id, staging: false) }
+          Button("一覧とStagingのデータを削除", role: .destructive) { remove(job.id, staging: true) }
         }
-      } catch {
-        if !Task.isCancelled { metadataError = error.localizedDescription }
+      } message: { job in
+        if job.stagingCleared == true {
+          Text("「\(job.title)」の一覧の記録を削除します。保存先のファイルは残ります。")
+        } else {
+          Text("「\(job.title)」を削除します。書き出したファイルは保存先に残ります。")
+        }
       }
-    }
-    .fileImporter(
-      isPresented: $commands.showTorrentPicker,
-      allowedContentTypes: [UTType(filenameExtension: "torrent") ?? .data],
-      allowsMultipleSelection: true
-    ) { result in
-      switch result {
-      case .success(let urls): openURLs(urls)
-      case .failure(let error):
-        if (error as NSError).code != NSUserCancelledError { queue.notice = error.localizedDescription }
+      .alert(
+        "Suimyaku",
+        isPresented: Binding(get: { queue.notice != nil }, set: { if !$0 { queue.notice = nil } })
+      ) {
+        Button("閉じる") {}
+      } message: {
+        Text(queue.notice ?? "")
       }
+  }
+
+  private func monitorStagingUsage() async {
+    commands.openMainWindow = {
+      NSApp.activate(ignoringOtherApps: true)
+      openWindow(id: "main")
     }
-    .onOpenURL { url in
-      queue.load()
-      openURLs([url])
-    }
-    .dropDestination(for: URL.self) { urls, _ in
-      openURLs(urls)
-      return !urls.isEmpty
-    } isTargeted: { targeted in
-      withAnimation(.easeOut(duration: 0.15)) {
-        dropTargeted = targeted
-      }
-    }
-    .sheet(item: $bandwidth) { job in
-      JobBandwidthSheet(queue: queue, job: job)
-    }
-    .sheet(item: $setup) { item in
-      if let job = queue.job(item.id) {
-        FileSelectionSheet(queue: queue, job: job, metadata: item.metadata)
-      }
-    }
-    .sheet(isPresented: $commands.showMagnetSheet) {
-      MagnetSheet(magnet: $commands.magnetInput, publicDiscovery: $commands.publicMagnet) {
-        raw, isPublic in
-        addMagnet(raw, publicDiscovery: isPublic)
-      }
-    }
-    .confirmationDialog("ジョブの削除", isPresented: Binding(
-      get: { deletionTarget != nil }, set: { if !$0 { deletionTarget = nil } }
-    ), presenting: deletionTarget) { job in
-      if job.stagingCleared == true {
-        Button("一覧から削除", role: .destructive) { remove(job.id, staging: false) }
-      } else {
-        Button("一覧から削除") { remove(job.id, staging: false) }
-        Button("一覧とStagingのデータを削除", role: .destructive) { remove(job.id, staging: true) }
-      }
-    } message: { job in
-      if job.stagingCleared == true {
-        Text("「\(job.title)」の一覧の記録を削除します。保存先のファイルは残ります。")
-      } else {
-        Text("「\(job.title)」を削除します。書き出したファイルは保存先に残ります。")
-      }
-    }
-    .alert(
-      "Suimyaku",
-      isPresented: Binding(get: { queue.notice != nil }, set: { if !$0 { queue.notice = nil } })
-    ) {
-      Button("閉じる") {}
-    } message: {
-      Text(queue.notice ?? "")
-    }
-    .onChange(of: filteredJobs.map(\.id)) { _, visibleIDs in
-      if let id = commands.selectedJobID, !visibleIDs.contains(id) {
-        commands.selectedJobID = nil
-      }
-    }
-    .onChange(of: commands.requestFocusSearchCount) {
-      if !queue.jobs.isEmpty { searchFocused = true }
-    }
-    .onChange(of: commands.requestDeleteCount) {
-      if let job = selectedJob, !queue.isRunning(job.id) {
-        deletionTarget = job
-      }
-    }
-    .onChange(of: commands.requestConfigureSelectedCount) {
-      if let job = selectedJob, !queue.isRunning(job.id), job.magnet == nil, !job.published {
-        configure(job)
-      }
-    }
-    .onChange(of: commands.requestBandwidthSelectedCount) {
-      if let job = selectedJob, !job.published {
-        bandwidth = job
-      }
-    }
-    .task(id: queue.usageRevision) {
-      commands.openMainWindow = {
-        NSApp.activate(ignoringOtherApps: true)
-        openWindow(id: "main")
-      }
-      queue.load()
-      do {
-        repeat {
-          stagingBytes = try await BlockingIO.run { check in try Self.usage(check: check) }
-          guard queue.hasWorkers else { return }
-          try await Task.sleep(for: .seconds(60))
-        } while !Task.isCancelled
-      } catch { return }
-    }
+    queue.load()
+    do {
+      repeat {
+        stagingBytes = try await BlockingIO.run { check in try Self.usage(check: check) }
+        guard queue.hasWorkers else { return }
+        try await Task.sleep(for: .seconds(60))
+      } while !Task.isCancelled
+    } catch { return }
   }
 
   private var filterBar: some View {
