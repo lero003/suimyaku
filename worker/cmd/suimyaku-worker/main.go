@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+
 	"os"
 	"path/filepath"
 	"regexp"
@@ -64,8 +65,12 @@ func run(stdin io.Reader, stdout io.Writer, staging string) error {
 }
 
 func main() {
-	if run(os.Stdin, os.Stdout, ".") != nil {
-		// Do not echo input, paths, or native error strings to diagnostics.
-		os.Exit(1)
+	if len(os.Args) == 2 && os.Args[1] == "--stdio-probe" {
+		if run(os.Stdin, os.Stdout, ".") == nil {
+			return
+		}
+	} else if len(os.Args) == 1 && session() == nil {
+		return
 	}
+	os.Exit(1)
 }

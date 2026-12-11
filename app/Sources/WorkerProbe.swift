@@ -1,76 +1,77 @@
+import AppKit
+import CryptoKit
 import Darwin
 import Foundation
 
-enum ProbeFailure: Error {
-    case timeout, workerFailed, invalidReply, invalidMarker
-}
-
 struct WorkerProbe {
-    private struct Request: Encodable {
-        let version = 1
-        let op = "probe"
-        let jobID: String
-    }
-
-    private struct Reply: Decodable {
-        let version: Int
-        let result: String
-        let jobID: String
-    }
-
-    static func run() throws {
+    static func run(canaryID: UUID? = nil) async throws {
         let files = FileManager.default
-        let staging = files.temporaryDirectory.appendingPathComponent("suimyaku-\(UUID().uuidString)")
-        try files.createDirectory(at: staging, withIntermediateDirectories: false,
-                                  attributes: [.posixPermissions: 0o700])
+        let id = (canaryID ?? UUID()).uuidString.lowercased()
+        let home = URL(fileURLWithPath: String(cString: getpwuid(getuid()).pointee.pw_dir))
+        let shared = home.appendingPathComponent("Library/SuimyakuStaging")
+        let staging = shared.appendingPathComponent(id)
+        let support = try files.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                    appropriateFor: nil, create: true).appendingPathComponent("Suimyaku")
+        let privateDir = support.appendingPathComponent(id)
+        for base in [shared, support] {
+            try files.createDirectory(at: base, withIntermediateDirectories: true,
+                                      attributes: [.posixPermissions: 0o700])
+        }
+        // Exclusive creation also rejects a pre-existing session or a symlink.
+        guard mkdir(staging.path, 0o700) == 0 else { throw ProbeError.staging }
         defer { try? files.removeItem(at: staging) }
-
-        let jobID = UUID().uuidString.lowercased()
-        let input = Pipe()
-        let output = Pipe()
-        let worker = Process()
-        worker.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/suimyaku-worker")
-        worker.currentDirectoryURL = staging
-        worker.environment = [:]
-        worker.standardInput = input
-        worker.standardOutput = output
-        worker.standardError = FileHandle.nullDevice
-
-        // One small request fits in the pipe before launch. Closing it also delivers EOF.
-        var frame = try JSONEncoder().encode(Request(jobID: jobID))
-        frame.append(0x0A)
-        try input.fileHandleForWriting.write(contentsOf: frame)
-        try input.fileHandleForWriting.close()
-
-        let exited = DispatchSemaphore(value: 0)
-        worker.terminationHandler = { _ in exited.signal() }
-        try worker.run()
-        if exited.wait(timeout: .now() + 5) == .timedOut {
-            if worker.isRunning { worker.terminate() }
-            if exited.wait(timeout: .now() + 1) == .timedOut, worker.isRunning {
-                kill(worker.processIdentifier, SIGKILL)
-            }
-            worker.waitUntilExit()
-            throw ProbeFailure.timeout
+        guard mkdir(privateDir.path, 0o700) == 0 else { throw ProbeError.setup }
+        defer { try? files.removeItem(at: privateDir) }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        config.createsNewApplicationInstance = true
+        config.addsToRecentItems = false
+        config.promptsUserIfNeeded = false
+        let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/SuimyakuWorker.app")
+        let worker = try await NSWorkspace.shared.openApplication(at: helper, configuration: config)
+        let pid = worker.processIdentifier
+        guard pid > 1 else { throw ProbeError.launch }
+        func hasExited() -> Bool { kill(pid, 0) == -1 && errno == ESRCH }
+        defer { if !hasExited() { _ = worker.terminate() } }
+        let path = shared.appendingPathComponent("ipc-\(worker.processIdentifier)").path
+        let socket = try ProbeSocket(path: path)
+        defer { unlink(path) }
+        try socket.acceptWorker(pid: worker.processIdentifier)
+        try socket.request("transfer", id: id, expected: "staged")
+        try clone(staging: staging, privateDir: privateDir)
+        try socket.request(canaryID == nil ? "verifyIsolation" : "verifyCanaries", id: id, expected: "isolated")
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !hasExited(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
         }
-        guard worker.terminationReason == .exit, worker.terminationStatus == 0 else {
-            throw ProbeFailure.workerFailed
-        }
+        guard hasExited() else { throw ProbeError.shutdown }
+    }
 
-        let data = try output.fileHandleForReading.read(upToCount: 4097) ?? Data()
-        guard data.count <= 4096, data.last == 0x0A, !data.dropLast().contains(0x0A),
-              let reply = try? JSONDecoder().decode(Reply.self, from: data),
-              reply.version == 1, reply.result == "staged", reply.jobID == jobID else {
-            throw ProbeFailure.invalidReply
-        }
-
-        // Only the built-in fixture is used in this development probe.
-        let marker = staging.appendingPathComponent(jobID).appendingPathComponent("probe.txt")
-        let handle = try FileHandle(forReadingFrom: marker)
-        defer { try? handle.close() }
-        let expected = Data("suimyaku staging probe\n".utf8)
-        guard try handle.read(upToCount: expected.count + 1) == expected else {
-            throw ProbeFailure.invalidMarker
+    private static func clone(staging: URL, privateDir: URL) throws {
+        let directory = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        let root = open(staging.path, directory)
+        guard root >= 0 else { throw ProbeError.clone }
+        defer { close(root) }
+        let received = openat(root, "received", directory)
+        guard received >= 0 else { throw ProbeError.clone }
+        defer { close(received) }
+        let source = openat(received, "suimyaku.txt", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard source >= 0 else { throw ProbeError.clone }
+        defer { close(source) }
+        var st = stat()
+        guard fstat(source, &st) == 0, st.st_mode & S_IFMT == S_IFREG,
+              st.st_nlink == 1, st.st_size == 106496 else { throw ProbeError.content }
+        let dest = open(privateDir.path, directory)
+        guard dest >= 0 else { throw ProbeError.clone }
+        defer { close(dest) }
+        guard fclonefileat(source, dest, "verified.txt", 0) == 0,
+              fchmodat(dest, "verified.txt", 0o600, 0) == 0 else { throw ProbeError.clone }
+        let file = try FileHandle(forReadingFrom: privateDir.appendingPathComponent("verified.txt"))
+        defer { try? file.close() }
+        let bytes = try file.read(upToCount: 106497) ?? Data()
+        let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        guard hash == "0950de5de0d636aa5e7f02c9d26b492107e3d6d429c3a486ed99814f1a3ef151" else {
+            throw ProbeError.content
         }
     }
 }

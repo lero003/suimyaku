@@ -1,22 +1,33 @@
 GO ?= go
 APP := .build/Suimyaku.app
 CONTENTS := $(APP)/Contents
-WORKER := $(CONTENTS)/Helpers/suimyaku-worker
+HELPER := $(CONTENTS)/Helpers/SuimyakuWorker.app
+LAUNCHER := $(HELPER)/Contents/MacOS/WorkerLauncher
+WORKER := $(HELPER)/Contents/Helpers/suimyaku-worker
 MAIN := $(CONTENTS)/MacOS/Suimyaku
 SWIFT := $(wildcard app/Sources/*.swift)
 GO_SRC := $(wildcard worker/cmd/suimyaku-worker/*.go)
 export CGO_ENABLED := 0
-
 .PHONY: build test smoke check run
-build: $(CONTENTS)/Info.plist $(WORKER) $(MAIN)
+build: .build/signed
 
-$(CONTENTS)/Info.plist: app/Info.plist
-	mkdir -p "$(@D)"
-	cp "$<" "$@"
+.build/signed: $(MAIN) $(WORKER) $(LAUNCHER) app/Config/Inherit.entitlements app/Config/Main.entitlements app/Config/Worker.entitlements app/Config/WorkerInfo.plist app/Info.plist
+	rm -f "$(CONTENTS)/Helpers/suimyaku-worker" "$(HELPER)/Contents/MacOS/suimyaku-worker"
+	cp app/Config/WorkerInfo.plist "$(HELPER)/Contents/Info.plist"
+	cp app/Info.plist "$(CONTENTS)/Info.plist"
+	codesign --force --sign - --options runtime --entitlements app/Config/Inherit.entitlements "$(WORKER)"
+	codesign --force --sign - --options runtime --entitlements app/Config/Worker.entitlements "$(HELPER)"
+	codesign --force --sign - --options runtime --entitlements app/Config/Main.entitlements "$(APP)"
+	codesign --verify --deep --strict "$(APP)"
+	touch $@
 
-$(WORKER): $(GO_SRC) worker/go.mod
+$(WORKER): $(GO_SRC) worker/go.mod worker/go.sum
 	mkdir -p "$(@D)"
 	cd worker && $(GO) build -trimpath -tags nowebtorrent -o "$(abspath $@)" ./cmd/suimyaku-worker
+
+$(LAUNCHER): worker/launcher/main.swift
+	mkdir -p "$(@D)"
+	xcrun swiftc -target $$(uname -m)-apple-macos14.0 "$<" -o "$@"
 
 $(MAIN): $(SWIFT)
 	mkdir -p "$(@D)"
@@ -26,7 +37,7 @@ test:
 	cd worker && $(GO) test -tags nowebtorrent ./...
 
 smoke: build
-	"$(MAIN)" --check-worker
+	scripts/check-poc.sh "$(MAIN)"
 
 check: test smoke
 
