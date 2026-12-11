@@ -61,7 +61,13 @@ final class ProbeSocket {
     func request(_ op: String, id: String, expected: String) throws {
         struct Request: Encodable { let version = 1; let jobID, op: String }
         struct Reply: Decodable { let version, peerBytes: Int; let jobID, result: String }
-        var frame = try JSONEncoder().encode(Request(jobID: id, op: op))
+        let response: Reply = try exchange(Request(jobID: id, op: op))
+        guard response.version == 1, response.jobID == id, response.result == expected,
+              response.peerBytes == 106496 else { throw ProbeError.reply }
+    }
+
+    func exchange<Q: Encodable, R: Decodable>(_ request: Q) throws -> R {
+        var frame = try JSONEncoder().encode(request)
         frame.append(10)
         guard frame.withUnsafeBytes({ send(connection, $0.baseAddress, $0.count, 0) }) == frame.count else {
             throw ProbeError.writing
@@ -73,10 +79,7 @@ final class ProbeSocket {
             var byte: UInt8 = 0
             guard read(connection, &byte, 1) == 1 else { throw ProbeError.reading }
             if byte == 10 {
-                let response = try JSONDecoder().decode(Reply.self, from: reply)
-                guard response.version == 1, response.jobID == id, response.result == expected,
-                      response.peerBytes == 106496 else { throw ProbeError.reply }
-                return
+                return try JSONDecoder().decode(R.self, from: reply)
             }
             reply.append(byte)
         }

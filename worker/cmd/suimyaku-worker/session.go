@@ -68,7 +68,7 @@ func session() error {
 	if !sameUser(conn.(*net.UnixConn)) {
 		return errProtocol
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	conn.SetDeadline(time.Now().Add(60 * time.Second))
 	ops := make(chan request)
@@ -92,6 +92,10 @@ func session() error {
 	case first = <-ops:
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+	if first.Op == "download" {
+		conn.SetDeadline(time.Time{})
+		return downloadSession(ctx, first.JobID, filepath.Join(shared, first.JobID), ops, conn)
 	}
 	if first.Op != "transfer" {
 		return errProtocol

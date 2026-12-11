@@ -1,0 +1,178 @@
+import CryptoKit
+import Darwin
+import Foundation
+
+struct TransferError: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+func hex<D: Sequence>(_ bytes: D) -> String where D.Element == UInt8 {
+    bytes.map { String(format: "%02x", $0) }.joined()
+}
+
+struct TorrentFile: Identifiable, Sendable {
+    let id: Int
+    let components: [String]
+    let offset: Int64
+    let length: Int64
+    let padding: Bool
+    var path: String { components.joined(separator: "/") }
+    var storageName: String { hex(SHA256.hash(data: Data(path.utf8))) }
+}
+
+// String payloads remain ranges into the bounded input, including the original
+// info dictionary. Re-encoding that dictionary would change some infohashes.
+private struct BValue {
+    let range: Range<Int>
+    var bytes: Range<Int>?
+    var integer: Int64?
+    var list: [BValue]?
+    var fields: [Data: BValue]?
+    subscript(_ key: String) -> BValue? { fields?[Data(key.utf8)] }
+}
+
+private struct BDecoder {
+    let data: Data
+    var offset = 0
+    var nodes = 0
+    let invalid = TransferError("Torrentの構造またはサイズが不正です。")
+
+    mutating func value(depth: Int = 0) throws -> BValue {
+        nodes += 1
+        guard nodes <= 1_000_000, depth <= 64, offset < data.count else { throw invalid }
+        let start = offset
+        let tag = data[offset]
+        if tag >= 48 && tag <= 57 {
+            let n = try number(ending: 58)
+            guard n >= 0, n <= data.count - offset else { throw invalid }
+            let bytes = offset..<(offset + Int(n))
+            offset = bytes.upperBound
+            return BValue(range: start..<offset, bytes: bytes)
+        }
+        offset += 1
+        if tag == 105 {
+            let n = try number(ending: 101)
+            return BValue(range: start..<offset, integer: n)
+        }
+        guard tag == 100 || tag == 108 else { throw invalid }
+        var list: [BValue] = []
+        var fields: [Data: BValue] = [:]
+        while offset < data.count, data[offset] != 101 {
+            let item = try value(depth: depth + 1)
+            if tag == 108 { list.append(item); continue }
+            guard let bytes = item.bytes, bytes.count <= 4096 else { throw invalid }
+            let key = data.subdata(in: bytes)
+            guard fields[key] == nil else { throw invalid }
+            fields[key] = try value(depth: depth + 1)
+        }
+        guard offset < data.count else { throw invalid }
+        offset += 1
+        return BValue(range: start..<offset, list: tag == 108 ? list : nil, fields: tag == 100 ? fields : nil)
+    }
+
+    mutating func number(ending: UInt8) throws -> Int64 {
+        let start = offset
+        while offset < data.count && data[offset] != ending {
+            guard offset - start < 20 else { throw invalid }
+            offset += 1
+        }
+        guard offset < data.count, let value = Int64(String(decoding: data[start..<offset], as: UTF8.self)),
+              data[start..<offset].elementsEqual(String(value).utf8) else { throw invalid }
+        offset += 1
+        return value
+    }
+}
+
+struct TorrentMetadata: Sendable {
+    static let maxBytes = 32 * 1024 * 1024
+    let name: String
+    let hash: String
+    let pieceLength: Int64
+    let hashes: Data
+    let files: [TorrentFile]
+    let size: Int64
+    let isPrivate: Bool
+    let multi: Bool
+    let trackers: [[String]]
+    let rawInfo: Data
+
+    init(_ data: Data) throws {
+        let invalid = TransferError("対応するv1またはhybridのTorrentではありません。")
+        guard data.count <= Self.maxBytes else { throw TransferError("メタデータが32 MiBを超えています。") }
+        var decoder = BDecoder(data: data)
+        let root = try decoder.value()
+        guard decoder.offset == data.count, let info = root["info"],
+              let piece = info["piece length"]?.integer, piece > 0, piece <= 64 * 1024 * 1024,
+              let pieces = info["pieces"]?.bytes else { throw invalid }
+        func string(_ node: BValue?) -> String? {
+            node?.bytes.flatMap { String(data: data[$0], encoding: .utf8) }
+        }
+        func component(_ node: BValue?) throws -> String {
+            guard let s = string(node), !s.isEmpty, s != ".", s != "..", s.utf8.count <= 255,
+                  !s.contains("/"), !s.contains("\\"), !s.contains(":"),
+                  !s.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) || $0.properties.isBidiControl })
+            else { throw TransferError("保存できない名前が含まれています。") }
+            return s
+        }
+        let name = try component(info["name.utf-8"] ?? info["name"])
+        let isMulti = info["files"] != nil
+        guard !isMulti || info["length"] == nil else { throw invalid }
+        guard !isMulti || info["files"]?.list != nil else { throw invalid }
+        let entries = isMulti ? info["files"]!.list! : [info]
+        guard (1...50_000).contains(entries.count) else { throw invalid }
+        var paths: [String: String] = [:]
+        var leaves = Set<String>()
+        var offset: Int64 = 0
+        var files: [TorrentFile] = []
+        for (i, entry) in entries.enumerated() {
+            guard let n = entry["length"]?.integer, n >= 0, n <= Int64.max - offset else { throw invalid }
+            let attr = string(entry["attr"]) ?? ""
+            guard !attr.contains("l"), !attr.contains("x"), entry["symlink path"] == nil else { throw invalid }
+            var parts = [name]
+            if isMulti {
+                guard let list = (entry["path.utf-8"] ?? entry["path"])?.list,
+                      (1..<64).contains(list.count) else { throw invalid }
+                parts += try list.map(component)
+            }
+            var prefix = ""
+            for (partIndex, part) in parts.enumerated() {
+                prefix += "/" + part
+                let key = prefix.folding(options: [.caseInsensitive], locale: Locale(identifier: "en_US_POSIX")).precomposedStringWithCanonicalMapping
+                guard !leaves.contains(key), paths[key].map({ $0.utf8.elementsEqual(prefix.utf8) }) ?? true else { throw invalid }
+                if partIndex == parts.count - 1 {
+                    guard paths[key] == nil else { throw invalid }
+                    leaves.insert(key)
+                }
+                paths[key] = prefix
+            }
+            files.append(TorrentFile(id: i, components: parts, offset: offset, length: n, padding: attr.contains("p")))
+            offset += n
+        }
+        guard offset > 0, (offset - 1) / piece + 1 == Int64(pieces.count / 20), pieces.count % 20 == 0,
+              files.contains(where: { !$0.padding }) else { throw invalid }
+        let privateValue = info["private"]?.integer ?? 0
+        guard info["private"] == nil || info["private"]?.integer == 0 || info["private"]?.integer == 1 else { throw invalid }
+        var tiers = (root["announce-list"]?.list ?? []).compactMap { $0.list?.compactMap(string) }
+        if tiers.isEmpty, let tracker = string(root["announce"]) { tiers = [[tracker]] }
+        guard tiers.count <= 256, tiers.allSatisfy({ $0.count <= 256 && $0.allSatisfy { $0.utf8.count <= 8192 } }) else { throw invalid }
+        self.name = name; self.pieceLength = piece; self.files = files; self.size = offset
+        self.hashes = data.subdata(in: pieces); self.rawInfo = data.subdata(in: info.range)
+        self.hash = hex(Insecure.SHA1.hash(data: rawInfo))
+        self.multi = isMulti; self.isPrivate = privateValue == 1; self.trackers = tiers
+    }
+}
+
+func readBoundedFile(_ url: URL, limit: Int) throws -> Data {
+    let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+    guard fd >= 0 else { throw TransferError("ファイルを開けません。") }
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    var st = stat()
+    guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG, st.st_size <= limit else {
+        throw TransferError("ファイルの種類またはサイズが制限を超えています。")
+    }
+    let data = try handle.read(upToCount: limit + 1) ?? Data()
+    guard data.count == st.st_size else { throw TransferError("読み込み中にファイルが変わりました。") }
+    return data
+}

@@ -26,6 +26,16 @@ struct WorkerProbe {
         defer { try? files.removeItem(at: staging) }
         guard mkdir(privateDir.path, 0o700) == 0 else { throw ProbeError.setup }
         defer { try? files.removeItem(at: privateDir) }
+        try await withWorker(shared: shared) { socket, pid in
+        try socket.request("transfer", id: id, expected: "staged")
+            try afterTransfer(pid)
+            try clone(staging: staging, privateDir: privateDir)
+            try socket.request(checkCanaries ? "verifyCanaries" : "verifyIsolation", id: id, expected: "isolated")
+            try verifyClone(privateDir: privateDir)
+        }
+    }
+
+    static func withWorker(shared: URL, operation: (ProbeSocket, pid_t) async throws -> Void) async throws {
         let config = NSWorkspace.OpenConfiguration()
         config.activates = false
         config.createsNewApplicationInstance = true
@@ -58,11 +68,9 @@ struct WorkerProbe {
         try socket.acceptWorker(pid: pid)
         guard unlink(path) == 0 else { throw ProbeError.setup }
         listeningPathExists = false
-        try socket.request("transfer", id: id, expected: "staged")
-        try afterTransfer(pid)
-        try clone(staging: staging, privateDir: privateDir)
-        try socket.request(checkCanaries ? "verifyCanaries" : "verifyIsolation", id: id, expected: "isolated")
-        try verifyClone(privateDir: privateDir)
+        defer { _ = shutdown(socket.connection, SHUT_RDWR) }
+        try await operation(socket, pid)
+        _ = shutdown(socket.connection, SHUT_RDWR)
         let deadline = ContinuousClock.now + .seconds(5)
         while !hasExited(), ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(25))

@@ -30,38 +30,12 @@ enum EntryPoint {
 }
 
 private struct SuimyakuApp: App {
+    @State private var queue = TransferQueue()
     var body: some Scene {
         Window("Suimyaku", id: "main") {
-            ProbeView()
+            TransfersView(queue: queue)
         }
-        .windowResizability(.contentSize)
-    }
-}
-
-private struct ProbeView: View {
-    @State private var status = "未確認"
-    @State private var running = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("単一ファイル転送PoC").font(.headline)
-            Text(status)
-            Button("確認する") {
-                running = true
-                status = "確認中…"
-                Task {
-                    do {
-                        try await WorkerProbe.run()
-                        status = "転送、クローン検証、ワーカーの隔離と終了を確認しました。"
-                    } catch {
-                        status = "転送PoCの確認に失敗しました。"
-                    }
-                    running = false
-                }
-            }
-            .disabled(running)
-        }
-        .padding()
-        .frame(minWidth: 360, alignment: .leading)
+        .defaultSize(width: 820, height: 480)
+        Settings { QueuePreferences(queue: queue) }
     }
 }
