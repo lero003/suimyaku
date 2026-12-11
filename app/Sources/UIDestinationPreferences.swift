@@ -76,7 +76,11 @@ struct TransferDestinationPicker: View {
         error = nil
       } catch {
         guard !Task.isCancelled else { return }
-        self.error = (error as? TransferError)?.message ?? "保存先にアクセスできません。保存先を選び直してください。"
+        if let failure = error as? OperationFailure {
+          self.error = "保存先を開けません。アクセス権を確認してください。\(failure.localizedDescription)"
+        } else {
+          self.error = (error as? TransferError)?.message ?? "保存先を記録できません。別のフォルダを選び直してください。（\((error as NSError).code)）"
+        }
       }
     }
   }
@@ -185,6 +189,12 @@ struct NotificationPreference: View {
   @State private var requesting = false
   @State private var status: String?
 
+  // Older SDKs do not mark UNNotificationSettings as Sendable.
+  nonisolated private static func notificationsDenied() async -> Bool {
+    let settings = await UNUserNotificationCenter.current().notificationSettings()
+    return settings.authorizationStatus == .denied
+  }
+
   var body: some View {
     Toggle("メタデータ取得・保存完了・エラー停止を通知", isOn: Binding(
       get: { enabled },
@@ -197,9 +207,9 @@ struct NotificationPreference: View {
     .disabled(requesting)
     .task(id: phase) {
       guard enabled, !requesting else { return }
-      let settings = await UNUserNotificationCenter.current().notificationSettings()
+      let denied = await Self.notificationsDenied()
       guard !Task.isCancelled, enabled, !requesting else { return }
-      status = settings.authorizationStatus == .denied
+      status = denied
         ? "システム設定の「通知」でSuimyakuの通知がオフになっています。" : nil
     }
     .task(id: requesting) {
