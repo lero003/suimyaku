@@ -2,7 +2,7 @@
 # Keep a second image mounted to occupy the original device ID during reattachment.
 set -eu
 binary=$1
-container="$HOME/Library/Containers/dev.suimyaku.checks/Data/Library"
+container="$HOME/Library/Containers/dev.suimyaku.checks.local/Data/Library"
 workspace=$(mktemp -d "$container/suimyaku-volumes.XXXXXX")
 dest="$workspace/dest"
 spare="$workspace/spare"

@@ -18,14 +18,18 @@ extension TransferChecks {
         let folder = root.appendingPathComponent(id)
         guard mkdir(folder.path, 0o700) == 0 else { throw OperationFailure("fd.mkdir") }
         created.append(folder)
-        try Data(id.utf8).write(to: folder.appendingPathComponent("payload"), options: .withoutOverwriting)
+        for name in ["payload", "input.torrent"] {
+          try Data(id.utf8).write(to: folder.appendingPathComponent(name), options: .withoutOverwriting)
+        }
       }
       try await exerciseWorkers(root, a, b)
       for id in [a, b] {
         let file = root.appendingPathComponent(id).appendingPathComponent("payload")
+        let input = root.appendingPathComponent(id).appendingPathComponent("input.torrent")
+        try require(try Data(contentsOf: input) == Data(id.utf8), "input modified")
         try require(try Data(contentsOf: file) == Data((id + "-ok").utf8), "FD readback mismatch")
       }
-      print("OK FD sandbox: two PID-checked workers, approved SCM_RIGHTS I/O, direct opens denied")
+      print("OK FD sandbox: two PID-checked workers, approved SCM_RIGHTS I/O, direct reads, writes and unlinks denied")
     #else
       throw TransferError("FD checks require the isolated make fd-checks target")
     #endif

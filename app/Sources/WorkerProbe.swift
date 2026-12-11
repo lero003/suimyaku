@@ -9,7 +9,7 @@ import Foundation
 private final class WorkerInstance {
   private let application: NSRunningApplication
   nonisolated let pid: pid_t
-  nonisolated let socket: ProbeSocket
+  nonisolated let connection: Result<ProbeSocket, Error>
 
   init(helper: URL, listener: ProbeSocket.Listener) async throws {
     let config = NSWorkspace.OpenConfiguration()
@@ -26,15 +26,14 @@ private final class WorkerInstance {
     application = worker
     pid = id
     do {
-      socket = try await listener.acceptWorker(pid: id)
+      connection = .success(try await listener.acceptWorker(pid: id))
     } catch {
-      _ = await Task { await Self.waitForExit(worker) }.value
-      throw error
+      connection = .failure(error)
     }
   }
 
   func close() async throws {
-    _ = shutdown(socket.connection, SHUT_RDWR)
+    if let socket = try? connection.get() { _ = shutdown(socket.connection, SHUT_RDWR) }
     let exited = await Task { await Self.waitForExit(application) }.value
     guard exited else { throw ProbeError.shutdown }
   }
@@ -105,7 +104,7 @@ struct WorkerProbe {
     let result: Result<Void, Error>
     do {
       try Task.checkCancellation()
-      try await operation(worker.socket, worker.pid)
+      try await operation(worker.connection.get(), worker.pid)
       result = .success(())
     } catch { result = .failure(error) }
     // IPC EOF cancels the engine. The worker owns its shutdown deadline.

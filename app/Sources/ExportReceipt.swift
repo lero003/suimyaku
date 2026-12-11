@@ -122,7 +122,7 @@ struct ExportReceipt: Codable {
       throw TransferError("保存時の検証記録が破損しています。")
     }
   }
-  func save(_ url: URL) throws { try JSONEncoder().encode(self).write(to: url, options: .atomic) }
+  func save(_ url: URL) throws { try DurableFile.replace(JSONEncoder().encode(self), at: url) }
   func cleanTemporary(parent: Int32) throws {
     guard let temporary, try temporary.matches(FileIdentity.at(parent, tempName)) else { return }
     guard

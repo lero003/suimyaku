@@ -109,9 +109,9 @@ import Foundation
     let validJournal = journal.appendingPathComponent("backup.json")
     try fm.moveItem(at: queueFile, to: validJournal)
     try fm.createDirectory(at: queueFile, withIntermediateDirectories: false)
-    try expectError("accepted deletion without persisting the queue") {
-      try queue.remove(id, staging: true)
-    }
+    var rejected = false
+    do { try await queue.remove(id, staging: true) } catch { rejected = true }
+    try require(rejected, "accepted deletion without persisting the queue")
     try require(
       queue.job(id) != nil
         && fm.fileExists(atPath: payload.appendingPathComponent(m.files[1].storageName).path),
@@ -198,7 +198,7 @@ import Foundation
     queue.start(next)
     try require(
       queue.job(next)?.phase == .complete && !queue.isRunning(next), "restarted complete job")
-    try queue.remove(next, staging: true)
+    try await queue.remove(next, staging: true)
     // Open a fresh queue to check persisted pause and orphaned private snapshot recovery.
     let orphan = journal.appendingPathComponent("verify-" + UUID().uuidString)
     try fm.createDirectory(at: orphan, withIntermediateDirectories: false)
@@ -325,7 +325,7 @@ import Foundation
     try require(
       queue.job(id)?.published == true && !fm.fileExists(atPath: staging.path),
       "modified saved output triggered download")
-    try queue.remove(id, staging: true)
+    try await queue.remove(id, staging: true)
     try require(try Data(contentsOf: file) == Data("edit".utf8), "modified user file removed")
     print(
       "OK: signed v1/hybrid, pause/restart, rehash, collision/retry, quarantine, automatic Staging cleanup and saved-file checks"
@@ -341,8 +341,8 @@ import Foundation
     settings.discovery = false
     queue.applySettings(settings)
 
-    let active = try queue.importMagnet("magnet:?xt=urn:btih:" + String(repeating: "a", count: 40))
-    let waiting = try queue.importMagnet("magnet:?xt=urn:btih:" + String(repeating: "b", count: 40))
+    let active = try await queue.importMagnet("magnet:?xt=urn:btih:" + String(repeating: "a", count: 40))
+    let waiting = try await queue.importMagnet("magnet:?xt=urn:btih:" + String(repeating: "b", count: 40))
     try require(queue.isRunning(active) && !queue.isRunning(waiting), "one active transfer slot")
     queue.pauseAll()
     try require(queue.jobs.allSatisfy { $0.phase == .paused }, "pause queued and active transfers")
@@ -372,7 +372,7 @@ import Foundation
     } catch ProbeError.pathLength {}
 
     // A helper started after the controller has gone away gets one dial.
-    let shared = try TransferSession.shared
+    let shared = try TransferSession.ipc
     try FileManager.default.createDirectory(at: shared, withIntermediateDirectories: true)
     // Serialize this intentionally unpaired launch with genuine handshakes.
     let lock = open(
@@ -428,6 +428,10 @@ import Foundation
         try await checkFileDescriptors()
         return
       }
+      if args.count == 4, args[1] == "--stress", let jobs = Int(args[2]), let count = Int(args[3]) {
+        try await stress(jobs: jobs, count: count)
+        return
+      }
       if args.count == 4 {
         try RemountChecks(
           state: URL(fileURLWithPath: args[2]), volume: URL(fileURLWithPath: args[3])
@@ -436,6 +440,7 @@ import Foundation
       }
       try require(args.count == 1, "unexpected test arguments")
       try MetadataChecks.run()
+      try checkPrivateStorage()
       try await checkStagingPrivacy()
       try await checkBulkQueueControls()
       try await checkWorkerStartup()

@@ -82,11 +82,16 @@ enum MetadataChecks {
     let hexHash = String(repeating: "f", count: 40)
     let base32 = String(repeating: "7", count: 32)
     try check(try MagnetInput(prefix + base32).hash == hexHash, "base32 hash conversion")
-    let base = prefix + hexHash + "&tr="
+    let tracker = prefix + hexHash + "&tr="
+    _ = try MagnetInput(tracker + String(repeating: "a", count: 8192))
+    _ = try MagnetInput(prefix + hexHash + String(repeating: "&tr=x", count: 256))
+    let base = prefix + hexHash + "&x="
     let atLimit = base + String(repeating: "a", count: 16 * 1024 - base.utf8.count)
     _ = try MagnetInput(atLimit)
     _ = try MagnetInput(prefix + hexHash + "&dn=" + String(repeating: "あ", count: 85))
     for invalid in [
+      tracker + String(repeating: "a", count: 8193),
+      prefix + hexHash + String(repeating: "&tr=x", count: 257),
       atLimit + "a", prefix + hexHash + "&xt=urn:btih:" + hexHash,
       prefix + base32.dropLast() + "0", prefix + hexHash.dropLast() + "g",
       prefix + hexHash + "&dn=" + String(repeating: "é", count: 128),

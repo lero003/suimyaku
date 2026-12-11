@@ -59,7 +59,12 @@ enum EntryPoint {
     alert.informativeText = "終了すると現在の処理を中断します。受信済みのデータは再開用に保持します。"
     alert.addButton(withTitle: "転送を続ける")
     alert.addButton(withTitle: "終了").hasDestructiveAction = true
-    return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+    guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+    Task {
+      await queue.prepareToQuit()
+      sender.reply(toApplicationShouldTerminate: true)
+    }
+    return .terminateLater
   }
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
     if !flag {

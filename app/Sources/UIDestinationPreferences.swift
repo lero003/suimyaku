@@ -32,6 +32,7 @@ enum DestinationChoice: String {
   static func record(_ folder: URL) throws -> RememberedFolder {
     let access = folder.startAccessingSecurityScopedResource()
     defer { if access { folder.stopAccessingSecurityScopedResource() } }
+    try TransferQueue.validateDestination(folder)
     return try RememberedFolder(
       bookmark: folder.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil),
       identity: DestinationVolume.identity(folder))
@@ -43,6 +44,8 @@ struct TransferDestinationPicker: View {
   @Binding var folder: URL?
   @Binding var identity: FileIdentity?
   @Binding var error: String?
+  @State private var selection: URL?
+  @State private var choosing = false
   @State private var pickedFolder = false
 
   var body: some View {
@@ -57,7 +60,25 @@ struct TransferDestinationPicker: View {
         .truncationMode(.middle)
       Spacer()
     }
-    .task(id: job?.id) { await restoreFolder() }
+    .disabled(choosing)
+    .task(id: job?.id) {
+      error = nil
+      await restoreFolder()
+    }
+    .task(id: selection) {
+      guard let url = selection else { return }
+      defer { selection = nil; choosing = false }
+      do {
+        let value = try await BlockingIO.run { _ in try DestinationChoice.record(url) }
+        try Task.checkCancellation()
+        identity = value.identity
+        folder = url
+        error = nil
+      } catch {
+        guard !Task.isCancelled else { return }
+        self.error = (error as? TransferError)?.message ?? "保存先にアクセスできません。保存先を選び直してください。"
+      }
+    }
   }
 
   private func restoreFolder() async {
@@ -81,6 +102,7 @@ struct TransferDestinationPicker: View {
         return (url, record)
       }
       guard !Task.isCancelled, !pickedFolder else { return }
+      error = nil
       identity = record.identity
       folder = url
       if job?.bookmark == nil, let key, record.bookmark != remembered.bookmark,
@@ -101,17 +123,14 @@ struct TransferDestinationPicker: View {
     panel.canChooseDirectories = true
     panel.canCreateDirectories = true
     panel.prompt = "保存先に指定"
-    if panel.runModal() == .OK, let url = panel.url {
+    choosing = true
+    panel.begin { result in
+      guard result == .OK, let url = panel.url else { choosing = false; return }
       pickedFolder = true
-      do {
-        identity = try DestinationChoice.record(url).identity
-        folder = url
-        error = nil
-      } catch {
-        folder = nil
-        identity = nil
-        self.error = "保存先にアクセスできません。ドライブを確認し、フォルダを選び直してください。"
-      }
+      identity = nil
+      folder = nil
+      error = nil
+      selection = url
     }
   }
 }
@@ -120,6 +139,7 @@ struct DestinationPreferences: View {
   @AppStorage(DestinationChoice.preference) private var choice = DestinationChoice.ask.rawValue
   @AppStorage(DestinationChoice.fixedName) private var name = ""
   @State private var choosing = false
+  @State private var candidate: URL?
   @State private var error: String?
 
   var body: some View {
@@ -138,19 +158,30 @@ struct DestinationPreferences: View {
     }
     .fileImporter(isPresented: $choosing, allowedContentTypes: [.folder]) { result in
       do {
-        let url = try result.get()
-        try DestinationChoice.record(url).store(in: DestinationChoice.fixedBookmark)
-        name = url.lastPathComponent
-        error = nil
+        candidate = try result.get()
       } catch {
         if (error as NSError).code != NSUserCancelledError { self.error = "保存先を記録できませんでした。" }
       }
+    }
+    .task(id: candidate) {
+      guard let url = candidate else { return }
+      do {
+        let value = try await BlockingIO.run { _ in try DestinationChoice.record(url) }
+        try Task.checkCancellation()
+        try value.store(in: DestinationChoice.fixedBookmark)
+        name = url.lastPathComponent
+        error = nil
+      } catch {
+        if !Task.isCancelled { self.error = (error as? TransferError)?.message ?? "保存先を記録できませんでした。" }
+      }
+      if !Task.isCancelled { candidate = nil }
     }
   }
 }
 
 struct NotificationPreference: View {
   @AppStorage(TransferNotifications.preference) private var enabled = false
+  @Environment(\.scenePhase) private var phase
   @State private var requesting = false
   @State private var status: String?
 
@@ -164,6 +195,13 @@ struct NotificationPreference: View {
       }
     ))
     .disabled(requesting)
+    .task(id: phase) {
+      guard enabled, !requesting else { return }
+      let settings = await UNUserNotificationCenter.current().notificationSettings()
+      guard !Task.isCancelled, enabled, !requesting else { return }
+      status = settings.authorizationStatus == .denied
+        ? "システム設定の「通知」でSuimyakuの通知がオフになっています。" : nil
+    }
     .task(id: requesting) {
       guard requesting else { return }
       defer { requesting = false }

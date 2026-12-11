@@ -80,6 +80,7 @@ struct TransferMetrics {
   var trackerHost: String?
   var trackerState: String?
   var exportStage: ExportStage?
+  var idleSince: SuspendingClock.Instant?
 }
 private struct PendingRemoval: Codable {
   let id: UUID
@@ -90,6 +91,7 @@ private struct Journal: Codable {
   let settings: QueueSettings
   let pendingRemovals: [PendingRemoval]?
   let active: [ActiveTransfer]?
+  let privateStaging: Bool?
 }
 
 @Observable @MainActor
@@ -141,6 +143,8 @@ final class TransferQueue {
       let url = root.appendingPathComponent("queue.json")
       if FileManager.default.fileExists(atPath: url.path) {
         let state = try JSONDecoder().decode(Journal.self, from: Data(contentsOf: url))
+        needsMigration = ownsSharedStaging && state.privateStaging != true
+          && (state.jobs.contains { $0.stagingCleared != true } || !(state.pendingRemovals ?? []).isEmpty)
         jobs = state.jobs
         settings = state.settings
         let liveIDs = Set(jobs.map(\.id))
@@ -184,7 +188,7 @@ final class TransferQueue {
         notice = "前回の終了時に処理中だったジョブを\(interrupted)件停止しました。各ジョブの「診断」で最後の工程を確認できます。"
         save()
       }
-      recoverRemovals()
+      if !needsMigration { recoverRemovals() }
       volumeMonitor = VolumeMonitor { [weak self] url, mounted in
         if mounted { self?.resumeMountedJobs() } else { self?.pauseForUnmount(url) }
       }
@@ -201,9 +205,8 @@ final class TransferQueue {
       pendingRemovals: pendingRemovals.isEmpty ? nil : pendingRemovals,
       active: cleanExit || running.isEmpty ? nil : running.keys.map {
         ActiveTransfer(id: $0, metrics: metrics[$0])
-      })
-    try JSONEncoder().encode(journal).write(
-      to: root.appendingPathComponent("queue.json"), options: .atomic)
+      }, privateStaging: !needsMigration)
+    try DurableFile.replace(JSONEncoder().encode(journal), at: root.appendingPathComponent("queue.json"))
   }
   func checkpoint() {
     guard loaded else { return }
@@ -230,9 +233,47 @@ final class TransferQueue {
   func isRunning(_ id: UUID) -> Bool { running[id] != nil }
   // Only the primary app has an authoritative queue for this account's Staging.
   private var ownsSharedStaging: Bool { Bundle.main.bundleIdentifier == "dev.suimyaku.app" }
-  var canCleanStaging: Bool { loaded && ownsSharedStaging && !hasWorkers }
+  private(set) var needsMigration = false
+  private(set) var cleaningStaging = false
+  private var terminating = false
+  var canCleanStaging: Bool { loaded && ownsSharedStaging && !hasWorkers && !cleaningStaging && !terminating }
+  func migrateStaging(_ old: URL?) async throws {
+    guard canCleanStaging else { throw TransferError("転送と整理が停止してからお試しください。") }
+    cleaningStaging = true
+    defer { cleaningStaging = false; schedule() }
+    if let old {
+      let moved = try await BlockingIO.run { check in
+        let access = old.startAccessingSecurityScopedResource()
+        defer { if access { old.stopAccessingSecurityScopedResource() } }
+        guard old.standardizedFileURL.path == (try TransferSession.legacy.standardizedFileURL.path)
+        else { throw TransferError("ホームの Library/SuimyakuStaging を選択してください。") }
+        return try StagingDirectory.relocate(from: old, to: TransferSession.shared, check: check)
+      }
+      usageRevision += 1
+      notice = "旧版の受信データを\(moved)件移行しました。"
+    } else {
+      for i in jobs.indices where !jobs[i].published && jobs[i].magnet == nil {
+        jobs[i].readyToExport = nil
+        jobs[i].completed = 0
+        if jobs[i].phase == .queued { jobs[i].phase = .paused }
+      }
+    }
+    let previous = needsMigration
+    needsMigration = false
+    do { try persist() } catch { needsMigration = previous; throw error }
+    recoverRemovals()
+  }
+
+  func prepareToQuit() async {
+    terminating = true
+    for task in running.values { task.cancel() }
+    let deadline = ContinuousClock.now + .seconds(6)
+    while hasWorkers && ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(50)) }
+  }
   func discardStaging(_ item: StagingDirectory.Usage) async throws {
-    guard canCleanStaging, job(item.id) == nil else { throw ProbeError.staging }
+    guard canCleanStaging, !needsMigration, job(item.id) == nil else { throw ProbeError.staging }
+    cleaningStaging = true
+    defer { cleaningStaging = false; schedule() }
     let protected = Set(jobs.map(\.id))
     try await BlockingIO.run { _ in
       try StagingDirectory.discard(item, in: TransferSession.shared, protected: protected)
@@ -285,22 +326,32 @@ final class TransferQueue {
   func importMagnet(
     _ raw: String, publicDiscovery: Bool = false, folder: URL? = nil,
     expectedDestination: FileIdentity? = nil
-  ) throws -> UUID {
+  ) async throws -> UUID {
     let magnet = try MagnetInput(raw)
+    if let known = jobs.first(where: { $0.hash == magnet.hash && $0.magnet == nil }) { return known.id }
+    var destination: (Data, FileIdentity, String?)?
+    if let folder {
+      destination = try await BlockingIO.run { _ in
+        let access = folder.startAccessingSecurityScopedResource()
+        defer { if access { folder.stopAccessingSecurityScopedResource() } }
+        try Self.validateDestination(folder)
+        let identity = try DestinationVolume.identity(folder)
+        if let expectedDestination, !expectedDestination.matches(identity) { throw DestinationUnavailable() }
+        let data = try folder.bookmarkData(options: .withSecurityScope,
+          includingResourceValuesForKeys: nil, relativeTo: nil)
+        let mount = try folder.resourceValues(forKeys: [.volumeURLKey]).volume?.standardizedFileURL.path
+        return (data, identity, mount)
+      }
+      try Task.checkCancellation()
+    }
     let existing = jobs.firstIndex { $0.hash == magnet.hash }
     if let existing, jobs[existing].magnet == nil { return jobs[existing].id }
     var item = existing.map { jobs[$0] } ?? TransferJob(hash: magnet.hash, title: magnet.name)
-    if let folder {
-      let access = folder.startAccessingSecurityScopedResource()
-      defer { if access { folder.stopAccessingSecurityScopedResource() } }
-      try Self.validateDestination(folder)
-      let identity = try DestinationVolume.identity(folder)
-      if let expectedDestination, !expectedDestination.matches(identity) { throw DestinationUnavailable() }
-      item.bookmark = try folder.bookmarkData(
-        options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
+    if let destination, let folder {
+      item.bookmark = destination.0
       item.destinationName = folder.lastPathComponent
-      item.destinationIdentity = identity
-      item.destinationMount = try folder.resourceValues(forKeys: [.volumeURLKey]).volume?.standardizedFileURL.path
+      item.destinationIdentity = destination.1
+      item.destinationMount = destination.2
     }
     item.magnet = raw
     item.publicMagnet = publicDiscovery
@@ -410,10 +461,27 @@ final class TransferQueue {
     let access = folder.startAccessingSecurityScopedResource()
     defer { if access { folder.stopAccessingSecurityScopedResource() } }
     var plan: CapacityPlan
+    var bookmark: Data
     var revision: Int
     repeat {
       revision = capacityRevision
       plan = try await capacityPlan(id: id, metadata: metadata, selected: selection, folder: folder)
+      if let expectedDestination, !expectedDestination.matches(plan.destination) { throw DestinationUnavailable() }
+      try plan.forecast.requireSpace()
+      let destination = plan.destination
+      bookmark = try await BlockingIO.run { _ in
+        let fd = open(folder.path, O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { throw OperationFailure("destination.open") }
+        defer { close(fd) }
+        guard try destination.matches(FileIdentity(fd: fd)) else { throw DestinationUnavailable() }
+        var entry = stat()
+        if fstatat(fd, name, &entry, AT_SYMLINK_NOFOLLOW) == 0 {
+          throw TransferError("保存先に同名の項目があります。別の名前またはフォルダを選んでください。")
+        }
+        guard errno == ENOENT else { throw OperationFailure("destination.check-name") }
+        return try folder.bookmarkData(
+          options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
+      }
       try Task.checkCancellation()
     } while revision != capacityRevision
     // A resolved Magnet can be configured while its metadata-only worker is exiting.
@@ -422,19 +490,6 @@ final class TransferQueue {
       running[id] == nil || jobs[i].phase == .configure else {
       throw TransferError("転送の停止を待ってから保存先を設定してください。")
     }
-    if let expectedDestination, !expectedDestination.matches(plan.destination) { throw DestinationUnavailable() }
-    try plan.forecast.requireSpace()
-    let fd = open(folder.path, O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)
-    guard fd >= 0 else { throw OperationFailure("destination.open") }
-    defer { close(fd) }
-    guard try plan.destination.matches(FileIdentity(fd: fd)) else { throw DestinationUnavailable() }
-    var entry = stat()
-    if fstatat(fd, name, &entry, AT_SYMLINK_NOFOLLOW) == 0 {
-      throw TransferError("保存先に同名の項目があります。別の名前またはフォルダを選んでください。")
-    }
-    guard errno == ENOENT else { throw OperationFailure("destination.check-name") }
-    let bookmark = try folder.bookmarkData(
-      options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
     let previous = jobs[i]
     jobs[i].bookmark = bookmark
     jobs[i].destinationName = folder.lastPathComponent
@@ -470,6 +525,7 @@ final class TransferQueue {
     schedule()
   }
   func rehash(_ id: UUID) {
+    guard !cleaningStaging, !terminating, !needsMigration else { return }
     guard let i = index(id), running[id] == nil, jobs[i].bookmark != nil, jobs[i].magnet == nil,
       jobs[i].phase != .configure else { return }
     guard running.count < settings.slots else {
@@ -517,9 +573,10 @@ final class TransferQueue {
     save()
     schedule()
   }
-  func revealInFinder(_ id: UUID) {
+  func revealInFinder(_ id: UUID, onFailure: (@MainActor () -> Void)? = nil) {
     finderTask?.cancel()
     guard let job = job(id), let bookmark = job.bookmark else {
+      onFailure?()
       notice = "保存先が設定されていません。"
       return
     }
@@ -546,7 +603,10 @@ final class TransferQueue {
         }
         NSWorkspace.shared.activateFileViewerSelecting([dest])
       } catch {
-        if !Task.isCancelled, self.job(id)?.bookmark == bookmark { notice = error.localizedDescription }
+        if !Task.isCancelled, self.job(id)?.bookmark == bookmark {
+          notice = error.localizedDescription
+          onFailure?()
+        }
       }
     }
   }
@@ -599,7 +659,8 @@ final class TransferQueue {
     save()
     schedule()
   }
-  func remove(_ id: UUID, staging: Bool) throws {
+  func remove(_ id: UUID, staging: Bool) async throws {
+    guard !cleaningStaging, !needsMigration else { throw TransferError("Stagingの整理・移行を完了してください。") }
     guard running[id] == nil, let i = index(id) else { throw TransferError("停止処理が完了してから削除してください。") }
     let removal = PendingRemoval(id: id, staging: staging)
     let removed = jobs.remove(at: i)
@@ -611,32 +672,36 @@ final class TransferQueue {
     }
     metrics.removeValue(forKey: id)
     usageRevision += 1
-    do { try deleteJobFiles(removal) } catch {
+    let base = root
+    do { try await BlockingIO.run { _ in try Self.deleteJobFiles(removal, root: base) } } catch {
       throw TransferError("ジョブを一覧から削除しました。残った作業ファイルの削除は次回起動時に再試行します。")
     }
-    pendingRemovals.removeLast()
+    pendingRemovals.removeAll { $0.id == id }
+    usageRevision += 1
     save()
   }
-  private func deleteJobFiles(_ removal: PendingRemoval) throws {
+  nonisolated private static func deleteJobFiles(_ removal: PendingRemoval, root: URL) throws {
     if removal.staging {
       try Self.removeIfPresent(
         TransferSession.shared.appendingPathComponent(removal.id.uuidString.lowercased()))
     }
-    try Self.removeIfPresent(inputURL(removal.id))
+    try Self.removeIfPresent(root.appendingPathComponent(removal.id.uuidString + ".torrent"))
     try Self.removeIfPresent(ExportReceipt.location(root, removal.id))
   }
   private func recoverRemovals() {
     guard !pendingRemovals.isEmpty else { return }
-    pendingRemovals = pendingRemovals.filter { removal in
-      do {
-        try deleteJobFiles(removal)
-        return false
-      } catch { return true }
+    let pending = pendingRemovals
+    let base = root
+    Task {
+      for removal in pending {
+        do {
+          try await BlockingIO.run { _ in try Self.deleteJobFiles(removal, root: base) }
+          pendingRemovals.removeAll { $0.id == removal.id }
+        } catch { notice = "削除済みジョブの作業ファイルが残っています。次回起動時に削除を再試行します。" }
+      }
+      usageRevision += 1
+      save()
     }
-    if !pendingRemovals.isEmpty {
-      notice = "削除済みジョブの作業ファイルが残っています。次回起動時に削除を再試行します。"
-    }
-    save()
   }
   func setLimits(_ id: UUID, down: Int, up: Int) {
     guard let i = index(id), !jobs[i].published else { return }
@@ -681,6 +746,7 @@ final class TransferQueue {
     }
   }
   private func schedule() {
+    guard !cleaningStaging, !terminating, !needsMigration else { return }
     for item in jobs
     where running.count < settings.slots && item.phase == .queued
       && running[item.id] == nil
@@ -758,7 +824,7 @@ final class TransferQueue {
       guard let i = index(job.id) else { return }
       jobs[i].phase = checkOnly ? .checking : (m == nil ? .metadata : .downloading)
       save()
-      try await TransferSession.receive(id: job.id, input: raw, plan: plan, rehash: checkOnly) {
+      try await TransferSession.receive(id: job.id, input: raw, metadata: m, selection: job.selected, plan: plan, rehash: checkOnly) {
         [self] status in
         try await consume(status, job: job, metadata: m)
       }
@@ -770,6 +836,10 @@ final class TransferQueue {
       }
     } catch {
       guard let i = index(job.id) else { return }
+      if job.magnet != nil, jobs[i].magnet == nil, error as? ProbeError == .shutdown {
+        notice = "メタデータ取得後のワーカー終了に時間がかかりました。"
+        return
+      }
       if (!Task.isCancelled || jobs[i].phase == .cleanup), jobs[i].stagingCleared != true, jobs[i].offlineCheck != true,
         error is DestinationUnavailable || Self.isLostVolume(error) {
         jobs[i].phase = .paused
@@ -823,10 +893,12 @@ final class TransferQueue {
     {}
   }
 
-  nonisolated private static func validateDestination(_ folder: URL) throws {
+  nonisolated static func validateDestination(_ folder: URL) throws {
     let shared = try TransferSession.shared.resolvingSymlinksInPath().standardizedFileURL.path + "/"
     let path = folder.resolvingSymlinksInPath().standardizedFileURL.path + "/"
-    guard !path.hasPrefix(shared) else { throw TransferError("保存先にはStagingの外のフォルダを選んでください。") }
+    let old = try TransferSession.legacy.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+    let group = try TransferSession.ipc.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+    guard !path.hasPrefix(shared), !path.hasPrefix(old), !path.hasPrefix(group) else { throw TransferError("保存先にはStagingの外のフォルダを選んでください。") }
     let directory = open(folder.path, O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)
     guard directory >= 0 else { throw OperationFailure("destination.open") }
     close(directory)
@@ -837,16 +909,19 @@ final class TransferQueue {
       throw TransferError("保存先を選択してください。")
     }
     let expectedDestination = jobs[i].destinationIdentity
-    let (dest, stale) = try DestinationVolume.resolve(bookmark, expected: expectedDestination)
-    guard dest.startAccessingSecurityScopedResource() else {
-      throw TransferError("保存先のブックマークにアクセスできません。保存先の権限を確認してください。")
+    let (dest, refreshed) = try await BlockingIO.run { _ -> (URL, Data?) in
+      let (url, stale) = try DestinationVolume.resolve(bookmark, expected: expectedDestination)
+      guard url.startAccessingSecurityScopedResource() else { throw DestinationUnavailable() }
+      defer { url.stopAccessingSecurityScopedResource() }
+      try Self.validateDestination(url)
+      let data = stale ? try url.bookmarkData(
+        options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil) : nil
+      return (url, data)
     }
+    try Task.checkCancellation()
+    guard let i = index(job.id), dest.startAccessingSecurityScopedResource() else { throw DestinationUnavailable() }
     defer { dest.stopAccessingSecurityScopedResource() }
-    try Self.validateDestination(dest)
-    if stale {
-      jobs[i].bookmark = try dest.bookmarkData(
-        options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
-    }
+    if let refreshed { jobs[i].bookmark = refreshed }
     let root = self.root
     let stage = try TransferSession.shared.appendingPathComponent(job.id.uuidString.lowercased())
     if job.stagingCleared == true {
@@ -882,24 +957,27 @@ final class TransferQueue {
     guard let current = index(job.id) else { return }
     jobs[current].published = true
     jobs[current].completed = job.total
+    metrics.removeValue(forKey: job.id)
     jobs[current].phase = .cleanup
     jobs[current].waitingForVolume = nil
     try persist()
     // If a volume vanished across publication, retain Staging until the receipt is checked on remount.
-    let parent = open(dest.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-    guard parent >= 0 else { throw OperationFailure("destination.open") }
-    defer { close(parent) }
-    guard let receipt = try ExportReceipt.read(ExportReceipt.location(root, job.id)), let saved = receipt.final
-    else { throw TransferError("保存記録を確認できないため、受信データを保持します。") }
-    guard try receipt.destination.matches(FileIdentity(fd: parent)) else { throw DestinationUnavailable() }
-    guard try saved.matches(FileIdentity.at(parent, job.outputName ?? metadata.name)) else {
-      throw TransferError("確定した項目が変わったため、受信データを保持します。")
-    }
-    try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
-      DispatchQueue.global(qos: .utility).async {
-        done.resume(with: Result { try Self.removeIfPresent(stage) })
+    // Finish this committed transaction even if a pause arrives during cleanup.
+    try await Task {
+      try await BlockingIO.run { _ in
+        let parent = open(dest.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard parent >= 0 else { throw OperationFailure("destination.open") }
+        defer { close(parent) }
+        guard let receipt = try ExportReceipt.read(ExportReceipt.location(root, job.id)), let saved = receipt.final
+        else { throw TransferError("保存記録を確認できないため、受信データを保持します。") }
+        guard try receipt.destination.matches(FileIdentity(fd: parent)) else { throw DestinationUnavailable() }
+        guard try saved.matches(FileIdentity.at(parent, job.outputName ?? metadata.name)) else {
+          throw TransferError("確定した項目が変わったため、受信データを保持します。")
+        }
+        try DurableFile.syncDirectory(parent)
+        try Self.removeIfPresent(stage)
       }
-    }
+    }.value
     if let current = index(job.id) {
       jobs[current].stagingCleared = true
       jobs[current].phase = .complete
@@ -1002,9 +1080,11 @@ final class TransferQueue {
     func rate(_ delta: Int64) -> Int64 {
       elapsed < 0.25 ? 0 : Int64(min(Double(Int64.max / 2), Double(delta) / elapsed))
     }
+    let idleSince = metrics[job.id]?.idleSince
     metrics[job.id] = TransferMetrics(
       down: rate(down), up: rate(up), peers: status.Peers,
       peerAddresses: status.PeerAddresses ?? [], trackerHost: status.TrackerHost, trackerState: status.TrackerState)
+    if status.result == "receiving" && down == 0 { metrics[job.id]?.idleSince = idleSince ?? now }
     lastTick[job.id] = (now, status.Downloaded, status.Uploaded)
     jobs[i].completed = status.Completed
     jobs[i].downloaded = min(Int64.max / 2, jobs[i].downloaded + down)

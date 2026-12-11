@@ -258,7 +258,7 @@ struct QueuePreferencesView: View {
 
     return Form {
       Section("アプリの更新") {
-        LabeledContent("インストール済み", value: "v\(appVersion)")
+        LabeledContent("起動中のバージョン", value: "v\(appVersion)")
         Link("GitHub Releases で新しいバージョンを確認", destination: URL(string: "https://github.com/lero003/suimyaku/releases")!)
       }
 

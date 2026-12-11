@@ -54,8 +54,17 @@ for binary in "$app/Contents/MacOS/Suimyaku" "$helper/Contents/MacOS/WorkerLaunc
 done
 python3 scripts/release-notices.py --go "$go" --output "$app/Contents/Resources/ThirdPartyNotices.txt"
 codesign --force --sign "$identity" --timestamp --options runtime --entitlements app/Config/Inherit.entitlements "$worker"
-codesign --force --sign "$identity" --timestamp --options runtime --entitlements app/Config/Worker.entitlements "$helper"
-codesign --force --sign "$identity" --timestamp --options runtime --entitlements app/Config/Main.entitlements "$app"
+# Derive the macOS group from the actual Developer ID signature.
+team=$(codesign -dv "$worker" 2>&1 | sed -n 's/^TeamIdentifier=//p')
+[[ "$team" =~ ^[A-Z0-9]{10}$ ]] || fail "No Developer ID team."
+for role in Main Worker; do
+    sed "s/TEAM_ID/$team/g" "app/Config/$role.entitlements" > "$work/$role.entitlements"
+done
+for bundle in "$app" "$helper"; do
+    plutil -insert SuimyakuGroup -string "$team.suimyaku" "$bundle/Contents/Info.plist"
+done
+codesign --force --sign "$identity" --timestamp --options runtime --entitlements "$work/Worker.entitlements" "$helper"
+codesign --force --sign "$identity" --timestamp --options runtime --entitlements "$work/Main.entitlements" "$app"
 codesign --verify --deep --strict -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$app"
 
 notarize() {

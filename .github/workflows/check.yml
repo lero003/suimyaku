@@ -14,4 +14,4 @@ jobs:
           go-version-file: worker/go.mod
           check-latest: true
           cache: false
-      - run: make check volume-checks
+      - run: make check volume-checks fd-checks

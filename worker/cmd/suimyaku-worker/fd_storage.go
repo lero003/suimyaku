@@ -1,0 +1,263 @@
+package main
+
+import (
+	"context"
+	"encoding/binary"
+	"io"
+	"net"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/anacrolix/torrent/metainfo"
+	"github.com/anacrolix/torrent/storage"
+	"golang.org/x/sys/unix"
+)
+
+func requestFD(socket *net.UnixConn, job, index uint32) (*os.File, error) {
+	var req [8]byte
+	binary.BigEndian.PutUint32(req[:4], job)
+	binary.BigEndian.PutUint32(req[4:], index)
+	if _, err := socket.Write(req[:]); err != nil {
+		return nil, err
+	}
+	return receiveFD(socket)
+}
+
+func receiveFD(socket *net.UnixConn) (*os.File, error) {
+	var req [1]byte
+	control := make([]byte, unix.CmsgSpace(4))
+	_, n, flags, _, err := socket.ReadMsgUnix(req[:1], control)
+	if err != nil {
+		return nil, err
+	}
+	messages, err := unix.ParseSocketControlMessage(control[:n])
+	if err != nil || len(messages) != 1 {
+		return nil, os.ErrPermission
+	}
+	fds, err := unix.ParseUnixRights(&messages[0])
+	if err != nil || len(fds) != 1 || flags&unix.MSG_CTRUNC != 0 {
+		for _, fd := range fds {
+			unix.Close(fd)
+		}
+		return nil, os.ErrPermission
+	}
+	unix.CloseOnExec(fds[0])
+	return os.NewFile(uintptr(fds[0]), "approved"), nil
+}
+
+// Each authenticated worker receives a single socketpair endpoint. It is
+// never shared with another job, including across private tracker retries.
+func openBroker(c *net.UnixConn) (*net.UnixConn, error) {
+	f, err := receiveFD(c)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	conn, err := net.FileConn(f)
+	if err != nil {
+		return nil, err
+	}
+	u, ok := conn.(*net.UnixConn)
+	if !ok {
+		conn.Close()
+		return nil, errProtocol
+	}
+	return u, nil
+}
+
+type fdEntry struct {
+	users   int
+	retired bool
+	index   int
+	file    *os.File
+}
+
+type fdStore struct {
+	socket       *net.UnixConn
+	job          uint32
+	limit        int
+	mu           sync.Mutex
+	lru          []*fdEntry // most recent first
+	ends         []int64
+	padding      []bool
+	borrowed     bool
+	writable     bool
+	metadataOnly bool
+	pieces       []storage.Completion
+	closed       chan struct{}
+}
+
+var _ storage.ClientImpl = (*fdStore)(nil)
+
+// Use v1 indices even for aligned hybrid pieces. Padding has no backing file.
+func (s *fdStore) OpenTorrent(ctx context.Context, info *metainfo.Info, _ metainfo.Hash) (storage.TorrentImpl, error) {
+	if s.ends != nil || s.limit <= 0 || !info.HasV1() || !compatibleLayout(info) || len(info.Files) > 50000 {
+		return storage.TorrentImpl{}, os.ErrInvalid
+	}
+	for file := range info.UpvertedV1Files() {
+		s.padding = append(s.padding, strings.Contains(file.Attr, "p"))
+		s.ends = append(s.ends, file.TorrentOffset+file.Length)
+	}
+	s.writable = true
+	s.pieces = make([]storage.Completion, info.NumPieces())
+	stop := context.AfterFunc(ctx, s.close)
+	return storage.TorrentImpl{
+		Piece: func(p metainfo.Piece) storage.PieceImpl { return fdPiece{s, p} },
+		CloseWriters: func() error {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			s.writable = false
+			s.flush()
+			return nil
+		},
+		Close: func() error { stop(); s.close(); return nil },
+	}, nil
+}
+
+func (s *fdStore) close() {
+	if !s.borrowed {
+		s.socket.Close()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	select {
+	case <-s.closed:
+		return
+	default:
+	}
+	s.flush()
+	close(s.closed)
+}
+
+func (e *fdEntry) retire() {
+	e.retired = true
+	if e.users == 0 {
+		e.file.Close()
+	}
+}
+func (s *fdStore) flush() {
+	for _, e := range s.lru {
+		e.retire()
+	}
+	s.lru = nil
+}
+
+// Serialize request/response pairs and cache updates only. An evicted
+// descriptor stays live through its last concurrent ReadAt or WriteAt.
+func (s *fdStore) acquire(index int, write bool) (*fdEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	select {
+	case <-s.closed:
+		return nil, os.ErrClosed
+	default:
+	}
+	if s.metadataOnly || (write && !s.writable) {
+		return nil, os.ErrPermission
+	}
+	for i, e := range s.lru {
+		if e.index == index {
+			copy(s.lru[1:i+1], s.lru[:i])
+			s.lru[0] = e
+			e.users++
+			return e, nil
+		}
+	}
+	if len(s.lru) == s.limit {
+		s.lru[s.limit-1].retire()
+		s.lru = s.lru[:s.limit-1]
+	}
+	if err := s.socket.SetDeadline(time.Now().Add(20 * time.Second)); err != nil {
+		return nil, err
+	}
+	file, err := requestFD(s.socket, s.job, uint32(index))
+	if err != nil {
+		if err != os.ErrPermission {
+			s.socket.Close()
+		} // Never reuse a desynchronized channel.
+		return nil, err
+	}
+	e := &fdEntry{index: index, file: file, users: 1}
+	s.lru = append(s.lru, nil)
+	copy(s.lru[1:], s.lru)
+	s.lru[0] = e
+	return e, nil
+}
+
+func (s *fdStore) release(e *fdEntry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e.users--
+	if e.retired && e.users == 0 {
+		e.file.Close()
+	}
+}
+
+type fdPiece struct {
+	s *fdStore
+	p metainfo.Piece
+}
+
+func (f fdPiece) MarkComplete() error    { return f.mark(true) }
+func (f fdPiece) MarkNotComplete() error { return f.mark(false) }
+func (f fdPiece) mark(complete bool) error {
+	f.s.mu.Lock()
+	defer f.s.mu.Unlock()
+	f.s.pieces[f.p.Index()] = storage.Completion{Ok: true, Complete: complete}
+	return nil
+}
+func (f fdPiece) Completion() storage.Completion {
+	f.s.mu.Lock()
+	defer f.s.mu.Unlock()
+	return f.s.pieces[f.p.Index()]
+}
+func (f fdPiece) ReadAt(b []byte, off int64) (int, error)  { return f.transfer(b, off, false) }
+func (f fdPiece) WriteAt(b []byte, off int64) (int, error) { return f.transfer(b, off, true) }
+
+func (f fdPiece) transfer(b []byte, off int64, write bool) (int, error) {
+	if off < 0 || int64(len(b)) > f.p.Length()-off {
+		return 0, os.ErrInvalid
+	}
+	s := f.s
+	position := f.p.Offset() + off
+	total := 0
+	for len(b) > 0 {
+		i := sort.Search(len(s.ends), func(i int) bool { return s.ends[i] > position })
+		if i == len(s.ends) {
+			return total, io.ErrUnexpectedEOF
+		}
+		var start int64
+		if i > 0 {
+			start = s.ends[i-1]
+		}
+		chunk := b[:min(int64(len(b)), s.ends[i]-position)]
+		if s.padding[i] {
+			if !write {
+				clear(chunk)
+			}
+			total += len(chunk)
+			position += int64(len(chunk))
+			b = b[len(chunk):]
+			continue
+		}
+		e, err := s.acquire(i, write)
+		if err != nil {
+			return total, err
+		}
+		op := e.file.ReadAt
+		if write {
+			op = e.file.WriteAt
+		}
+		n, err := op(chunk, position-start)
+		s.release(e)
+		total += n
+		if err != nil {
+			return total, err
+		}
+		b, position = b[n:], position+int64(n)
+	}
+	return total, nil
+}

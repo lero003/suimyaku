@@ -107,6 +107,7 @@ struct TransfersView: View {
 
   private var transferLayout: some View {
     VStack(spacing: 0) {
+      if queue.needsMigration { LegacyMigrationView(queue: queue) }
       if !queue.jobs.isEmpty {
         filterBar
         Divider()
@@ -734,21 +735,9 @@ struct TransfersView: View {
   }
 
   nonisolated private static func usage(check: BlockingIO.Check) throws -> Int64 {
-    guard let root = try? TransferSession.shared,
-      let e = FileManager.default.enumerator(
-        at: root, includingPropertiesForKeys: [.fileAllocatedSizeKey, .isRegularFileKey],
-        options: [.skipsHiddenFiles])
-    else { return 0 }
-    var total: Int64 = 0
-    for case let url as URL in e {
-      try check()
-      if let v = try? url.resourceValues(forKeys: [.fileAllocatedSizeKey, .isRegularFileKey]),
-        v.isRegularFile == true
-      {
-        total += Int64(v.fileAllocatedSize ?? 0)
-      }
+    try StagingDirectory.usage(in: TransferSession.shared, check: check).reduce(0) {
+      CapacityForecast.add($0, $1.bytes)
     }
-    return total
   }
 
   private func toggleRunState(_ job: TransferJob) {
@@ -780,8 +769,8 @@ struct TransfersView: View {
     }
   }
 
-  private func addMagnet(_ raw: String, _ publicDiscovery: Bool, _ folder: URL?, _ identity: FileIdentity?) throws {
-    let id = try queue.importMagnet(raw, publicDiscovery: publicDiscovery, folder: folder, expectedDestination: identity)
+  private func addMagnet(_ raw: String, _ publicDiscovery: Bool, _ folder: URL?, _ identity: FileIdentity?) async throws {
+    let id = try await queue.importMagnet(raw, publicDiscovery: publicDiscovery, folder: folder, expectedDestination: identity)
     selectImported(id)
     if let job = queue.job(id), job.magnet != nil || job.phase == .configure {
       pendingMagnetSetup = id
@@ -825,11 +814,13 @@ struct TransfersView: View {
   }
 
   private func remove(_ id: UUID, staging: Bool) {
-    do {
-      try queue.remove(id, staging: staging)
-      if commands.selectedJobID == id { commands.selectedJobID = nil }
-    } catch {
-      queue.notice = error.localizedDescription
+    Task {
+      do {
+        try await queue.remove(id, staging: staging)
+        if commands.selectedJobID == id { commands.selectedJobID = nil }
+      } catch {
+        queue.notice = error.localizedDescription
+      }
     }
   }
 }

@@ -62,13 +62,15 @@ struct FileSelectionSheet: View {
   @State private var showLimits: Bool
   @State private var error: String?
 
-  private let realFiles: [TorrentFile]
+  private var realFiles: [TorrentFile] { metadata.selectableFiles }
+  @State private var appliedFilter = ""
+  @State private var filtered: [TorrentFile]?
+  @State private var selectedBytes: Int64 = 0
 
   init(queue: TransferQueue, job: TransferJob, metadata: TorrentMetadata) {
     self.queue = queue
     self.job = job
     self.metadata = metadata
-    self.realFiles = metadata.files.filter { !$0.padding }
     _selection = State(initialValue: job.selected)
     _outputName = State(initialValue: job.outputName ?? metadata.name)
     _up = State(initialValue: String(job.upLimit))
@@ -76,24 +78,53 @@ struct FileSelectionSheet: View {
     _showLimits = State(initialValue: job.downLimit > 0 || job.upLimit > 0)
   }
 
-  private var visibleFiles: [TorrentFile] {
-    let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !q.isEmpty else { return realFiles }
-    return realFiles.filter { $0.path.localizedCaseInsensitiveContains(q) }
+  private var visibleFiles: [TorrentFile] { filtered ?? realFiles }
+
+  private func select(_ file: TorrentFile, _ on: Bool) {
+    if on {
+      if selection.insert(file.id).inserted { selectedBytes += file.length }
+    } else if selection.remove(file.id) != nil { selectedBytes -= file.length }
   }
 
-  private var selectedBytes: Int64 {
-    realFiles.reduce(0) { selection.contains($1.id) ? $0 + $1.length : $0 }
+  private func changeAll(_ on: Bool) {
+    guard filterText == appliedFilter else { return }
+    var updated = selection
+    var bytes = selectedBytes
+    for file in visibleFiles {
+      if on {
+        if updated.insert(file.id).inserted { bytes += file.length }
+      } else if updated.remove(file.id) != nil { bytes -= file.length }
+    }
+    selection = updated
+    selectedBytes = bytes
+    refreshCount += 1
+  }
+
+  private func filterFiles(_ text: String) async {
+    let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !q.isEmpty else { filtered = nil; appliedFilter = text; return }
+    let files = realFiles
+    do {
+      try await Task.sleep(for: .milliseconds(150))
+      let matches = try await BlockingIO.run { check in
+        try files.filter { file in
+          if file.id.isMultiple(of: 128) { try check() }
+          return file.path.localizedCaseInsensitiveContains(q)
+        }
+      }
+      guard !Task.isCancelled, text == filterText else { return }
+      appliedFilter = text
+      filtered = matches
+    } catch {}
   }
 
   private struct ForecastRequest: Equatable {
     let folder: URL?
-    let selection: Set<Int>
     let revision: Int
   }
 
   private var forecastRequest: ForecastRequest {
-    ForecastRequest(folder: folder, selection: selection, revision: refreshCount)
+    ForecastRequest(folder: folder, revision: refreshCount)
   }
 
   private var readyToStart: Bool {
@@ -115,7 +146,7 @@ struct FileSelectionSheet: View {
             .lineLimit(1)
             .truncationMode(.middle)
           Text(
-            "\(metadata.isPrivate ? "Private Torrent" : "Public Torrent") · 全\(realFiles.count)件 · \(UIFormat.bytes(realFiles.reduce(0) { $0 + $1.length }))"
+            "\(metadata.isPrivate ? "Private Torrent" : "Public Torrent") · 全\(realFiles.count)件 · \(UIFormat.bytes(metadata.selectableBytes))"
           )
           .uiFont(.caption)
           .foregroundStyle(.secondary)
@@ -148,12 +179,14 @@ struct FileSelectionSheet: View {
           .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
 
           Button("すべて選択") {
-            selection.formUnion(visibleFiles.map(\.id))
+            changeAll(true)
           }
+          .disabled(filterText != appliedFilter)
           .controlSize(.small)
           Button("解除") {
-            selection.subtract(visibleFiles.map(\.id))
+            changeAll(false)
           }
+          .disabled(filterText != appliedFilter)
           .controlSize(.small)
         }
       }
@@ -162,7 +195,7 @@ struct FileSelectionSheet: View {
         Toggle(
           isOn: Binding(
             get: { selection.contains(file.id) },
-            set: { if $0 { selection.insert(file.id) } else { selection.remove(file.id) } }
+            set: { select(file, $0); refreshCount += 1 }
           )
         ) {
           HStack(spacing: 8) {
@@ -278,6 +311,8 @@ struct FileSelectionSheet: View {
     .uiFont(.callout)
     .disabled(saving)
     .interactiveDismissDisabled(saving)
+    .onAppear { selectedBytes = realFiles.reduce(0) { selection.contains($1.id) ? $0 + $1.length : $0 } }
+    .task(id: filterText) { await filterFiles(filterText) }
     .task(id: forecastRequest) { await refreshForecast(forecastRequest) }
     .task(id: saving) { if saving { await startTransfer() } }
   }
@@ -294,16 +329,17 @@ struct FileSelectionSheet: View {
           .uiFont(.caption)
       }
     }
-    if let forecast, forecastFor == forecastRequest {
+    if let forecast, forecastFor?.folder == folder, !selection.isEmpty, forecastError == nil {
       ForEach(forecast.volumes, id: \.label) { volume in
         VStack(alignment: .leading, spacing: 2) {
           Text("\(volume.label)　必要 \(UIFormat.bytes(volume.required)) ／ 空き \(UIFormat.bytes(volume.available))")
+          if volume.reserved > 0 { Text("うち他ジョブの予約分 \(UIFormat.bytes(volume.reserved))") }
           if volume.shortfall > 0 { Text("あと \(UIFormat.bytes(volume.shortfall)) 必要です。") }
         }
         .uiFont(.caption, monospacedDigit: true)
         .foregroundStyle(volume.shortfall > 0 ? Color.red : Color.secondary)
       }
-      Text("予測には他の設定済みジョブ、境界pieceと2 GiBの確保分を含みます。")
+      Text(forecastFor == forecastRequest ? "停止中を含む他ジョブの予約分、境界pieceと2 GiBの確保分を含みます。" : "必要容量を再計算中…")
         .uiFont(.caption2).foregroundStyle(.secondary)
     } else if let forecastError {
       Text(forecastError).uiFont(.caption).foregroundStyle(.red)
@@ -313,13 +349,12 @@ struct FileSelectionSheet: View {
   }
 
   private func refreshForecast(_ request: ForecastRequest) async {
-    forecast = nil
-    forecastFor = nil
     forecastError = nil
-    guard let folder = request.folder, !request.selection.isEmpty else { return }
+    guard let folder = request.folder, !selection.isEmpty else { forecast = nil; forecastFor = nil; return }
     do {
+      try await Task.sleep(for: .milliseconds(200))
       let value = try await queue.capacityForecast(
-        id: job.id, metadata: metadata, selection: request.selection, folder: folder)
+        id: job.id, metadata: metadata, selection: selection, folder: folder)
       guard !Task.isCancelled, request == forecastRequest else { return }
       forecast = value
       forecastFor = request
@@ -348,7 +383,8 @@ struct MagnetSheet: View {
   let queue: TransferQueue
   @Binding var magnet: String
   @Binding var publicDiscovery: Bool
-  let onSubmit: (String, Bool, URL?, FileIdentity?) throws -> Void
+  let onSubmit: (String, Bool, URL?, FileIdentity?) async throws -> Void
+  @State private var submitting = false
 
   @Environment(\.dismiss) private var dismiss
   @Environment(\.uiFontScale) private var fontScale
@@ -445,11 +481,7 @@ struct MagnetSheet: View {
         Button("キャンセル") { dismiss() }
           .keyboardShortcut(.cancelAction)
         Button(hasMetadata ? "転送を表示" : "メタデータを取得") {
-          do {
-            try onSubmit(magnet.trimmingCharacters(in: .whitespacesAndNewlines),
-              publicDiscovery && queue.settings.discovery, folder, identity)
-            dismiss()
-          } catch { self.error = error.localizedDescription }
+          submitting = true
         }
         .keyboardShortcut(.defaultAction)
         .buttonStyle(.borderedProminent)
@@ -458,6 +490,17 @@ struct MagnetSheet: View {
       }
     }
     .padding(20)
+    .disabled(submitting)
+    .interactiveDismissDisabled(submitting)
+    .task(id: submitting) {
+      guard submitting else { return }
+      defer { submitting = false }
+      do {
+        try await onSubmit(magnet.trimmingCharacters(in: .whitespacesAndNewlines),
+          publicDiscovery && queue.settings.discovery, folder, identity)
+        dismiss()
+      } catch { self.error = error.localizedDescription }
+    }
     .frame(width: (480 * (1 + (fontScale - 1) * 0.4)).rounded())
     .uiFont(.callout)
   }

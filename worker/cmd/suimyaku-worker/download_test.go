@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -170,7 +171,24 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			input := transferInput{planBytes, encoded.Bytes()}
+			dir := filepath.Join(job, "payload")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			var approved []*os.File
+			if !magnet {
+				for f := range info.UpvertedV1Files() {
+					name := keyedPath(strings.Join(f.PathComponents(&info), "/"))
+					file, err := os.Create(filepath.Join(dir, name))
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { file.Close() })
+					approved = append(approved, file)
+				}
+			}
+			broker := startFDStore(t, 1, approved, 2)
+			input := transferInput{plan: planBytes, torrent: encoded.Bytes(), broker: broker.socket}
 			server, controller := net.Pipe()
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			ops := make(chan request)
@@ -305,7 +323,7 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 			exited := make(chan error, 1)
 			go func() {
 				defer server.Close()
-				exited <- runTransfer(ctx, "job", job, ops, server, false, fixtureNetwork{}, transferInput{plan, encoded.Bytes()})
+				exited <- runTransfer(ctx, "job", job, ops, server, false, fixtureNetwork{}, transferInput{plan: plan, torrent: encoded.Bytes()})
 			}()
 			defer func() { cancel(); controller.Close(); <-exited }()
 			_ = controller.SetReadDeadline(time.Now().Add(10 * time.Second))

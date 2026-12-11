@@ -25,6 +25,7 @@ struct StagingButton: View {
 private struct StagingView: View {
   let queue: TransferQueue
   @Binding var bytes: Int64
+  @Environment(\.uiFontScale) private var fontScale
   @Environment(\.dismiss) private var dismiss
   @State private var entries: [StagingDirectory.Usage]?
   @State private var selection: StagingDirectory.Usage?
@@ -56,6 +57,7 @@ private struct StagingView: View {
       }.frame(maxWidth: .infinity, maxHeight: .infinity)
       if let error { Text(error).foregroundStyle(.red).uiFont(.caption) }
       HStack {
+        if !queue.needsMigration { LegacyMigrationView(queue: queue, compact: true) }
         Button("更新") { revision += 1 }.disabled(removing)
         if queue.hasWorkers { Text("処理中は整理できません。").uiFont(.caption) }
         Spacer()
@@ -63,7 +65,8 @@ private struct StagingView: View {
       }
     }
     .padding(20)
-    .frame(width: 540, height: 390)
+    .frame(width: 540 + 360 * (fontScale - 1), height: 390 * fontScale)
+    .uiFont(.callout)
     .interactiveDismissDisabled(removing)
     .task(id: revision) { await refresh() }
     .alert("一覧から削除したジョブの受信データを削除しますか？", isPresented: Binding(
@@ -122,5 +125,60 @@ private struct StagingView: View {
         self.error = "削除できませんでした。使用量を更新して対象を確認してください。"
       }
     }
+  }
+}
+
+private struct MigrationSource: Identifiable {
+  let id = UUID()
+  let url: URL?
+}
+
+struct LegacyMigrationView: View {
+  let queue: TransferQueue
+  var compact = false
+  @State private var source: MigrationSource?
+  @State private var confirming = false
+  @State private var failure: String?
+
+  var body: some View {
+    HStack {
+      if !compact {
+        VStack(alignment: .leading) {
+          Text("旧版の受信データを引き継ぎますか？").uiFont(.headline)
+          Text("転送は一時停止中です。ホームの Library/SuimyakuStaging を選択すると移行できます。")
+            .uiFont(.caption)
+        }
+        Spacer()
+        Button("引き継がない") { confirming = true }
+      }
+      Button(queue.cleaningStaging ? "移行中…" : "旧版から移行…") {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = false
+        panel.directoryURL = try? TransferSession.legacy
+        panel.prompt = "このフォルダから移行"
+        panel.message = "旧版の SuimyakuStaging フォルダを選択してください。受信データをアプリ内に移動します。"
+        panel.begin { response in
+          if response == .OK, let url = panel.url { source = MigrationSource(url: url) }
+        }
+      }
+    }
+    .padding(compact ? 0 : 12)
+    .disabled(!queue.canCleanStaging || source != nil)
+    .confirmationDialog("旧版の受信データを引き継がずに進みますか？", isPresented: $confirming) {
+      Button("引き継がない") { source = MigrationSource(url: nil) }
+    } message: {
+      Text("旧版のデータは残ります。再受信を始めると同じジョブには移行できません。")
+    }
+    .task(id: source?.id) {
+      guard let request = source else { return }
+      defer { source = nil }
+      do { try await queue.migrateStaging(request.url) }
+      catch { failure = (error as? TransferError)?.message ?? "既存のデータやアクセス権を確認してください。移行済みのデータは上書きしません。" }
+    }
+    .alert("移行できません", isPresented: Binding(
+      get: { failure != nil }, set: { if !$0 { failure = nil } }
+    )) { Button("閉じる") {} } message: { Text(failure ?? "") }
   }
 }

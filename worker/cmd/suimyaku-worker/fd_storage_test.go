@@ -9,7 +9,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"sort"
 	"sync"
 	"testing"
 	"time"
@@ -37,165 +36,6 @@ func serveFDs(socket *net.UnixConn, job uint32, approved []*os.File) {
 			return
 		}
 	}
-}
-
-func requestFD(socket *net.UnixConn, job, index uint32) (*os.File, error) {
-	var req [8]byte
-	binary.BigEndian.PutUint32(req[:4], job)
-	binary.BigEndian.PutUint32(req[4:], index)
-	if _, err := socket.Write(req[:]); err != nil {
-		return nil, err
-	}
-	control := make([]byte, unix.CmsgSpace(4))
-	_, n, flags, _, err := socket.ReadMsgUnix(req[:1], control)
-	if err != nil {
-		return nil, err
-	}
-	messages, err := unix.ParseSocketControlMessage(control[:n])
-	if err != nil || len(messages) != 1 {
-		return nil, os.ErrPermission
-	}
-	fds, err := unix.ParseUnixRights(&messages[0])
-	if err != nil || len(fds) != 1 || flags&unix.MSG_CTRUNC != 0 {
-		for _, fd := range fds {
-			unix.Close(fd)
-		}
-		return nil, os.ErrPermission
-	}
-	unix.CloseOnExec(fds[0])
-	return os.NewFile(uintptr(fds[0]), "approved"), nil
-}
-
-type fdEntry struct {
-	index int
-	file  *os.File
-}
-
-type fdStore struct {
-	socket *net.UnixConn
-	job    uint32
-	limit  int
-	mu     sync.Mutex
-	lru    []fdEntry // most recent first
-	ends   []int64
-	pieces []storage.Completion
-	closed chan struct{}
-}
-
-var _ storage.ClientImpl = (*fdStore)(nil)
-
-// Single torrent per worker. For this experiment the context is the whole
-// job lifetime and input is the controller's validated v1 layout.
-func (s *fdStore) OpenTorrent(ctx context.Context, info *metainfo.Info, _ metainfo.Hash) (storage.TorrentImpl, error) {
-	if s.ends != nil || s.limit <= 0 || info.HasV2() {
-		return storage.TorrentImpl{}, os.ErrInvalid
-	}
-	for file := range info.UpvertedV1Files() {
-		s.ends = append(s.ends, file.TorrentOffset+file.Length)
-	}
-	s.pieces = make([]storage.Completion, info.NumPieces())
-	stop := context.AfterFunc(ctx, s.close)
-	return storage.TorrentImpl{
-		Piece: func(p metainfo.Piece) storage.PieceImpl { return fdPiece{s, p} },
-		Close: func() error { stop(); s.close(); return nil },
-	}, nil
-}
-
-func (s *fdStore) close() {
-	s.socket.Close() // interrupt a pending request before waiting on the lock
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	select {
-	case <-s.closed:
-		return
-	default:
-	}
-	for _, entry := range s.lru {
-		entry.file.Close()
-	}
-	s.lru = nil
-	close(s.closed)
-}
-
-// Serialized with ReadAt/WriteAt so eviction cannot race in-flight I/O.
-func (s *fdStore) file(index int) (*os.File, error) {
-	for i, entry := range s.lru {
-		if entry.index == index {
-			copy(s.lru[1:i+1], s.lru[:i])
-			s.lru[0] = entry
-			return entry.file, nil
-		}
-	}
-	if len(s.lru) == s.limit {
-		s.lru[s.limit-1].file.Close()
-		s.lru = s.lru[:s.limit-1]
-	}
-	file, err := requestFD(s.socket, s.job, uint32(index))
-	if err != nil {
-		return nil, err
-	}
-	s.lru = append(s.lru, fdEntry{})
-	copy(s.lru[1:], s.lru)
-	s.lru[0] = fdEntry{index, file}
-	return file, nil
-}
-
-type fdPiece struct {
-	s *fdStore
-	p metainfo.Piece
-}
-
-func (f fdPiece) MarkComplete() error    { return f.mark(true) }
-func (f fdPiece) MarkNotComplete() error { return f.mark(false) }
-func (f fdPiece) mark(complete bool) error {
-	f.s.mu.Lock()
-	defer f.s.mu.Unlock()
-	f.s.pieces[f.p.Index()] = storage.Completion{Ok: true, Complete: complete}
-	return nil
-}
-func (f fdPiece) Completion() storage.Completion {
-	f.s.mu.Lock()
-	defer f.s.mu.Unlock()
-	return f.s.pieces[f.p.Index()]
-}
-func (f fdPiece) ReadAt(b []byte, off int64) (int, error)  { return f.transfer(b, off, false) }
-func (f fdPiece) WriteAt(b []byte, off int64) (int, error) { return f.transfer(b, off, true) }
-
-func (f fdPiece) transfer(b []byte, off int64, write bool) (int, error) {
-	if off < 0 || int64(len(b)) > f.p.Length()-off {
-		return 0, os.ErrInvalid
-	}
-	s := f.s
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	position := f.p.Offset() + off
-	total := 0
-	for len(b) > 0 {
-		i := sort.Search(len(s.ends), func(i int) bool { return s.ends[i] > position })
-		if i == len(s.ends) {
-			return total, io.ErrUnexpectedEOF
-		}
-		file, err := s.file(i)
-		if err != nil {
-			return total, err
-		}
-		var start int64
-		if i > 0 {
-			start = s.ends[i-1]
-		}
-		chunk := b[:min(int64(len(b)), s.ends[i]-position)]
-		op := file.ReadAt
-		if write {
-			op = file.WriteAt
-		}
-		n, err := op(chunk, position-start)
-		total += n
-		if err != nil {
-			return total, err
-		}
-		b, position = b[n:], position+int64(n)
-	}
-	return total, nil
 }
 
 func startFDStore(tb testing.TB, job uint32, approved []*os.File, limit int) *fdStore {
@@ -349,4 +189,45 @@ func BenchmarkFDStore(b *testing.B) {
 		cached += len(s.lru)
 	}
 	b.ReportMetric(float64(cached), "cached-FDs")
+}
+
+func TestPaddingAndBusyDescriptor(t *testing.T) {
+	dir := t.TempDir()
+	s := startFDStore(t, 1, []*os.File{fixtureFD(t, dir, 2), nil, fixtureFD(t, dir, 4)}, 1)
+	info := metainfo.Info{PieceLength: 4, Pieces: make([]byte, 40),
+		Files: []metainfo.FileInfo{{Length: 2}, {Length: 2}, {Length: 4}}}
+	info.Files[1].Attr = "p"
+	store, err := s.OpenTorrent(t.Context(), &info, metainfo.Hash{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	first, second := store.Piece(info.Piece(0)), store.Piece(info.Piece(1))
+	if n, err := first.WriteAt([]byte("test"), 0); err != nil || n != 4 {
+		t.Fatal(n, err)
+	}
+	var out [4]byte
+	if _, err := first.ReadAt(out[:], 0); err != nil || string(out[:]) != "te\x00\x00" {
+		t.Fatal("padding did not read as zero", out, err)
+	}
+	busy, err := s.acquire(0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.WriteAt([]byte("next"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := busy.file.Stat(); err != nil {
+		t.Fatal("busy FD closed on eviction", err)
+	}
+	s.release(busy)
+	if _, err := busy.file.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatal("retired FD leaked", err)
+	}
+	if err := store.CloseWriters(); err != nil || len(s.lru) != 0 {
+		t.Fatal("writer cache not drained", err)
+	}
+	if _, err := second.WriteAt([]byte("next"), 0); !errors.Is(err, os.ErrPermission) {
+		t.Fatal("write after CloseWriters", err)
+	}
 }

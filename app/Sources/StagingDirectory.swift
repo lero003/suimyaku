@@ -30,6 +30,27 @@ final class StagingDirectory {
     return fstat(parent, &root) == 0 && fstat(child, &job) == 0 && root.st_dev == job.st_dev
   }
 
+  func openPayload() throws -> FileHandle {
+    if mkdirat(fd, "payload", 0o700) != 0 && errno != EEXIST { throw ProbeError.staging }
+    let child = openat(fd, "payload", Self.flags)
+    guard child >= 0 else { throw OperationFailure("broker.payload") }
+    guard Self.sameVolume(fd, child) else { close(child); throw ProbeError.staging }
+    return FileHandle(fileDescriptor: child, closeOnDealloc: true)
+  }
+
+  static func openFile(in payload: FileHandle, name: String, readOnly: Bool) throws -> Int32 {
+    guard isStorageName(name) else { throw ProbeError.staging }
+    let parent = payload.fileDescriptor
+    let access = readOnly ? O_RDONLY : (O_RDWR | O_CREAT)
+    let file = openat(parent, name, access | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
+    guard file >= 0 else { throw OperationFailure("broker.open") }
+    var st = stat()
+    guard fstat(file, &st) == 0, st.st_mode & S_IFMT == S_IFREG, st.st_nlink == 1,
+      st.st_uid == getuid(), sameVolume(parent, file)
+    else { close(file); throw ProbeError.staging }
+    return file
+  }
+
   private static func eachName(in directory: Int32, _ visit: (String) throws -> Void) throws {
     let copy = openat(directory, ".", flags)
     guard copy >= 0 else { throw ProbeError.staging }
@@ -73,6 +94,44 @@ final class StagingDirectory {
   // Include paused jobs and data intentionally left behind by "一覧から削除".
   static func migrate(in shared: URL) throws {
     try visitJobs(in: shared) { _, directory in try directory.removeLegacyInputs() }
+  }
+
+  // The user grants access to the old root once. Move whole, recognized
+  // jobs with exclusive rename. A retry skips jobs that already moved.
+  static func relocate(from old: URL, to destination: URL, check: BlockingIO.Check) throws -> Int {
+    try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true,
+      attributes: [.posixPermissions: 0o700])
+    let source = open(old.path, flags)
+    guard source >= 0 else { throw OperationFailure("migration.open") }
+    defer { close(source) }
+    let target = open(destination.path, flags)
+    guard target >= 0 else { throw OperationFailure("migration.destination") }
+    defer { close(target) }
+    guard sameVolume(source, target) else { throw OperationFailure("migration.volume", EXDEV) }
+    var names = [String]()
+    try eachName(in: source) { name in
+      if let id = UUID(uuidString: name), id.uuidString.lowercased() == name { names.append(name) }
+    }
+    var moved = 0
+    for name in names {
+      try check()
+      guard let id = UUID(uuidString: name) else { continue }
+      let child = openat(source, name, flags)
+      guard child >= 0 else { throw ProbeError.staging }
+      let job = StagingDirectory(fd: child)
+      defer { withExtendedLifetime(job) {} }
+      guard sameVolume(source, child) else { throw ProbeError.staging }
+      try job.removeLegacyInputs()
+      let row = try job.measure(id: id, check: check)
+      var state = stat()
+      guard row.recognized, fstatat(source, name, &state, AT_SYMLINK_NOFOLLOW) == 0,
+        state.st_mode & S_IFMT == S_IFDIR, state.st_ino == row.inode,
+        renameatx_np(source, name, target, name, UInt32(RENAME_EXCL)) == 0
+      else { throw ProbeError.staging }
+      moved += 1
+    }
+    if moved > 0 { _ = fsync(target); _ = fsync(source) }
+    return moved
   }
 
   private static func visitJobs(

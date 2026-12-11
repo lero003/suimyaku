@@ -4,6 +4,7 @@ import Foundation
 struct VolumeSpaceEstimate: Sendable {
   let label: String
   let available, required: Int64
+  let reserved: Int64
   var shortfall: Int64 { max(0, required - available) }
 }
 
@@ -16,7 +17,7 @@ struct CapacityForecast: Sendable {
       throw TransferError(
         insufficient.map {
           "\($0.label)容量不足（空き \($0.available) B、必要 \($0.required) B、"
-            + "不足 \($0.shortfall) B、確保分 \(VerifiedExport.reserve) B）。"
+            + "不足 \($0.shortfall) B、確保分 2 GiB（\(VerifiedExport.reserve) B））。"
         }.joined(separator: "\n"))
     }
   }
@@ -35,12 +36,12 @@ struct CapacityForecast: Sendable {
       return Self(volumes: [
         .init(
           label: "Staging・保存先", available: min(stagingFree, outputFree),
-          required: add(VerifiedExport.reserve, add(stage, output)))
+          required: add(VerifiedExport.reserve, add(stage, output)), reserved: add(stagingReservations, outputReservations))
       ])
     }
     return Self(volumes: [
-      .init(label: "Staging", available: stagingFree, required: add(VerifiedExport.reserve, stage)),
-      .init(label: "保存先", available: outputFree, required: add(VerifiedExport.reserve, output)),
+      .init(label: "Staging", available: stagingFree, required: add(VerifiedExport.reserve, stage), reserved: stagingReservations),
+      .init(label: "保存先", available: outputFree, required: add(VerifiedExport.reserve, output), reserved: outputReservations),
     ])
   }
 }

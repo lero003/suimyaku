@@ -117,6 +117,8 @@ struct TorrentMetadata: Sendable {
   let pieceLength: Int64
   let hashes: Data
   let files: [TorrentFile]
+  let selectableFiles: [TorrentFile]
+  let selectableBytes: Int64
   let size: Int64
   let isPrivate: Bool
   let v2Hash: String?
@@ -216,6 +218,8 @@ struct TorrentMetadata: Sendable {
     self.name = name
     self.pieceLength = piece
     self.files = files
+    selectableFiles = files.filter { !$0.padding }
+    selectableBytes = selectableFiles.reduce(0) { $0 + $1.length }
     self.size = offset
     self.hashes = data.subdata(in: pieces)
     self.rawInfo = data.subdata(in: info.range)

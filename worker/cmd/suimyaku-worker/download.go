@@ -12,13 +12,12 @@ import (
 	"net"
 	"net/url"
 	"os"
-	"path/filepath"
+
 	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	g "github.com/anacrolix/generics"
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/anacrolix/torrent/storage"
@@ -285,17 +284,10 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	cfg.DownloadRateLimiter = limiter(plan.DownBPS)
 	cfg.UploadRateLimiter = limiter(plan.UpBPS)
 	cfg.Slogger = slog.New(slog.NewTextHandler(io.Discard, nil))
-	root := filepath.Join(job, "payload")
-	if err := os.Mkdir(root, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+	root, store, err := transferStorage(job, input.broker, metadataOnly)
+	if err != nil {
 		return failed("storage")
 	}
-	if st, err := os.Lstat(root); err != nil || !st.IsDir() {
-		return failed("storage")
-	}
-	store := storage.NewFileOpts(storage.NewFileClientOpts{ClientBaseDir: root, PieceCompletion: storage.NewMapPieceCompletion(), UsePartFiles: g.Some(false), DisableMmap: true, KeepFileModes: true,
-		FilePathMaker: func(o storage.FilePathMakerOpts) string {
-			return keyedPath(strings.Join(o.File.PathComponents(o.Info), "/"))
-		}})
 	defer store.Close()
 	cfg.DefaultStorage = store
 	cfg.DataDir = root
@@ -322,10 +314,22 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		}()
 		defer func() { cancel(); <-announceDone }()
 	}
+	updatePeers := func() {
+		status.PeerAddresses = nil
+		for _, p := range t.PeerConns() {
+			if len(status.PeerAddresses) >= 16 {
+				break
+			}
+			if a, ok := p.RemoteAddr.(interface{ String() string }); ok {
+				status.PeerAddresses = append(status.PeerAddresses, a.String())
+			}
+		}
+	}
 	if metadataOnly {
 		status.Result = "metadata"
 		for {
 			status.Peers = t.Stats().ActivePeers
+			updatePeers()
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -425,15 +429,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		}
 		stats := t.Stats()
 		status.Peers = stats.ActivePeers
-		status.PeerAddresses = nil
-		for _, p := range t.PeerConns() {
-			if len(status.PeerAddresses) >= 16 {
-				break
-			}
-			if a, ok := p.RemoteAddr.(interface{ String() string }); ok {
-				status.PeerAddresses = append(status.PeerAddresses, a.String())
-			}
-		}
+		updatePeers()
 		status.Uploaded = stats.BytesWrittenData.Int64()
 		status.Downloaded = stats.BytesReadUsefulData.Int64()
 		status.Completed = 0
@@ -500,3 +496,17 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		}
 	}
 }
+
+// The path-based fixture is compiled only into the loopback test binary.
+func transferStorage(job string, broker *net.UnixConn, metadata bool) (string, storage.ClientImplCloser, error) {
+	if broker == nil {
+		return fixtureStorage(job)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", nil, err
+	}
+	return home, &fdStore{socket: broker, job: 1, limit: 32, closed: make(chan struct{}), borrowed: true, metadataOnly: metadata}, nil
+}
+
+func (s *fdStore) Close() error { s.close(); return nil }

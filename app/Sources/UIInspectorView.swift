@@ -283,7 +283,7 @@ struct TransferInspectorView: View {
     InspectorCard(title: "接続ピア (\(m?.peers ?? 0))") {
       let addresses = m?.peerAddresses ?? []
       if addresses.isEmpty {
-        Text(queue.isRunning(job.id) ? "接続中のピアはありません。" : "転送停止中")
+        Text((m?.peers ?? 0) > 0 ? "ピアの情報を取得中です。" : (queue.isRunning(job.id) ? "接続中のピアはありません。" : "転送停止中"))
           .uiFont(.caption)
           .foregroundStyle(.secondary)
       } else {

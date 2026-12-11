@@ -1,6 +1,6 @@
 # 転送と保存のアーキテクチャ
 
-この文書はv0.2.0を対象とする。[v0.1.0の設計](https://github.com/lero003/suimyaku/blob/v0.1.0/docs/architecture.md)と異なる箇所がある。
+この文書はv0.3.0を対象とする。[v0.2.0の設計](https://github.com/lero003/suimyaku/blob/v0.2.0/docs/architecture.md)も参照できる。
 
 ## プロセスと永続化
 
@@ -8,12 +8,12 @@ SwiftUIメインがキュー、利用者の選択、保存の最終判断を持�
 
 | 実行主体 | 権限・保存先 |
 | --- | --- |
-| メイン | メイン専用コンテナ、共有Staging、利用者が選んだ保存先、ローカルIPC。保存先はセキュリティスコープ付きブックマークにする |
-| ワーカー | 独立コンテナ、共有Staging、ネットワーク。保存先のブックマークは渡さない |
-| 共有領域 | `~/Library/SuimyakuStaging/<jobID>/`。全ワーカーで共有し、ジョブごとのOS隔離は行わない |
-| メイン専用領域 | コンテナ内の `Library/Application Support/Suimyaku/Transfers/`。受理したメタデータ、選択内容、ブックマーク、キューを保持する |
+| メイン | メイン専用コンテナ、専用Staging、利用者が選んだ保存先、ローカルIPC。保存先はセキュリティスコープ付きブックマークにする |
+| ワーカー | 独立コンテナ、ネットワーク、承認された受信ファイルの記述子（FD）。保存先のブックマークやStagingのディレクトリ権限は渡さない |
+| 配布版のApp Group | IPCの起動ロックと待受ソケット。受信データや転送条件を置かない |
+| メイン専用領域 | コンテナ内の `Library/Application Support/Suimyaku/Transfers/`。受理したメタデータ、選択内容、ブックマーク、キューを保持する。受信データは同じコンテナの `Suimyaku/Staging/<jobID>/payload/` に置く |
 
-メインとヘルパーはHardened Runtimeを使い、開発ビルドはアドホック署名、配布ビルドはDeveloper ID署名を使用する。メインはLaunchServicesから別bundle IDのヘルパーを起動し、ヘルパーはSandboxを継承するGoバイナリに `exec` する。両ビルドともStaging共有とUnixソケットに一時例外を使用する。ジョブ単位の権限分離と一時例外の解消は[ロードマップ](roadmap.md)に記載した。[署名設定](../app/Config/)・[AppleのApp Sandbox資料](https://developer.apple.com/documentation/security/accessing-files-from-the-macos-app-sandbox)
+メインとヘルパーはHardened Runtimeを使い、開発ビルドはアドホック署名、配布ビルドはDeveloper ID署名を使用する。メインはLaunchServicesから別bundle IDのヘルパーを起動し、ヘルパーはSandboxを継承するGoバイナリに `exec` する。配布版では署名のTeam IDを使って[App Group](https://developer.apple.com/documentation/BundleResources/Entitlements/com.apple.security.application-groups)を設定し、両プロセスがシステムからグループのURLを取得する。Unixソケットのパス長上限は残る。アドホック署名の開発版は専用のDebug権限設定を使い、標準ホームの旧IPCパスを利用する。スモーク試験専用のヘルパーだけが旧Stagingへ直接書き込む。
 
 ## ジョブの流れ
 
@@ -38,7 +38,9 @@ IPCはモード0600のUnixドメインソケットとLF区切りのJSON。メイ
 
 初回の `download`・`rehash` では、JSONヘッダーの直後に転送条件（`planBytes`、最大4 MiB）とTorrent（`torrentBytes`、最大32 MiB）を指定バイト数だけ送る。Magnetでは入力Torrentを送らず、`resolved` 応答に解決したTorrentを続けて返す。ステータスの取得には本文を付けない。途中切断や不正な長さを拒否し、ファイル経由の受け渡しには戻さない。
 
-通常版はキューの排他ロックを取得後、ワーカー起動前に旧版の `input.torrent`・`plan.json`・`resolved.torrent` と書き込み途中の一時ファイルを整理する。一時停止中・一覧外のUUIDディレクトリも対象にし、`payload` とメイン専用の入力を保持する。通常版では他ジョブの受信領域へのアクセス権が引き続きある。`make fd-checks` は別の署名済みアプリとテスト専用領域で、ファイル権限を外した2ワーカーに `SCM_RIGHTS` で承認済みFDだけを渡せるか確認する。
+メインは接続元のPIDを確認し、ジョブごとのsocketpairの一端を `SCM_RIGHTS` で渡す。ワーカーはこの専用接続でプロトコル番号とv1のファイル番号を送る。メインは選択pieceに掛かる通常ファイルだけを `openat` と `O_NOFOLLOW` で開き、所有者、ボリューム、リンク数、種類を確認してFDを返し、送信側では直ちに閉じる。ワーカーから任意のパスやジョブIDは指定できない。許可単位はファイル全体なので境界pieceの隣接ファイルも含む。Magnet取得中は許可ゼロ、再ハッシュは読み取り専用。Go側は最大32件のLRUを持ち、追い出されたFDは進行中の入出力が終わると閉じる。パディングはゼロとして処理する。
+
+旧版のキュー読み込み時には移行の選択が済むまでスケジュールと再ハッシュを保留する。利用者が許可した旧フォルダのUUIDディレクトリを検査し、既知の古い入力を整理した後、同一ボリュームで上書きなしのrenameを行う。キューと保存記録は一時ファイルに書き、同期してから置き換える。出力にも `F_FULLFSYNC` を試み、非対応なら `fsync` を使う。確定後に親ディレクトリの同期を試みる。ディレクトリ同期の対応や媒体の電源断耐性は環境に依存する。
 
 PublicではDHT・PEXを設定できる。PrivateではDHT・PEX・自動ポート開放・着信ピアを無効にし、アクティブな指定トラッカーの応答にある宛先だけにTCP発信する。着信ポートの広告値は0。初回接続で次候補があれば1秒、2秒の間隔で再試行してから切り替える。最後の候補、または接続が成立したトラッカーでは、再試行間隔を1秒から32秒まで順に倍増させる。全体を取得するとcompletedを一度送る。通知に失敗しても保存処理は続き、終了時にstoppedを送る。全候補が失敗するとジョブを停止する。Webseed、WebTorrent、LPDは使用しない。[BEP 27](https://www.bittorrent.org/beps/bep_0027.html)
 

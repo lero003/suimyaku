@@ -45,7 +45,23 @@ enum TransferSession {
       "3分間でメタデータを取得できませんでした。ピアの状況やトラッカーを確認して再開するか、同じTorrentファイルを追加してください。（magnet.timeout）")
   }
 
+  // Only the IPC endpoint lives in the group. Data stays in the main sandbox.
   static var shared: URL {
+    get throws {
+      try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+        appropriateFor: nil, create: true).appendingPathComponent("Suimyaku/Staging")
+    }
+  }
+  static var ipc: URL {
+    get throws {
+      guard let group = Bundle.main.object(forInfoDictionaryKey: "SuimyakuGroup") as? String
+      else { return try legacy }
+      guard let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)
+      else { throw ProbeError.setup }
+      return url
+    }
+  }
+  static var legacy: URL {
     get throws {
       guard let user = getpwuid(getuid()) else { throw ProbeError.setup }
       return URL(fileURLWithPath: String(cString: user.pointee.pw_dir)).appendingPathComponent(
@@ -53,7 +69,7 @@ enum TransferSession {
     }
   }
   static func receive(
-    id: UUID, input: Data?, plan: WorkerPlan, rehash: Bool = false,
+    id: UUID, input: Data?, metadata: TorrentMetadata?, selection: Set<Int>, plan: WorkerPlan, rehash: Bool = false,
     update: @Sendable (WorkerStatus) async throws -> Bool
   ) async throws {
     struct Command: Encodable {
@@ -71,8 +87,16 @@ enum TransferSession {
     guard encoded.count <= 4 * 1024 * 1024, magnet == (input == nil),
       input.map({ (1...TorrentMetadata.maxBytes).contains($0.count) }) ?? !rehash
     else { throw ProbeError.request }
-    try StagingDirectory(shared: shared, id: id).removeLegacyInputs()
-    try await WorkerProbe.withWorker(shared: shared) { socket, _ in
+    let endpoint = try ipc
+    try FileManager.default.createDirectory(at: endpoint, withIntermediateDirectories: true,
+      attributes: [.posixPermissions: 0o700])
+    let broker = try await BlockingIO.run { _ in
+      try StorageBroker(root: shared, id: id, metadata: metadata, selection: selection, readOnly: rehash)
+    }
+    try await WorkerProbe.withWorker(shared: endpoint) { socket, _ in
+      let channel = try broker.connect(socket)
+      async let _: Void = broker.serve(channel)
+      defer { shutdown(channel.connection, SHUT_RDWR) }
       let started = SuspendingClock.now
       var op = rehash ? "rehash" : "download"
       while true {
@@ -118,6 +142,9 @@ struct MagnetInput {
     guard input.utf8.count <= 16 * 1024, let c = URLComponents(string: input),
       c.scheme?.lowercased() == "magnet"
     else { throw error }
+    let trackers = (c.queryItems ?? []).filter { $0.name == "tr" }
+    guard trackers.count <= 256, trackers.allSatisfy({ ($0.value?.utf8.count ?? 0) <= 8192 })
+    else { throw TransferError("トラッカーは256件まで、各URLは8192バイトまで指定できます。") }
     let hashes = (c.queryItems ?? []).filter { $0.name == "xt" }.compactMap(\.value).filter {
       $0.lowercased().hasPrefix("urn:btih:")
     }

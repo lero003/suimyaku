@@ -16,7 +16,7 @@ enum VerifiedExport {
   static let reserve: Int64 = 2 << 30
   static func requireSpace(_ available: Int64, bytes: Int64, volume: String = "保存先") throws {
     guard available - reserve >= bytes else {
-      throw TransferError(volume + "容量不足（空き \(available) B、書込予定 \(bytes) B、確保分 \(reserve) B）。")
+      throw TransferError(volume + "容量不足（空き \(available) B、書込予定 \(bytes) B、確保分 2 GiB（\(reserve) B））。")
     }
   }
 
@@ -61,6 +61,7 @@ enum VerifiedExport {
             throw TransferError("検証中に保存先の項目が変更されました。")
           }
           try previous.cleanTemporary(parent: dest)
+          try DurableFile.syncDirectory(dest)
           progress(.init(stage: .publishing, fraction: 1))
           return
         }
@@ -238,6 +239,7 @@ enum VerifiedExport {
       }
       receipt.final = final
       try OperationFailure.performing("export.save-receipt") { try receipt.save(receiptURL) }
+      try DurableFile.syncDirectory(dest)
       progress(.init(stage: .publishing, fraction: 1))
       return
     }
@@ -263,7 +265,15 @@ enum VerifiedExport {
     try OperationFailure.performing("export.save-receipt") { try receipt.save(receiptURL) }
     var untilSpaceCheck: Int64 = 0
     var ioUnits = 0.0
+    var nextReport = ContinuousClock.now
+    var reported = Set<ExportStage>()
+    var wroteBytes = false
     func report(_ stage: ExportStage) {
+      let now = ContinuousClock.now
+      let firstWrite = stage == .writing && ioUnits > 0 && !wroteBytes
+      if firstWrite { wroteBytes = true }
+      guard reported.insert(stage).inserted || firstWrite || now >= nextReport else { return }
+      nextReport = now + .milliseconds(150)
       progress(.init(stage: stage, fraction: 0.32 + 0.66 * ioUnits / max(1, 2 * Double(needed))))
     }
     for f in files {
@@ -306,8 +316,10 @@ enum VerifiedExport {
           report(.writing)
         }
       }
+      try check()
       report(.synchronizing)
-      try OperationFailure.performing("export.sync") { try writer.synchronize() }
+      try autoreleasepool { try quarantine(output) }
+      try DurableFile.flush(output)
       try OperationFailure.performing("export.seek") { try writer.seek(toOffset: 0) }
       var destHash = SHA256()
       report(.readingBack)
@@ -321,7 +333,7 @@ enum VerifiedExport {
       let digest = sourceHash.finalize()
       guard digest == destHash.finalize() else { throw TransferError("書き出し後のSHA-256が一致しません。") }
       receipt.digests[f.id] = hex(digest)
-      try autoreleasepool { try quarantine(output) }
+      try DurableFile.syncDirectory(parent)
       try OperationFailure.performing("export.close") { try writer.close() }
     }
     try check()
@@ -336,11 +348,13 @@ enum VerifiedExport {
       if errno == EEXIST { throw nameConflict(at: "export.publish") }
       throw OperationFailure("export.publish")
     }
+    try DurableFile.syncDirectory(dest)
+    try DurableFile.syncDirectory(base)
     progress(.init(stage: .publishing, fraction: 1))
   }
 
   private static func nameConflict(at step: String) -> TransferError {
-    TransferError("保存先に同名の項目があります（\(step), errno \(EEXIST)）。別の保存先を選択してください。")
+    TransferError("保存先に同名の項目があります（\(step), errno \(EEXIST)）。別の名前または保存先を選択してください。")
   }
 
   private static func quarantine(_ fd: Int32) throws {

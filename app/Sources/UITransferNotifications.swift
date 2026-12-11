@@ -61,7 +61,10 @@ final class TransferNotifications: NSObject, UNUserNotificationCenterDelegate {
   private func open(_ id: UUID, inFinder: Bool) {
     queue.load()
     if inFinder, queue.job(id)?.published == true {
-      queue.revealInFinder(id)
+      queue.revealInFinder(id) { [commands] in
+        commands.notificationJobID = id
+        commands.openMainWindow?()
+      }
     } else {
       commands.notificationJobID = id
       commands.openMainWindow?()

@@ -64,8 +64,14 @@ func exercise(c *net.UnixConn, root string) string {
 		if !denied(filepath.Dir(path), unix.O_DIRECTORY|unix.O_RDONLY) {
 			return "directory-open"
 		}
-		if !denied(path, unix.O_RDONLY) || !denied(path, unix.O_WRONLY) {
-			return "direct-open"
+		for _, name := range []string{"payload", "input.torrent"} {
+			file := filepath.Join(root, id, name)
+			if !denied(file, unix.O_RDONLY) || !denied(file, unix.O_WRONLY) {
+				return "direct-open"
+			}
+			if err := unix.Unlink(file); !errors.Is(err, unix.EPERM) && !errors.Is(err, unix.EACCES) {
+				return "unlink"
+			}
 		}
 	}
 	return "ok"

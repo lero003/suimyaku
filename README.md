@@ -1,17 +1,31 @@
 # Suimyaku
 
-Suimyakuは、受信データを専用の作業領域（Staging）に置き、検証できたファイルを利用者が選んだフォルダに保存するmacOS向けBitTorrentクライアントです。v0.2.0ではv1とhybridのv1互換転送、Magnet、ファイル選択、一時停止・再開、保存後の再ハッシュを使えます。[v0.2.0 リリース](https://github.com/lero003/suimyaku/releases/tag/v0.2.0) ・ [基本仕様書 v1.3](macos_bittorrent_v1_3.md)
+Suimyakuは、受信データを専用の作業領域（Staging）に置き、検証できたファイルを利用者が選んだフォルダに保存するmacOS向けBitTorrentクライアントです。v0.3.0ではv1とhybridのv1互換転送、Magnet、ファイル選択、一時停止・再開、保存後の再ハッシュを使えます。[v0.3.0 リリース](https://github.com/lero003/suimyaku/releases/tag/v0.3.0) ・ [基本仕様書 v1.3](macos_bittorrent_v1_3.md)
 
 ## Macにインストールする
 
-Apple Silicon搭載のMac、macOS 14以降に対応しています。ホームは `/Users/<ユーザー名>` に置き、アプリコンテナと同一のAPFSボリュームを使用します。
+Apple Silicon搭載のMac、macOS 14以降に対応しています。受信データと検証用クローンには、アプリコンテナのあるAPFSボリュームを使います。
 
-1. [v0.2.0 の配布ページ](https://github.com/lero003/suimyaku/releases/tag/v0.2.0)から `Suimyaku-0.2.0-macOS-arm64.dmg` をダウンロードします。
+1. [v0.3.0 の配布ページ](https://github.com/lero003/suimyaku/releases/tag/v0.3.0)から `Suimyaku-0.3.0-macOS-arm64.dmg` をダウンロードします。
 2. 更新する場合は、転送や保存が終わってから起動中のSuimyakuを⌘Qで終了します。
 3. DMGを開き、`Suimyaku.app` を隣の `Applications` にドラッグします。
 4. DMGを取り出し、「アプリケーション」からSuimyakuを開きます。
 
 ダウンロードしたDMGのSHA-256を照合するには、同じ配布ページの `SHA256SUMS` をDMGと同じフォルダに置き、そのフォルダで `shasum -a 256 -c SHA256SUMS` を実行します。
+
+## v0.1・v0.2から更新する場合
+
+「設定」→「更新」の「起動中のバージョン」が **v0.3.0** であることを確認します。キューと保存先の設定は引き継ぎます。
+
+未完了の転送がある場合、移行の選択が済むまで転送を待機します。「旧版から移行…」を押し、開いたパネルで **⌘⇧G** を押して `~/Library/SuimyakuStaging` と入力し、そのフォルダを選んでください。アプリ専用領域へ受信データを移動します。移行中に中断しても、再度実行すれば残りを処理できます。移行済みのジョブは上書きしません。
+
+旧版の受信データが不要なら「引き継がない」を選べます。後から一覧下部の「Staging」でも移行できますが、同じジョブで再受信を始めると移行できません。保存済みのファイルは移動しません。移行後は旧版で同じキューを開かないでください。
+
+## v0.3.0 の変更点
+
+- ワーカーは担当ジョブで必要なファイルだけをメインアプリから受け取ります。配布版のプロセス間通信にApp Groupを使い、従来の一時的なSandbox例外を削除しました。
+- ファイル選択画面で絞り込みと必要容量の再計算を軽くし、他ジョブの予約容量を表示します。受信中の短い速度低下では待機理由を表示しません。
+- ドライブの取り出し、書き出し中の中断、アプリ終了時の処理を見直しました。キュー・保存記録・出力のディスク同期を強化しました。
 
 ## v0.2.0 の変更点
 
@@ -29,7 +43,7 @@ Swift 6対応のXcodeまたはCommand Line Tools、Go 1.27.4以降、Python 3.9�
 make run
 ```
 
-ビルドした `.build/Suimyaku.app` は開発用のアドホック署名付きで、Finderからも開けます。makeはPATH上のGoと `.build/dev-go/go/bin/go` を順に探します。別の場所に置いた場合は `make GO=/absolute/path/to/go run` で指定できます。
+ビルドした `.build/Suimyaku.app` は開発用のアドホック署名付きで、開発用IPCには標準ホーム（`/Users/<ユーザー名>`）を前提とした一時例外を使います。makeはPATH上のGoと `.build/dev-go/go/bin/go` を順に探します。別の場所に置いた場合は `make GO=/absolute/path/to/go run` で指定できます。
 
 ## 最初の転送
 
@@ -48,7 +62,7 @@ make test             # GoのIPC・ピア転送・Privateトラッカー・Magne
 make transfer-checks  # 署名済みのメインとワーカーで部分選択・保存・再開を検証
 make check            # 上記と隔離・異常終了のスモーク試験
 make volume-checks    # 別APFSへの保存、容量不足、再マウント後の復旧を検証
-make fd-checks        # テスト用の2ワーカーでファイル権限分離の試作を検証
+make fd-checks        # テスト用の2ワーカーで直接の読み書き・削除の拒否を検証
 make check-deps       # Go依存モジュールの更新候補を確認（変更なし）
 make update-deps      # Go依存を更新して自動検証（失敗時はgo.mod/go.sumを自動復元）
 make run              # 変更をビルドして実機で操作

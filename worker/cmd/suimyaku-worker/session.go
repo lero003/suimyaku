@@ -16,6 +16,7 @@ import (
 // across the header, both bodies and subsequent polls.
 type transferInput struct {
 	plan, torrent []byte
+	broker        *net.UnixConn
 }
 
 func readInput(r io.Reader, req request) (transferInput, error) {
@@ -31,7 +32,7 @@ func readInput(r io.Reader, req request) (transferInput, error) {
 		return transferInput{}, err
 	}
 	torrent, err := read(req.TorrentBytes)
-	return transferInput{plan, torrent}, err
+	return transferInput{plan: plan, torrent: torrent}, err
 }
 
 func sameUser(conn *net.UnixConn) bool {
@@ -53,7 +54,11 @@ func session() error {
 		return errProtocol
 	}
 	shared := filepath.Join(home, "Library", "SuimyakuStaging")
-	path := filepath.Join(shared, "ipc-0")
+	endpoint := shared
+	if group := os.Getenv("SUIMYAKU_GROUP"); filepath.IsAbs(group) {
+		endpoint = group
+	}
+	path := filepath.Join(endpoint, "ipc-0")
 	conn, err := net.DialTimeout("unix", path, time.Second)
 	if err != nil {
 		return err
@@ -65,6 +70,14 @@ func session() error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	var broker *net.UnixConn
+	if !probeBuild {
+		broker, err = openBroker(conn.(*net.UnixConn))
+		if err != nil {
+			return err
+		}
+		defer broker.Close()
+	}
 	r := bufio.NewReaderSize(conn, maxFrame)
 	first, err := readRequest(r)
 	if err != nil {
@@ -75,6 +88,7 @@ func session() error {
 	if transfer {
 		conn.SetDeadline(time.Now().Add(35 * time.Second))
 		input, err = readInput(r, first)
+		input.broker = broker
 		if err != nil {
 			return err
 		}

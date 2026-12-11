@@ -67,6 +67,9 @@ enum UIFormat {
 
   static func waitingReason(_ job: TransferJob, _ metrics: TransferMetrics?) -> String? {
     guard [.downloading, .metadata].contains(job.phase), let metrics, metrics.down == 0 else { return nil }
+    if job.phase == .downloading {
+      guard let since = metrics.idleSince, since.duration(to: .now) >= .seconds(6) else { return nil }
+    }
     if metrics.peers > 0 { return "ピアに接続済みです。データの到着を待っています。" }
     switch metrics.trackerState {
     case "waiting": return "トラッカーに問い合わせています。応答をお待ちください。"

@@ -12,6 +12,10 @@ import (
 	"os"
 	"path/filepath"
 
+	"strings"
+
+	g "github.com/anacrolix/generics"
+	"github.com/anacrolix/torrent/storage"
 	"golang.org/x/sys/unix"
 )
 
@@ -115,4 +119,22 @@ func probeSession(ctx context.Context, first request, home, shared string, ops <
 		return err
 	}
 	return reply("isolated", n)
+}
+
+const probeBuild = true
+
+func fixtureStorage(job string) (string, storage.ClientImplCloser, error) {
+	root := filepath.Join(job, "payload")
+	if err := os.Mkdir(root, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return "", nil, errProtocol
+	}
+	if st, err := os.Lstat(root); err != nil || !st.IsDir() {
+		return "", nil, errProtocol
+	}
+	store := storage.NewFileOpts(storage.NewFileClientOpts{ClientBaseDir: root, PieceCompletion: storage.NewMapPieceCompletion(), UsePartFiles: g.Some(false), DisableMmap: true, KeepFileModes: true,
+		FilePathMaker: func(o storage.FilePathMakerOpts) string {
+			return keyedPath(strings.Join(o.File.PathComponents(o.Info), "/"))
+		}})
+	return root, store, nil
+
 }

@@ -15,7 +15,7 @@ extension TransferChecks {
     let identity = try DestinationVolume.identity(folder)
     var queue: TransferQueue! = TransferQueue(root: journal)
     queue.load()
-    let id = try queue.importMagnet(magnet, folder: folder, expectedDestination: identity)
+    let id = try await queue.importMagnet(magnet, folder: folder, expectedDestination: identity)
     // Pause before the first suspension so this fixture never contacts a tracker.
     queue.pause(id)
     try await wait(queue, id: id) { _ in !queue.isRunning(id) }
@@ -23,9 +23,10 @@ extension TransferChecks {
       "Magnet lost its chosen destination")
     queue.rehash(id)
     try require(!queue.isRunning(id), "started a rehash before metadata was available")
-    try expectError("ignored a substituted Magnet destination") {
-      _ = try queue.importMagnet(magnet, folder: root, expectedDestination: identity)
-    }
+    do {
+      _ = try await queue.importMagnet(magnet, folder: root, expectedDestination: identity)
+      throw TransferError("ignored a substituted Magnet destination")
+    } catch is DestinationUnavailable {}
     let torrent = root.appendingPathComponent("magnet-replacement.torrent")
     try raw.write(to: torrent)
     try require(try await queue.importTorrent(torrent) == id, "failed to resolve existing job")
@@ -36,7 +37,7 @@ extension TransferChecks {
     queue = nil
     queue = TransferQueue(root: journal)
     queue.load()
-    _ = try queue.importMagnet(magnet, folder: root)
+    _ = try await queue.importMagnet(magnet, folder: root)
     try require(queue.job(id)?.bookmark != nil && queue.job(id)?.destinationIdentity?.matches(identity) == true,
       "duplicate Magnet replaced a resolved job destination")
     for _ in 0..<8 {

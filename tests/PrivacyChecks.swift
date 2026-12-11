@@ -87,7 +87,7 @@ extension TransferChecks {
     let hash = try TorrentMetadata(torrent).hash
     let encoded = tracker.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
     let magnet = "magnet:?xt=urn:btih:" + hash + "&tr=" + encoded
-    let key = try queue.importMagnet(magnet, folder: root)
+    let key = try await queue.importMagnet(magnet, folder: root)
     let stage = try TransferSession.shared.appendingPathComponent(key.uuidString.lowercased())
     defer { try? fm.removeItem(at: stage) }
     for attempt in 1...2 {
@@ -142,7 +142,7 @@ extension TransferChecks {
     }
     queue = TransferQueue(root: journal)
     queue.load()
-    try queue.remove(key, staging: true)
+    try await queue.remove(key, staging: true)
     print("OK: Magnet folder, timeout, same-hash fallback and interrupted verification diagnostics")
     print("OK: legacy migration, protected Staging cleanup and private Magnet diagnostics after retry/restart")
   }
