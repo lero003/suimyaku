@@ -4,15 +4,19 @@ import Darwin
 import Foundation
 
 struct WorkerProbe {
-    static func run(canaryID: UUID? = nil) async throws {
+    static func run(jobID: UUID = UUID(), checkCanaries: Bool = false,
+                    afterTransfer: @Sendable (pid_t) throws -> Void = { _ in }) async throws {
         let files = FileManager.default
-        let id = (canaryID ?? UUID()).uuidString.lowercased()
-        let home = URL(fileURLWithPath: String(cString: getpwuid(getuid()).pointee.pw_dir))
+        let id = jobID.uuidString.lowercased()
+        guard let account = getpwuid(getuid()) else { throw ProbeError.setup }
+        let home = URL(fileURLWithPath: String(cString: account.pointee.pw_dir))
         let shared = home.appendingPathComponent("Library/SuimyakuStaging")
         let staging = shared.appendingPathComponent(id)
         let support = try files.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                     appropriateFor: nil, create: true).appendingPathComponent("Suimyaku")
         let privateDir = support.appendingPathComponent(id)
+        let expectedSupport = home.appendingPathComponent("Library/Containers/dev.suimyaku.app/Data/Library/Application Support/Suimyaku")
+        guard support.standardizedFileURL.path == expectedSupport.standardizedFileURL.path else { throw ProbeError.setup }
         for base in [shared, support] {
             try files.createDirectory(at: base, withIntermediateDirectories: true,
                                       attributes: [.posixPermissions: 0o700])
@@ -32,14 +36,33 @@ struct WorkerProbe {
         let pid = worker.processIdentifier
         guard pid > 1 else { throw ProbeError.launch }
         func hasExited() -> Bool { kill(pid, 0) == -1 && errno == ESRCH }
-        defer { if !hasExited() { _ = worker.terminate() } }
-        let path = shared.appendingPathComponent("ipc-\(worker.processIdentifier)").path
+        defer {
+            if !hasExited() {
+                _ = worker.terminate()
+                let grace = ContinuousClock.now + .seconds(1)
+                while !hasExited(), ContinuousClock.now < grace { usleep(10_000) }
+                if !hasExited() { _ = worker.forceTerminate() }
+            }
+        }
+        let path = shared.appendingPathComponent("ipc-\(pid)").path
+        // A controller can die before accept. Only reclaim a socket for this
+        // newly allocated worker PID, inside our private staging directory.
+        var stale = stat()
+        if lstat(path, &stale) == 0 {
+            guard stale.st_mode & S_IFMT == S_IFSOCK, stale.st_uid == getuid(),
+                  unlink(path) == 0 else { throw ProbeError.socketBind }
+        }
         let socket = try ProbeSocket(path: path)
-        defer { unlink(path) }
-        try socket.acceptWorker(pid: worker.processIdentifier)
+        var listeningPathExists = true
+        defer { if listeningPathExists { unlink(path) } }
+        try socket.acceptWorker(pid: pid)
+        guard unlink(path) == 0 else { throw ProbeError.setup }
+        listeningPathExists = false
         try socket.request("transfer", id: id, expected: "staged")
+        try afterTransfer(pid)
         try clone(staging: staging, privateDir: privateDir)
-        try socket.request(canaryID == nil ? "verifyIsolation" : "verifyCanaries", id: id, expected: "isolated")
+        try socket.request(checkCanaries ? "verifyCanaries" : "verifyIsolation", id: id, expected: "isolated")
+        try verifyClone(privateDir: privateDir)
         let deadline = ContinuousClock.now + .seconds(5)
         while !hasExited(), ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(25))
@@ -66,6 +89,9 @@ struct WorkerProbe {
         defer { close(dest) }
         guard fclonefileat(source, dest, "verified.txt", 0) == 0,
               fchmodat(dest, "verified.txt", 0o600, 0) == 0 else { throw ProbeError.clone }
+    }
+
+    private static func verifyClone(privateDir: URL) throws {
         let file = try FileHandle(forReadingFrom: privateDir.appendingPathComponent("verified.txt"))
         defer { try? file.close() }
         let bytes = try file.read(upToCount: 106497) ?? Data()

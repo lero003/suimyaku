@@ -1,28 +1,30 @@
 # Suimyaku
 
-Apple Silicon Mac向けのBitTorrentクライアントを開発しています。SwiftUIアプリがユーザー操作と保存確定を担当し、独立したGoワーカーが受信データをStaging（作業用ディレクトリ）に置く構成です。
+Suimyakuは、受信データを作業領域（Staging）に隔離するmacOS向けBitTorrentクライアントです。現在は[基本仕様書 v1.3](macos_bittorrent_v1_3.md)のStep 1を実装した開発用PoCです。
 
-現在は仕様書v1.3の **Step 1のうち、プロセス間通信と終了処理を試せる開発版** です。アプリの「確認する」を押すと、一時Stagingに固定内容のファイルを1件作り、応答と内容を確認して片付けます。Torrent通信、OSによるワーカー隔離、ユーザー指定先への保存は今後実装します。
+「確認する」を押すと、同じMac上の2つのBitTorrentピアが106,496バイトの試験ファイルを転送します。メインアプリは受信ファイルを専用コンテナにAPFSクローンし、ワーカーからのアクセス拒否と内容の一致を確認します。試験データは正常終了時に片付けます。公開スウォームや任意のTorrent・Magnetを扱う機能は今後の段階です。
 
-## 開発を始める
+## 起動と検証
 
-Apple Silicon Mac、Swift 6対応のXcodeまたはCommand Line Tools、Go 1.26系、makeを使います。Swiftアプリのdeployment targetは暫定でmacOS 14です。
+Apple Silicon Mac、同一APFSボリューム上のホームとアプリコンテナ、Swift 6対応のXcodeまたはCommand Line Tools、Go 1.27.4以降、make、Python 3を使用します。アプリのdeployment targetはmacOS 14です。
 
 ```sh
-make check    # Goユニットテスト、.appのビルド、同梱ワーカーとの疎通確認
-make run      # .build/Suimyaku.app を起動
+make run      # 開発署名付きの .app を作成して起動
+make check    # Goテスト、署名確認、転送・隔離・クローン・異常終了試験
 ```
 
-Goを個別に配置している場合は `make GO=/absolute/path/to/go check` でも実行できます。Goワーカーは標準ライブラリだけでビルドできます。ビルド成果物は `.build/` に生成されます。
+ビルド成果物は `.build/Suimyaku.app` です。Goを個別に配置した場合は `make GO=/absolute/path/to/go check` を使えます。初回ビルド時にGoモジュールを取得します。試験転送はループバックだけで完結します。
 
-## ファイルの案内
+`make smoke` は、ホーム直下・Downloads・Library/Preferencesにテスト専用ファイルを一時作成し、ワーカーによる読み書きがすべて拒否されることを確認します。異常終了試験では専用に起動したメインを強制終了します。
+
+## 開発資料
 
 | 場所 | 内容 |
 | --- | --- |
-| [app/](app/) | SwiftUIの確認画面、子プロセスの起動・応答検証、アプリ設定 |
-| [worker/](worker/) | Goワーカーと要求・書き込みのテスト |
-| [docs/architecture.md](docs/architecture.md) | 現行のプロセス境界、IPCの形式、隔離の設計課題 |
-| [docs/roadmap.md](docs/roadmap.md) | 次の実装単位と仕様書の受け入れ試験との対応 |
-| [基本仕様書 v1.3](macos_bittorrent_v1_3.md) | 企画、製品仕様、公開前の合格条件 |
-| [assets/](assets/) | 提供された仮ロゴ |
-| [.github/workflows/check.yml](.github/workflows/check.yml) | pushとpull requestで実行するmacOS CI |
+| [app/](app/) | SwiftUI、ワーカー起動、ローカルIPC、クローンと独立検証、署名設定 |
+| [worker/](worker/) | Goの転送・隔離試験とLaunchServices用の起動処理 |
+| [scripts/](scripts/) | 署名済みアプリに対する正常・異常終了試験 |
+| [アーキテクチャ](docs/architecture.md) | 権限、IPC契約、ファイルの流れ |
+| [ロードマップ](docs/roadmap.md) | Step 1の証拠とStep 2の受け入れ条件 |
+| [assets/](assets/) | 仮ロゴ |
+| [CI](.github/workflows/check.yml) | pushとpull requestでのmacOS検証 |

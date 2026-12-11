@@ -31,25 +31,34 @@ type response struct {
 	JobID   string `json:"jobID"`
 }
 
+func readRequest(reader *bufio.Reader) (request, error) {
+	var req request
+	line, err := reader.ReadSlice('\n')
+	if err == io.EOF && len(line) == 0 {
+		return req, io.EOF
+	}
+	if err != nil || !utf8.Valid(line) {
+		return req, errProtocol
+	}
+	decoder := json.NewDecoder(bytes.NewReader(line))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&req) != nil || decoder.Decode(new(any)) != io.EOF ||
+		req.Version != 1 || !jobIDPattern.MatchString(req.JobID) {
+		return req, errProtocol
+	}
+	return req, nil
+}
+
 func run(stdin io.Reader, stdout io.Writer, staging string) error {
 	reader := bufio.NewReaderSize(stdin, maxFrame)
 	for {
-		line, err := reader.ReadSlice('\n')
-		if err == io.EOF && len(line) == 0 {
+		req, err := readRequest(reader)
+		if err == io.EOF {
 			return nil
 		}
-		if err != nil || !utf8.Valid(line) {
+		if err != nil || req.Op != "probe" {
 			return errProtocol
 		}
-
-		var req request
-		decoder := json.NewDecoder(bytes.NewReader(line))
-		decoder.DisallowUnknownFields()
-		if decoder.Decode(&req) != nil || decoder.Decode(new(any)) != io.EOF ||
-			req.Version != 1 || req.Op != "probe" || !jobIDPattern.MatchString(req.JobID) {
-			return errProtocol
-		}
-
 		// Mkdir must succeed exclusively. Never reopen an existing job directory.
 		job := filepath.Join(staging, req.JobID)
 		if err := os.Mkdir(job, 0700); err != nil {

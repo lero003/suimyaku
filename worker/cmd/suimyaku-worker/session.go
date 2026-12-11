@@ -2,18 +2,15 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 )
@@ -79,14 +76,8 @@ func session() error {
 		defer cancel()
 		r := bufio.NewReaderSize(conn, maxFrame)
 		for {
-			line, err := r.ReadSlice('\n')
-			if err != nil || !utf8.Valid(line) {
-				return
-			}
-			d := json.NewDecoder(bytes.NewReader(line))
-			d.DisallowUnknownFields()
-			var req request
-			if d.Decode(&req) != nil || d.Decode(new(any)) != io.EOF || req.Version != 1 || !jobIDPattern.MatchString(req.JobID) {
+			req, err := readRequest(r)
+			if err != nil {
 				return
 			}
 			select {
@@ -130,15 +121,32 @@ func session() error {
 		return errProtocol
 	}
 	container := filepath.Join(home, "Library", "Containers", "dev.suimyaku.app", "Data", "Library", "Application Support", "Suimyaku", id)
-	if err := requireDenied(filepath.Join(container, "verified.txt")); err != nil {
+	verified := filepath.Join(container, "verified.txt")
+	if err := requireDenied(verified); err != nil {
 		return err
 	}
+	if err := os.Remove(verified); !errors.Is(err, unix.EPERM) && !errors.Is(err, unix.EACCES) {
+		return errors.New("clone removal was not denied")
+	}
 	if audit.Op == "verifyCanaries" {
-		for _, dir := range []string{home, filepath.Join(home, "Downloads")} {
+		for _, dir := range []string{home, filepath.Join(home, "Downloads"), filepath.Join(home, "Library", "Preferences")} {
 			if err := requireDenied(filepath.Join(dir, ".suimyaku-test-"+id)); err != nil {
 				return err
 			}
 		}
+	}
+	// Mutate the disposable received original after the controller took its clone.
+	original := filepath.Join(job, "received", fixtureName)
+	if err := os.Chmod(original, 0600); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(original, os.O_WRONLY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.WriteAt([]byte("!"), 0); err != nil {
+		return err
 	}
 	return reply("isolated", n)
 }

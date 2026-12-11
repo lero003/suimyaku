@@ -38,6 +38,7 @@ test:
 
 smoke: build
 	scripts/check-poc.sh "$(MAIN)"
+	python3 scripts/check-disconnect.py "$(MAIN)"
 
 check: test smoke
 
