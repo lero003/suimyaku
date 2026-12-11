@@ -78,6 +78,12 @@ func session() error {
 		}
 		defer broker.Close()
 	}
+	if broker != nil {
+		// The session owns the endpoint across tracker rotations. Interrupt
+		// pending descriptor reads immediately on controller disconnect.
+		stop := context.AfterFunc(ctx, func() { broker.Close() })
+		defer stop()
+	}
 	r := bufio.NewReaderSize(conn, maxFrame)
 	first, err := readRequest(r)
 	if err != nil {

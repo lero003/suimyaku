@@ -162,7 +162,7 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 			if err := mi.Write(&encoded); err != nil {
 				t.Fatal(err)
 			}
-			plan := downloadPlan{Hash: mi.HashInfoBytes().HexString(), Discovery: true, Selected: []string{keyedPath(requestedPath)}}
+			plan := downloadPlan{Hash: mi.HashInfoBytes().HexString(), Discovery: true, Resume: true, Selected: []string{keyedPath(requestedPath)}}
 			if magnet {
 				plan.Magnet = "magnet:?xt=urn:btih:" + plan.Hash + "&tr=" + url.QueryEscape(first.URL) + "&tr=" + url.QueryEscape(privateURL)
 				encoded.Reset()
@@ -259,7 +259,7 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 				default:
 					t.Fatal("unexpected status", s.Result)
 				}
-				if hybrid && !magnet && rotated && s.Result != "retryTracker" && !delayedFinalPoll {
+				if hybrid && !magnet && rotated && s.Result == "receiving" && !delayedFinalPoll {
 					// The controller can stay busy even after every piece is on disk.
 					// Keep it from asking for ready until the tracker has rejected
 					// completed and the first normal retry would have occurred.
@@ -289,71 +289,84 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 		})
 	}
 	if !hybrid {
-		t.Run("unwritable-payload", func(t *testing.T) {
-			// Preserve a directory occupying the selected file. The engine
-			// must report a write error instead of polling "receiving" forever.
-			job := t.TempDir()
-			name := keyedPath(requestedPath)
-			blocked := filepath.Join(job, "payload", name)
-			tracker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				// The initial file layout must be valid when storage opens.
-				// Introduce the error before returning the seed address.
-				if r.URL.Query().Get("event") == "started" {
-					if err := os.Mkdir(blocked, 0700); err != nil {
-						t.Error(err)
+		for _, useBroker := range []bool{false, true} {
+			key := "unwritable-payload"
+			if useBroker {
+				key += "-broker"
+			}
+			t.Run(key, func(t *testing.T) {
+				// Preserve a directory occupying the selected file. The engine
+				// must report a write error instead of polling "receiving" forever.
+				job := t.TempDir()
+				name := keyedPath(requestedPath)
+				blocked := filepath.Join(job, "payload", name)
+				var broker *net.UnixConn
+				if useBroker {
+					if err := os.Mkdir(filepath.Dir(blocked), 0700); err != nil {
+						t.Fatal(err)
 					}
+					broker = startFDStore(t, 1, []*os.File{nil, nil, nil}, 2).socket
 				}
-				body, _ := bencode.Marshal(map[string]any{"interval": 60, "peers": string(peer)})
-				_, _ = w.Write(body)
-			}))
-			defer tracker.Close()
-			withTracker := mi
-			withTracker.AnnounceList = [][]string{{tracker.URL}}
-			var encoded bytes.Buffer
-			if err := withTracker.Write(&encoded); err != nil {
-				t.Fatal(err)
-			}
-			plan, err := json.Marshal(downloadPlan{Hash: mi.HashInfoBytes().HexString(), Selected: []string{name}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			server, controller := net.Pipe()
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-			ops := make(chan request)
-			exited := make(chan error, 1)
-			go func() {
-				defer server.Close()
-				exited <- runTransfer(ctx, "job", job, ops, server, false, fixtureNetwork{}, transferInput{plan: plan, torrent: encoded.Bytes()})
-			}()
-			defer func() { cancel(); controller.Close(); <-exited }()
-			_ = controller.SetReadDeadline(time.Now().Add(10 * time.Second))
-			reader := json.NewDecoder(controller)
-			for {
-				var status jobStatus
-				if err := reader.Decode(&status); err != nil {
+				tracker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					// The initial file layout must be valid when storage opens.
+					// Introduce the error before returning the seed address.
+					if r.URL.Query().Get("event") == "started" {
+						if err := os.Mkdir(blocked, 0700); err != nil {
+							t.Error(err)
+						}
+					}
+					body, _ := bencode.Marshal(map[string]any{"interval": 60, "peers": string(peer)})
+					_, _ = w.Write(body)
+				}))
+				defer tracker.Close()
+				withTracker := mi
+				withTracker.AnnounceList = [][]string{{tracker.URL}}
+				var encoded bytes.Buffer
+				if err := withTracker.Write(&encoded); err != nil {
 					t.Fatal(err)
 				}
-				if status.Result == "writeFailed" {
-					st, err := os.Stat(blocked)
-					if err != nil || !st.IsDir() {
-						t.Fatal("existing directory changed")
+				plan, err := json.Marshal(downloadPlan{Hash: mi.HashInfoBytes().HexString(), Selected: []string{name}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				server, controller := net.Pipe()
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				ops := make(chan request)
+				exited := make(chan error, 1)
+				go func() {
+					defer server.Close()
+					exited <- runTransfer(ctx, "job", job, ops, server, false, fixtureNetwork{}, transferInput{plan: plan, torrent: encoded.Bytes(), broker: broker})
+				}()
+				defer func() { cancel(); controller.Close(); <-exited }()
+				_ = controller.SetReadDeadline(time.Now().Add(10 * time.Second))
+				reader := json.NewDecoder(controller)
+				for {
+					var status jobStatus
+					if err := reader.Decode(&status); err != nil {
+						t.Fatal(err)
 					}
-					return
+					if status.Result == "writeFailed" {
+						st, err := os.Stat(blocked)
+						if err != nil || !st.IsDir() {
+							t.Fatal("existing directory changed")
+						}
+						return
+					}
+					if status.Result != "checking" && status.Result != "receiving" {
+						t.Fatal(status.Result)
+					}
+					select {
+					case <-ctx.Done():
+						t.Fatal(ctx.Err())
+					case <-time.After(50 * time.Millisecond):
+					}
+					select {
+					case <-ctx.Done():
+						t.Fatal(ctx.Err())
+					case ops <- request{JobID: "job", Op: "status"}:
+					}
 				}
-				if status.Result != "checking" && status.Result != "receiving" {
-					t.Fatal(status.Result)
-				}
-				select {
-				case <-ctx.Done():
-					t.Fatal(ctx.Err())
-				case <-time.After(50 * time.Millisecond):
-				}
-				select {
-				case <-ctx.Done():
-					t.Fatal(ctx.Err())
-				case ops <- request{JobID: "job", Op: "status"}:
-				}
-			}
-		})
+			})
+		}
 	}
 }

@@ -9,6 +9,7 @@ struct WorkerPlan: Codable, Sendable {
   let listenPort: Int
   let discovery: Bool
   let publicMagnet: Bool
+  var resume = false
 }
 
 struct WorkerStatus: Decodable, Sendable {
@@ -83,8 +84,7 @@ enum TransferSession {
     try FileManager.default.createDirectory(
       at: shared, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     let magnet = !plan.magnet.isEmpty
-    let encoded = try JSONEncoder().encode(plan)
-    guard encoded.count <= 4 * 1024 * 1024, magnet == (input == nil),
+    guard magnet == (input == nil),
       input.map({ (1...TorrentMetadata.maxBytes).contains($0.count) }) ?? !rehash
     else { throw ProbeError.request }
     let endpoint = try ipc
@@ -93,6 +93,10 @@ enum TransferSession {
     let broker = try await BlockingIO.run { _ in
       try StorageBroker(root: shared, id: id, metadata: metadata, selection: selection, readOnly: rehash)
     }
+    var request = plan
+    request.resume = broker.hasPriorData
+    let encoded = try JSONEncoder().encode(request)
+    guard encoded.count <= 4 * 1024 * 1024 else { throw ProbeError.request }
     try await WorkerProbe.withWorker(shared: endpoint) { socket, _ in
       let channel = try broker.connect(socket)
       async let _: Void = broker.serve(channel)

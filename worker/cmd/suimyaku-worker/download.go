@@ -33,6 +33,7 @@ type downloadPlan struct {
 	ListenPort     int
 	Discovery      bool
 	PublicMagnet   bool
+	Resume         bool
 }
 type jobStatus struct {
 	Version                         int    `json:"version"`
@@ -268,8 +269,11 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		cfg.DisableUTP = true
 		spec.DisallowDataDownload = true
 		spec.DisallowDataUpload = true
+	}
+	// On resume, explicitly verify selected pieces
+	// before setting download priorities, including adjacent file bytes.
+	if checkOnly || (plan.Resume && !metadataOnly) {
 		spec.IgnoreUnverifiedPieceCompletion = true
-		// The explicit, cancellable VerifyDataContext below is the only scan.
 		spec.DisableInitialPieceCheck = true
 	}
 	if plan.ListenPort != 0 && (plan.ListenPort < 1024 || plan.ListenPort > 65535) {
@@ -284,13 +288,12 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	cfg.DownloadRateLimiter = limiter(plan.DownBPS)
 	cfg.UploadRateLimiter = limiter(plan.UpBPS)
 	cfg.Slogger = slog.New(slog.NewTextHandler(io.Discard, nil))
-	root, store, err := transferStorage(job, input.broker, metadataOnly)
+	root, store, err := transferStorage(job, input.broker, metadataOnly, checkOnly)
 	if err != nil {
 		return failed("storage")
 	}
 	defer store.Close()
 	cfg.DefaultStorage = store
-	cfg.DataDir = root
 	cl, err := torrent.NewClient(cfg)
 	if err != nil {
 		return failed("network")
@@ -394,31 +397,43 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 			}
 		}
 		stopForSpace()
-		if !spaceStopped {
-			// Files are in torrent order. Merge shared boundary pieces before
-			// setting priorities, especially for large collections of tiny files.
-			begin, end := 0, 0
-			for _, f := range files {
-				if f.Length() == 0 {
-					continue
-				}
-				if start := f.BeginPieceIndex(); start > end {
-					if end > begin {
-						t.DownloadPieces(begin, end)
-					}
-					begin = start
-				}
-				end = max(end, f.EndPieceIndex())
-			}
-			if end > begin {
-				t.DownloadPieces(begin, end)
-			}
+	}
+	// Files are in torrent order. Never verify a shared piece twice.
+	type span struct{ begin, end int }
+	var spans []span
+	for _, f := range files {
+		if f.Length() == 0 {
+			continue
+		}
+		begin, end := f.BeginPieceIndex(), f.EndPieceIndex()
+		n := len(spans)
+		if n == 0 || begin > spans[n-1].end {
+			spans = append(spans, span{begin, end})
+		} else {
+			spans[n-1].end = max(spans[n-1].end, end)
+		}
+	}
+	startDownload := func() {
+		for _, r := range spans {
+			t.DownloadPieces(r.begin, r.end)
 		}
 	}
 	var verified chan error
-	if checkOnly {
+	if checkOnly || plan.Resume {
 		verified = make(chan error, 1)
-		go func() { verified <- t.VerifyDataContext(ctx) }()
+		go func(done chan<- error) {
+			for _, r := range spans {
+				for i := r.begin; i < r.end; i++ {
+					if err := t.Piece(i).VerifyDataContext(ctx); err != nil {
+						done <- err
+						return
+					}
+				}
+			}
+			done <- nil
+		}(verified)
+	} else if !spaceStopped {
+		startDownload()
 	}
 	for {
 		if spaceStopped {
@@ -454,12 +469,17 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 				}
 			}
 		}
-		if checkOnly {
+		if verified != nil {
 			status.Result = "checking"
 			select {
 			case err := <-verified:
 				if err != nil {
 					return failed("storage")
+				}
+				verified = nil
+				if !checkOnly {
+					startDownload()
+					continue // resample after all marks are committed
 				}
 				status.Completed = 0
 				for _, f := range files {
@@ -498,7 +518,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 }
 
 // The path-based fixture is compiled only into the loopback test binary.
-func transferStorage(job string, broker *net.UnixConn, metadata bool) (string, storage.ClientImplCloser, error) {
+func transferStorage(job string, broker *net.UnixConn, metadata, readOnly bool) (string, storage.ClientImplCloser, error) {
 	if broker == nil {
 		return fixtureStorage(job)
 	}
@@ -506,7 +526,7 @@ func transferStorage(job string, broker *net.UnixConn, metadata bool) (string, s
 	if err != nil {
 		return "", nil, err
 	}
-	return home, &fdStore{socket: broker, job: 1, limit: 32, closed: make(chan struct{}), borrowed: true, metadataOnly: metadata}, nil
+	return home, &fdStore{socket: broker, job: 1, limit: 32, closed: make(chan struct{}), borrowed: true, metadataOnly: metadata, readOnly: readOnly}, nil
 }
 
 func (s *fdStore) Close() error { s.close(); return nil }

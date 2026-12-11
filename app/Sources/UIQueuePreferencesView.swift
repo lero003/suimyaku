@@ -234,7 +234,7 @@ struct QueuePreferencesView: View {
   private var protectionTab: some View {
     Form {
       Section("常に有効な保護機能（変更不可）") {
-        guardRow("App Sandbox 2プロセス分離", detail: "通信ワーカーはStagingのみアクセス可")
+        guardRow("App Sandbox 2プロセス分離", detail: "担当ジョブで許可された受信ファイルのみアクセス可")
         guardRow("完了後の自動クリーンアップ", detail: "検証・保存成功後にStaging原本を自動削除")
         guardRow("macOS 検疫属性の保持", detail: "保存先ファイルに com.apple.quarantine を確認")
         guardRow("UPnP / NAT-PMP / LPD 無効", detail: "自動ポート開放・LAN探索を行いません")

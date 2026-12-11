@@ -20,7 +20,19 @@ enum DurableFile {
 
   // Commit is a single rename. Do not roll in-memory state back after a
   // successful rename, even on file systems without directory sync.
-  static func replace(_ bytes: Data, at url: URL) throws {
+  static func publish(_ staged: URL, at url: URL, exclusive: Bool) throws {
+    guard staged.deletingLastPathComponent().path == url.deletingLastPathComponent().path else {
+      throw ProbeError.staging
+    }
+    let parent = open(url.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    guard parent >= 0 else { throw OperationFailure("metadata.directory") }
+    defer { close(parent) }
+    guard renameatx_np(parent, staged.lastPathComponent, parent, url.lastPathComponent,
+      exclusive ? UInt32(RENAME_EXCL) : 0) == 0 else { throw OperationFailure("metadata.save") }
+    try syncDirectory(parent)
+  }
+
+  static func replace(_ bytes: Data, at url: URL, exclusive: Bool = false) throws {
     let parent = open(url.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
     guard parent >= 0 else { throw OperationFailure("journal.directory") }
     defer { close(parent) }
@@ -33,7 +45,7 @@ enum DurableFile {
     try file.write(contentsOf: bytes)
     try flush(fd)
     try file.close()
-    guard renameat(parent, name, parent, url.lastPathComponent) == 0 else {
+    guard renameatx_np(parent, name, parent, url.lastPathComponent, exclusive ? UInt32(RENAME_EXCL) : 0) == 0 else {
       throw OperationFailure("journal.rename")
     }
     committed = true

@@ -32,6 +32,9 @@ private struct StagingView: View {
   @State private var error: String?
   @State private var removing = false
   @State private var revision = 0
+  @State private var migrationSummary: String?
+  @State private var choosing = false
+  private var busy: Bool { removing || queue.cleaningStaging || choosing }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
@@ -55,19 +58,21 @@ private struct StagingView: View {
           ProgressView("使用量を確認中…")
         }
       }.frame(maxWidth: .infinity, maxHeight: .infinity)
+      if let migrationSummary { Text(migrationSummary).uiFont(.caption) }
       if let error { Text(error).foregroundStyle(.red).uiFont(.caption) }
       HStack {
-        if !queue.needsMigration { LegacyMigrationView(queue: queue, compact: true) }
-        Button("更新") { revision += 1 }.disabled(removing)
+        if !queue.needsMigration { LegacyMigrationView(queue: queue, compact: true, panelOpen: $choosing) { migrationSummary = $0 } }
+        Button("更新") { revision += 1 }.disabled(busy)
         if queue.hasWorkers { Text("処理中は整理できません。").uiFont(.caption) }
         Spacer()
-        Button("閉じる") { dismiss() }.keyboardShortcut(.cancelAction).disabled(removing)
+        Button("閉じる") { dismiss() }.keyboardShortcut(.cancelAction).disabled(busy)
       }
     }
     .padding(20)
     .frame(width: 540 + 360 * (fontScale - 1), height: 390 * fontScale)
     .uiFont(.callout)
-    .interactiveDismissDisabled(removing)
+    .interactiveDismissDisabled(busy)
+    .onChange(of: queue.usageRevision) { revision += 1 }
     .task(id: revision) { await refresh() }
     .alert("一覧から削除したジョブの受信データを削除しますか？", isPresented: Binding(
       get: { selection != nil }, set: { if !$0 { selection = nil } }
@@ -92,7 +97,7 @@ private struct StagingView: View {
         Text("要確認").help("形式を確認できない項目は削除できません")
       } else if job == nil {
         Button("削除…", role: .destructive) { selection = item }
-          .disabled(!queue.canCleanStaging || removing)
+          .disabled(!queue.canCleanStaging || busy)
       }
     }
   }
@@ -136,6 +141,9 @@ private struct MigrationSource: Identifiable {
 struct LegacyMigrationView: View {
   let queue: TransferQueue
   var compact = false
+  var panelOpen: Binding<Bool>? = nil
+  var onResult: ((String) -> Void)? = nil
+  @State private var choosing = false
   @State private var source: MigrationSource?
   @State private var confirming = false
   @State private var failure: String?
@@ -152,6 +160,9 @@ struct LegacyMigrationView: View {
         Button("引き継がない") { confirming = true }
       }
       Button(queue.cleaningStaging ? "移行中…" : "旧版から移行…") {
+        guard !choosing, source == nil else { return }
+        choosing = true
+        panelOpen?.wrappedValue = true
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -160,12 +171,14 @@ struct LegacyMigrationView: View {
         panel.prompt = "このフォルダから移行"
         panel.message = "旧版の SuimyakuStaging フォルダを選択してください。受信データをアプリ内に移動します。"
         panel.begin { response in
+          choosing = false
           if response == .OK, let url = panel.url { source = MigrationSource(url: url) }
+          else { panelOpen?.wrappedValue = false }
         }
       }
     }
     .padding(compact ? 0 : 12)
-    .disabled(!queue.canCleanStaging || source != nil)
+    .disabled(!queue.canCleanStaging || choosing || source != nil)
     .confirmationDialog("旧版の受信データを引き継がずに進みますか？", isPresented: $confirming) {
       Button("引き継がない") { source = MigrationSource(url: nil) }
     } message: {
@@ -173,8 +186,12 @@ struct LegacyMigrationView: View {
     }
     .task(id: source?.id) {
       guard let request = source else { return }
-      defer { source = nil }
-      do { try await queue.migrateStaging(request.url) }
+      defer { source = nil; panelOpen?.wrappedValue = false }
+      do {
+        if let message = try await queue.migrateStaging(request.url) {
+          if let onResult { onResult(message) } else { queue.notice = message }
+        }
+      }
       catch { failure = (error as? TransferError)?.message ?? "既存のデータやアクセス権を確認してください。移行済みのデータは上書きしません。" }
     }
     .alert("移行できません", isPresented: Binding(

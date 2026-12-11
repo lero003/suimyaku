@@ -7,6 +7,7 @@ struct StorageBroker: Sendable {
   let payload: FileHandle?
   let approved: [Int: String]
   let readOnly: Bool
+  let hasPriorData: Bool
 
   init(root: URL, id: UUID, metadata: TorrentMetadata?, selection: Set<Int>, readOnly: Bool) throws {
     self.readOnly = readOnly
@@ -27,6 +28,12 @@ struct StorageBroker: Sendable {
       }
     }
     approved = names
+    if let payload {
+      var st = stat()
+      hasPriorData = names.values.contains { name in
+        fstatat(payload.fileDescriptor, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && st.st_size > 0
+      }
+    } else { hasPriorData = false }
   }
 
   func connect(_ control: ProbeSocket) throws -> ProbeSocket {
@@ -35,10 +42,27 @@ struct StorageBroker: Sendable {
     let server = ProbeSocket(connection: pair[0])
     defer { close(pair[1]) }
     var one: Int32 = 1
-    guard setsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout.size(ofValue: one))) == 0,
-      sendApprovedFD(control.connection, pair[1]) == 1
+    guard fcntl(pair[0], F_SETFD, FD_CLOEXEC) == 0, fcntl(pair[1], F_SETFD, FD_CLOEXEC) == 0,
+      setsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout.size(ofValue: one))) == 0
     else { throw OperationFailure("broker.connect") }
+    try sendFile(pair[1], to: control.connection)
     return server
+  }
+
+  private func sendFile(_ fd: Int32?, to socket: Int32) throws {
+    var denied: UInt8 = 0
+    let deadline = ContinuousClock.now + .seconds(3)
+    while ContinuousClock.now < deadline {
+      let n = fd.map { sendApprovedFD(socket, $0) } ?? send(socket, &denied, 1, 0)
+      if n == 1 { return }
+      if n < 0, errno == EINTR { continue }
+      if n < 0, errno == EAGAIN {
+        var p = pollfd(fd: socket, events: Int16(POLLOUT), revents: 0)
+        if poll(&p, 1, 100) >= 0 || errno == EINTR { continue }
+      }
+      throw OperationFailure("broker.send")
+    }
+    throw OperationFailure("broker.timeout", ETIMEDOUT)
   }
 
   func serve(_ channel: ProbeSocket) async {
@@ -53,10 +77,9 @@ struct StorageBroker: Sendable {
         let index = Int(request[1].bigEndian)
         if let payload, let name = approved[index], let file = try? StagingDirectory.openFile(in: payload, name: name, readOnly: readOnly) {
           defer { close(file) }
-          guard sendApprovedFD(socket, file) == 1 else { return }
+          try sendFile(file, to: socket)
         } else {
-          var denied: UInt8 = 0
-          guard send(socket, &denied, 1, 0) == 1 else { return }
+          try sendFile(nil, to: socket)
         }
       }
     }

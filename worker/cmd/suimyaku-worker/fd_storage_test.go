@@ -32,13 +32,17 @@ func serveFDs(socket *net.UnixConn, job uint32, approved []*os.File) {
 		if id == job && int(index) < len(approved) && approved[index] != nil {
 			rights = unix.UnixRights(int(approved[index].Fd()))
 		}
-		if _, _, err := socket.WriteMsgUnix([]byte{1}, rights, nil); err != nil {
+		marker := byte(0)
+		if len(rights) > 0 {
+			marker = 'F'
+		}
+		if _, _, err := socket.WriteMsgUnix([]byte{marker}, rights, nil); err != nil {
 			return
 		}
 	}
 }
 
-func startFDStore(tb testing.TB, job uint32, approved []*os.File, limit int) *fdStore {
+func socketPair(tb testing.TB) (*net.UnixConn, *net.UnixConn) {
 	tb.Helper()
 	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
 	if err != nil {
@@ -56,8 +60,11 @@ func startFDStore(tb testing.TB, job uint32, approved []*os.File, limit int) *fd
 		}
 		return conn.(*net.UnixConn)
 	}
-	server := socket(pair[0])
-	s := &fdStore{socket: socket(pair[1]), job: job, limit: limit, closed: make(chan struct{})}
+	return socket(pair[0]), socket(pair[1])
+}
+func startFDStore(tb testing.TB, job uint32, approved []*os.File, limit int) *fdStore {
+	server, client := socketPair(tb)
+	s := &fdStore{socket: client, job: job, limit: limit, closed: make(chan struct{})}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -229,5 +236,52 @@ func TestPaddingAndBusyDescriptor(t *testing.T) {
 	}
 	if _, err := second.WriteAt([]byte("next"), 0); !errors.Is(err, os.ErrPermission) {
 		t.Fatal("write after CloseWriters", err)
+	}
+}
+
+func TestDescriptorFramesAndCancel(t *testing.T) {
+	server, client := socketPair(t)
+	defer server.Close()
+	defer client.Close()
+	f := fixtureFD(t, t.TempDir(), 4)
+	for _, tc := range []struct {
+		marker byte
+		rights []byte
+		want   error
+	}{
+		{0, nil, os.ErrPermission}, {1, nil, errProtocol}, {'F', nil, errProtocol},
+		{0, unix.UnixRights(int(f.Fd())), errProtocol},
+		{'F', unix.UnixRights(int(f.Fd()), int(f.Fd())), errProtocol},
+	} {
+		if _, _, err := server.WriteMsgUnix([]byte{tc.marker}, tc.rights, nil); err != nil {
+			t.Fatal(err)
+		}
+		if file, err := receiveFD(client); file != nil || err != tc.want {
+			t.Fatal("invalid frame", err)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s := &fdStore{socket: client, limit: 1, borrowed: true, closed: make(chan struct{})}
+	info := metainfo.Info{PieceLength: 4, Length: 4, Pieces: make([]byte, 20)}
+	store, err := s.OpenTorrent(ctx, &info, metainfo.Hash{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	done := make(chan error, 1)
+	go func() { _, err := s.acquire(0, false); done <- err }()
+	var frame [8]byte
+	if _, err := io.ReadFull(server, frame[:]); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("unexpected grant")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancelled descriptor request still waiting")
 	}
 }

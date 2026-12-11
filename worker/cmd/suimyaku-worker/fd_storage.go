@@ -27,22 +27,30 @@ func requestFD(socket *net.UnixConn, job, index uint32) (*os.File, error) {
 }
 
 func receiveFD(socket *net.UnixConn) (*os.File, error) {
-	var req [1]byte
-	control := make([]byte, unix.CmsgSpace(4))
-	_, n, flags, _, err := socket.ReadMsgUnix(req[:1], control)
+	var marker [1]byte
+	control := make([]byte, unix.CmsgSpace(16*4))
+	rn, n, flags, _, err := socket.ReadMsgUnix(marker[:], control)
 	if err != nil {
 		return nil, err
 	}
-	messages, err := unix.ParseSocketControlMessage(control[:n])
-	if err != nil || len(messages) != 1 {
+	if rn == 1 && marker[0] == 0 && n == 0 && flags&unix.MSG_CTRUNC == 0 {
 		return nil, os.ErrPermission
 	}
-	fds, err := unix.ParseUnixRights(&messages[0])
-	if err != nil || len(fds) != 1 || flags&unix.MSG_CTRUNC != 0 {
+	messages, parseErr := unix.ParseSocketControlMessage(control[:n])
+	var fds []int
+	for _, m := range messages {
+		rights, e := unix.ParseUnixRights(&m)
+		if e != nil {
+			parseErr = e
+			continue
+		}
+		fds = append(fds, rights...)
+	}
+	if rn != 1 || marker[0] != 'F' || flags&unix.MSG_CTRUNC != 0 || parseErr != nil || len(messages) != 1 || len(fds) != 1 {
 		for _, fd := range fds {
 			unix.Close(fd)
 		}
-		return nil, os.ErrPermission
+		return nil, errProtocol
 	}
 	unix.CloseOnExec(fds[0])
 	return os.NewFile(uintptr(fds[0]), "approved"), nil
@@ -86,6 +94,7 @@ type fdStore struct {
 	borrowed     bool
 	writable     bool
 	metadataOnly bool
+	readOnly     bool
 	pieces       []storage.Completion
 	closed       chan struct{}
 }
@@ -101,9 +110,9 @@ func (s *fdStore) OpenTorrent(ctx context.Context, info *metainfo.Info, _ metain
 		s.padding = append(s.padding, strings.Contains(file.Attr, "p"))
 		s.ends = append(s.ends, file.TorrentOffset+file.Length)
 	}
-	s.writable = true
+	s.writable = !s.readOnly
 	s.pieces = make([]storage.Completion, info.NumPieces())
-	stop := context.AfterFunc(ctx, s.close)
+	stop := context.AfterFunc(ctx, func() { s.socket.Close(); s.close() })
 	return storage.TorrentImpl{
 		Piece: func(p metainfo.Piece) storage.PieceImpl { return fdPiece{s, p} },
 		CloseWriters: func() error {

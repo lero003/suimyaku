@@ -18,13 +18,23 @@ extension TransferChecks {
     try fm.createDirectory(at: payload, withIntermediateDirectories: true)
     try bytes.write(to: payload.appendingPathComponent(name))
     try bytes.write(to: source.appendingPathComponent("plan.json"))
-    try require(try StagingDirectory.relocate(from: old, to: fresh, check: {}) == 1, "no job migrated")
-    try require(try StagingDirectory.relocate(from: old, to: fresh, check: {}) == 0, "migration not idempotent")
+    try require(try StagingDirectory.relocate(from: old, to: fresh, check: {}).moved == 1, "no job migrated")
+    try require(try StagingDirectory.relocate(from: old, to: fresh, check: {}).moved == 0, "migration not idempotent")
     let job = fresh.appendingPathComponent(key)
     try require(try fm.contentsOfDirectory(atPath: job.path) == ["payload"], "legacy input copied")
     try require(try Data(contentsOf: job.appendingPathComponent("payload/" + name)) == bytes, "payload changed")
     try fm.createDirectory(at: payload, withIntermediateDirectories: true)
-    try expectError("overwrote migrated data") { _ = try StagingDirectory.relocate(from: old, to: fresh, check: {}) }
+    let unknown = UUID()
+    let stray = old.appendingPathComponent(unknown.uuidString.lowercased())
+    try fm.createDirectory(at: stray, withIntermediateDirectories: true)
+    try bytes.write(to: stray.appendingPathComponent(".DS_Store"))
+    let valid = UUID().uuidString.lowercased()
+    try fm.createDirectory(at: old.appendingPathComponent(valid), withIntermediateDirectories: true)
+    let result = try StagingDirectory.relocate(from: old, to: fresh, check: {})
+    try require(result.moved == 1 && result.existing == 1 && result.unknown == [unknown]
+      && fm.fileExists(atPath: fresh.appendingPathComponent(valid).path)
+      && fm.fileExists(atPath: stray.path) && fm.fileExists(atPath: source.path),
+      "migration skipped a valid neighbor or overwrote a conflict")
     let broker = try StorageBroker(root: fresh, id: id, metadata: meta, selection: [0], readOnly: false)
     try require(Set(broker.approved.keys) == [0,1], "wrong boundary grant")
     guard let directory = broker.payload else { throw ProbeError.setup }

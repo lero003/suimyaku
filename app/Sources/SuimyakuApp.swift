@@ -53,15 +53,16 @@ enum EntryPoint {
     false
   }
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-    guard queue.hasWorkers else { return .terminateNow }
+    guard queue.hasWorkers || queue.cleaningStaging else { return .terminateNow }
     let alert = NSAlert()
-    alert.messageText = "処理中の転送があります。Suimyakuを終了しますか？"
+    alert.messageText = queue.cleaningStaging ? "受信データを整理中です。Suimyakuを終了しますか？" : "処理中の転送があります。Suimyakuを終了しますか？"
     alert.informativeText = "終了すると現在の処理を中断します。受信済みのデータは再開用に保持します。"
     alert.addButton(withTitle: "転送を続ける")
     alert.addButton(withTitle: "終了").hasDestructiveAction = true
     guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+    queue.prepareToQuit()
     Task {
-      await queue.prepareToQuit()
+      await queue.waitForQuit()
       sender.reply(toApplicationShouldTerminate: true)
     }
     return .terminateLater

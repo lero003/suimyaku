@@ -566,7 +566,7 @@ struct TransfersView: View {
         Label("通常接続（IP公開）", systemImage: "network")
           .foregroundStyle(.secondary)
       }
-      .help("通信ワーカーはSandboxでStagingのみに制限され、UPnP・LPD・Webseedは無効です。通常接続のため接続先には自分のIPアドレスが公開されます。")
+      .help("通信ワーカーには担当ジョブで許可した受信ファイルだけを渡します。UPnP・LPD・Webseedは無効です。通常接続のため接続先には自分のIPアドレスが公開されます。")
 
       Spacer()
 

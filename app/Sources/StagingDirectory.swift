@@ -96,9 +96,19 @@ final class StagingDirectory {
     try visitJobs(in: shared) { _, directory in try directory.removeLegacyInputs() }
   }
 
+  struct Migration: Sendable {
+    var moved = 0
+    var existing = 0
+    var unknown = Set<UUID>()
+    var summary: String {
+      "移行 \(moved)件・移行先に同じジョブあり \(existing)件・要確認 \(unknown.count)件。"
+      + (existing + unknown.count > 0 ? "移行しなかったデータは旧フォルダに残っています。" : "")
+    }
+  }
+
   // The user grants access to the old root once. Move whole, recognized
   // jobs with exclusive rename. A retry skips jobs that already moved.
-  static func relocate(from old: URL, to destination: URL, check: BlockingIO.Check) throws -> Int {
+  static func relocate(from old: URL, to destination: URL, check: BlockingIO.Check) throws -> Migration {
     try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true,
       attributes: [.posixPermissions: 0o700])
     let source = open(old.path, flags)
@@ -112,26 +122,34 @@ final class StagingDirectory {
     try eachName(in: source) { name in
       if let id = UUID(uuidString: name), id.uuidString.lowercased() == name { names.append(name) }
     }
-    var moved = 0
+    var result = Migration()
+    defer { if result.moved > 0 { _ = fsync(target); _ = fsync(source) } }
     for name in names {
       try check()
       guard let id = UUID(uuidString: name) else { continue }
+      var prior = stat()
+      if fstatat(target, name, &prior, AT_SYMLINK_NOFOLLOW) == 0 {
+        result.existing += 1
+        continue
+      }
+      guard errno == ENOENT else { throw OperationFailure("migration.lookup") }
       let child = openat(source, name, flags)
-      guard child >= 0 else { throw ProbeError.staging }
+      guard child >= 0 else { result.unknown.insert(id); continue }
       let job = StagingDirectory(fd: child)
       defer { withExtendedLifetime(job) {} }
-      guard sameVolume(source, child) else { throw ProbeError.staging }
+      guard sameVolume(source, child) else { result.unknown.insert(id); continue }
       try job.removeLegacyInputs()
       let row = try job.measure(id: id, check: check)
       var state = stat()
       guard row.recognized, fstatat(source, name, &state, AT_SYMLINK_NOFOLLOW) == 0,
-        state.st_mode & S_IFMT == S_IFDIR, state.st_ino == row.inode,
-        renameatx_np(source, name, target, name, UInt32(RENAME_EXCL)) == 0
-      else { throw ProbeError.staging }
-      moved += 1
+        state.st_mode & S_IFMT == S_IFDIR, state.st_ino == row.inode
+      else { result.unknown.insert(id); continue }
+      if renameatx_np(source, name, target, name, UInt32(RENAME_EXCL)) == 0 {
+        result.moved += 1
+      } else if errno == EEXIST { result.existing += 1 }
+      else { throw OperationFailure("migration.rename") }
     }
-    if moved > 0 { _ = fsync(target); _ = fsync(source) }
-    return moved
+    return result
   }
 
   private static func visitJobs(

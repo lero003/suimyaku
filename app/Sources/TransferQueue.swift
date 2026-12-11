@@ -210,7 +210,7 @@ final class TransferQueue {
   }
   func checkpoint() {
     guard loaded else { return }
-    do { try persist(cleanExit: true) } catch { notice = "キューの保存に失敗しました。" }
+    do { try persist(cleanExit: !hasWorkers) } catch { notice = "キューの保存に失敗しました。" }
   }
   private func save() { do { try persist() } catch { notice = "キューの保存に失敗しました。" } }
   private func index(_ id: UUID) -> Int? { jobs.firstIndex { $0.id == id } }
@@ -237,38 +237,51 @@ final class TransferQueue {
   private(set) var cleaningStaging = false
   private var terminating = false
   var canCleanStaging: Bool { loaded && ownsSharedStaging && !hasWorkers && !cleaningStaging && !terminating }
-  func migrateStaging(_ old: URL?) async throws {
+  func migrateStaging(_ old: URL?) async throws -> String? {
     guard canCleanStaging else { throw TransferError("転送と整理が停止してからお試しください。") }
     cleaningStaging = true
     defer { cleaningStaging = false; schedule() }
+    var report: StagingDirectory.Migration?
     if let old {
-      let moved = try await BlockingIO.run { check in
+      defer { usageRevision += 1 }
+      report = try await BlockingIO.run { check in
         let access = old.startAccessingSecurityScopedResource()
         defer { if access { old.stopAccessingSecurityScopedResource() } }
-        guard old.standardizedFileURL.path == (try TransferSession.legacy.standardizedFileURL.path)
+        guard old.resolvingSymlinksInPath().standardizedFileURL.path == (try TransferSession.legacy.resolvingSymlinksInPath().standardizedFileURL.path)
         else { throw TransferError("ホームの Library/SuimyakuStaging を選択してください。") }
         return try StagingDirectory.relocate(from: old, to: TransferSession.shared, check: check)
       }
-      usageRevision += 1
-      notice = "旧版の受信データを\(moved)件移行しました。"
-    } else {
-      for i in jobs.indices where !jobs[i].published && jobs[i].magnet == nil {
+    }
+    let previousJobs = jobs
+    let previous = needsMigration
+    for i in jobs.indices where jobs[i].stagingCleared != true && jobs[i].magnet == nil {
+      guard old == nil || report?.unknown.contains(jobs[i].id) == true else { continue }
+      if !jobs[i].published {
         jobs[i].readyToExport = nil
         jobs[i].completed = 0
-        if jobs[i].phase == .queued { jobs[i].phase = .paused }
+      }
+      if jobs[i].phase == .queued { jobs[i].phase = .paused }
+      if jobs[i].published || report != nil {
+        jobs[i].waitingForVolume = nil
+        jobs[i].message = "旧版の受信データを引き継いでいません。再開前にStagingから移行してください。"
       }
     }
-    let previous = needsMigration
     needsMigration = false
-    do { try persist() } catch { needsMigration = previous; throw error }
+    do { try persist() } catch { jobs = previousJobs; needsMigration = previous; throw error }
     recoverRemovals()
+    if old != nil { resumeMountedJobs() }
+    return report?.summary
   }
 
-  func prepareToQuit() async {
+  func prepareToQuit() {
     terminating = true
     for task in running.values { task.cancel() }
+  }
+  func waitForQuit() async {
     let deadline = ContinuousClock.now + .seconds(6)
-    while hasWorkers && ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(50)) }
+    while (hasWorkers || cleaningStaging) && ContinuousClock.now < deadline {
+      try? await Task.sleep(for: .milliseconds(50))
+    }
   }
   func discardStaging(_ item: StagingDirectory.Usage) async throws {
     guard canCleanStaging, !needsMigration, job(item.id) == nil else { throw ProbeError.staging }
@@ -291,14 +304,14 @@ final class TransferQueue {
       let parsed = try TorrentMetadata(raw, check: check)
       let selection = Set(parsed.files.lazy.filter { !$0.padding }.map(\.id))
       try check()
-      try raw.write(to: temp, options: .withoutOverwriting)
+      try DurableFile.replace(raw, at: temp, exclusive: true)
       return (parsed, selection)
     }
     try Task.checkCancellation()
     if let i = jobs.firstIndex(where: { $0.hash == m.hash }) {
       let id = jobs[i].id
       if jobs[i].magnet != nil {
-        guard rename(temp.path, inputURL(id).path) == 0 else { throw OperationFailure("metadata.save") }
+        try DurableFile.publish(temp, at: inputURL(id), exclusive: false)
         let previous = jobs[i]
         jobs[i].magnet = nil
         jobs[i].phase = .configure
@@ -314,9 +327,7 @@ final class TransferQueue {
     let job = TransferJob(
       hash: m.hash, title: m.name, selected: selection,
       total: m.size)
-    guard renamex_np(temp.path, inputURL(job.id).path, UInt32(RENAME_EXCL)) == 0 else {
-      throw OperationFailure("metadata.save")
-    }
+    try DurableFile.publish(temp, at: inputURL(job.id), exclusive: true)
     do { try add(job) } catch {
       try? FileManager.default.removeItem(at: inputURL(job.id))
       throw error
@@ -327,6 +338,7 @@ final class TransferQueue {
     _ raw: String, publicDiscovery: Bool = false, folder: URL? = nil,
     expectedDestination: FileIdentity? = nil
   ) async throws -> UUID {
+    guard loaded else { throw TransferError("キューが使用できません。") }
     let magnet = try MagnetInput(raw)
     if let known = jobs.first(where: { $0.hash == magnet.hash && $0.magnet == nil }) { return known.id }
     var destination: (Data, FileIdentity, String?)?
@@ -625,6 +637,7 @@ final class TransferQueue {
   }
 
   private func resumeMountedJobs() {
+    guard !needsMigration, !terminating else { return }
     for item in jobs where item.waitingForVolume == true {
       guard let bookmark = item.bookmark else { continue }
       Task {
@@ -862,6 +875,8 @@ final class TransferQueue {
           detail = error.localizedDescription
         } else if let transfer = error as? TransferError {
           detail = transfer.message
+        } else if error as? ProbeError == .pathLength {
+          detail = "ホームのパスが長すぎてワーカー通信用のソケットを作成できません。（ipc.pathLength）"
         } else if let probe = error as? ProbeError {
           detail = "ワーカー通信（" + probe.rawValue + "）"
         } else {
@@ -1033,12 +1048,12 @@ final class TransferQueue {
         let m = try TorrentMetadata(bytes, check: check)
         guard m.hash == job.hash else { throw TransferError("MagnetのInfoHashと一致しません。") }
         try check()
-        try bytes.write(to: temp, options: .withoutOverwriting)
+        try DurableFile.replace(bytes, at: temp, exclusive: true)
         return (m, Set(m.files.lazy.filter { !$0.padding }.map(\.id)))
       }
       try Task.checkCancellation()
       guard let i = index(job.id), jobs[i].magnet == job.magnet else { return false }
-      guard rename(temp.path, inputURL(job.id).path) == 0 else { throw OperationFailure("metadata.save") }
+      try DurableFile.publish(temp, at: inputURL(job.id), exclusive: false)
       jobs[i].title = parsed.name
       jobs[i].magnet = nil
       jobs[i].phase = .configure

@@ -244,6 +244,7 @@ import Foundation
     queue.pause(id)
     try await wait(queue, id: id) { _ in !queue.isRunning(id) }
     try members[1].1.write(to: selectedSource)
+    try require(try Data(contentsOf: selectedSource) == members[1].1, "fixture restoration failed")
     let receiptURL = ExportReceipt.location(journal, id)
     try Data("{broken".utf8).write(to: receiptURL)
     queue.start(id)
