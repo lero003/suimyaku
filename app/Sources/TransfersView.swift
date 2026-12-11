@@ -55,8 +55,8 @@ struct TransfersView: View {
             .padding(.vertical, 3).tag(row.id)
             .contextMenu {
               Button("ファイルと保存先…") { configure(row) }.disabled(
-                queue.isRunning(row.id) || row.magnet != nil)
-              Button("帯域上限…") { bandwidth = row }
+                queue.isRunning(row.id) || row.magnet != nil || row.published)
+              Button("帯域上限…") { bandwidth = row }.disabled(row.published)
               Button("優先する") { queue.prioritize(row.id) }
               Button("再ハッシュ") { queue.rehash(row.id) }.disabled(
                 queue.isRunning(row.id) || row.bookmark == nil)
@@ -103,13 +103,13 @@ struct TransfersView: View {
       } label: {
         Label("開始・再開", systemImage: "play.fill")
       }
-      .disabled(selected == nil || selected.map(queue.isRunning) == true)
+      .disabled(queue.job(selected)?.canStart != true || selected.map(queue.isRunning) == true)
       Button {
         if let selected { queue.pause(selected) }
       } label: {
         Label("一時停止", systemImage: "pause.fill")
       }
-      .disabled(selected == nil)
+      .disabled(queue.job(selected)?.canPause != true)
       Button {
         deleting = true
       } label: {
@@ -228,16 +228,19 @@ struct TransfersView: View {
     } message: {
       Text(queue.notice ?? "")
     }
-    .task {
+    .task(id: queue.usageRevision) {
       queue.load()
-      while !Task.isCancelled {
-        stagingBytes = await Task.detached { Self.usage() }.value
-        try? await Task.sleep(for: .seconds(5))
-      }
+      do {
+        repeat {
+          stagingBytes = try await BlockingIO.run { check in try Self.usage(check: check) }
+          guard queue.hasWorkers else { return }
+          try await Task.sleep(for: .seconds(60))
+        } while !Task.isCancelled
+      } catch { return }
     }
   }
 
-  nonisolated private static func usage() -> Int64 {
+  nonisolated private static func usage(check: BlockingIO.Check) throws -> Int64 {
     guard let root = try? TransferSession.shared,
       let e = FileManager.default.enumerator(
         at: root, includingPropertiesForKeys: [.fileAllocatedSizeKey, .isRegularFileKey],
@@ -245,6 +248,7 @@ struct TransfersView: View {
     else { return 0 }
     var total: Int64 = 0
     for case let url as URL in e {
+      try check()
       if let v = try? url.resourceValues(forKeys: [.fileAllocatedSizeKey, .isRegularFileKey]),
         v.isRegularFile == true
       {
@@ -270,7 +274,7 @@ struct TransfersView: View {
       do {
         let id = try await queue.importTorrent(url)
         selected = id
-        if let j = queue.job(id), j.phase == .configure { configure(j) }
+        if setup == nil, let j = queue.job(id), j.phase == .configure { configure(j) }
       } catch { queue.notice = error.localizedDescription }
     }
   }
@@ -288,6 +292,11 @@ struct TransfersView: View {
   }
 }
 
+private func bandwidthValue(_ text: String) -> Int? {
+  guard let n = Int(text), (0...1_000_000).contains(n) else { return nil }
+  return n
+}
+
 private struct FileSelection: View {
   let queue: TransferQueue
   let job: TransferJob
@@ -296,16 +305,16 @@ private struct FileSelection: View {
   @State private var selection: Set<Int>
   @State private var folder: URL?
   @State private var free: Int64?
-  @State private var up: Int
-  @State private var down: Int
+  @State private var up: String
+  @State private var down: String
   @State private var error: String?
   init(queue: TransferQueue, job: TransferJob, metadata: TorrentMetadata) {
     self.queue = queue
     self.job = job
     self.metadata = metadata
     _selection = State(initialValue: job.selected)
-    _up = State(initialValue: job.upLimit)
-    _down = State(initialValue: job.downLimit)
+    _up = State(initialValue: String(job.upLimit))
+    _down = State(initialValue: String(job.downLimit))
   }
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
@@ -333,22 +342,26 @@ private struct FileSelection: View {
       }
       HStack {
         Text("帯域上限 (KiB/s、0は無制限)")
-        TextField("下り", value: $down, format: .number).frame(width: 70)
-        TextField("上り", value: $up, format: .number).frame(width: 70)
+        TextField("下り", text: $down).frame(width: 70)
+        TextField("上り", text: $up).frame(width: 70)
       }
       if let error { Text(error).foregroundStyle(.red) }
       HStack {
         Spacer()
         Button("閉じる") { dismiss() }
         Button("転送を開始") {
-          guard let folder else { return }
+          guard let folder, let down = bandwidthValue(down), let up = bandwidthValue(up) else {
+            return
+          }
           do {
             try queue.configure(
               job.id, metadata: metadata, selection: selection, folder: folder, up: max(0, up),
               down: max(0, down))
             dismiss()
           } catch { self.error = error.localizedDescription }
-        }.keyboardShortcut(.defaultAction).disabled(folder == nil || selection.isEmpty)
+        }.keyboardShortcut(.defaultAction).disabled(
+          folder == nil || selection.isEmpty || bandwidthValue(down) == nil
+            || bandwidthValue(up) == nil)
       }
     }.padding(20).frame(minWidth: 520, minHeight: 340)
   }
@@ -370,24 +383,26 @@ private struct JobBandwidth: View {
   let queue: TransferQueue
   let job: TransferJob
   @Environment(\.dismiss) var dismiss
-  @State private var down = 0
-  @State private var up = 0
+  @State private var down = "0"
+  @State private var up = "0"
   var body: some View {
     Form {
       Text(job.title).lineLimit(1)
-      TextField("下り上限 (KiB/s)", value: $down, format: .number)
-      TextField("上り上限 (KiB/s)", value: $up, format: .number)
+      TextField("下り上限 (KiB/s)", text: $down)
+      TextField("上り上限 (KiB/s)", text: $up)
       Text("0で無制限です。").font(.caption)
       HStack {
         Button("閉じる") { dismiss() }
         Button("適用") {
+          guard let down = bandwidthValue(down), let up = bandwidthValue(up) else { return }
           queue.setLimits(job.id, down: down, up: up)
           dismiss()
-        }.keyboardShortcut(.defaultAction)
+        }.keyboardShortcut(.defaultAction).disabled(
+          bandwidthValue(down) == nil || bandwidthValue(up) == nil)
       }
     }.padding().frame(width: 360).onAppear {
-      down = job.downLimit
-      up = job.upLimit
+      down = String(job.downLimit)
+      up = String(job.upLimit)
     }
   }
 }
@@ -395,23 +410,38 @@ private struct JobBandwidth: View {
 struct QueuePreferences: View {
   let queue: TransferQueue
   @State private var value = QueueSettings()
+  @State private var down = "0"
+  @State private var up = "0"
+  @State private var port = "0"
+  private var validPort: Int? {
+    guard let n = Int(port), n == 0 || (1024...65533).contains(n) else { return nil }
+    return n
+  }
   var body: some View {
     Form {
       Stepper("同時転送数  \(value.concurrency)", value: $value.concurrency, in: 1...3)
-      TextField("全体の下り上限 (KiB/s)", value: $value.downKiB, format: .number)
-      TextField("全体の上り上限 (KiB/s)", value: $value.upKiB, format: .number)
+      TextField("全体の下り上限 (KiB/s)", text: $down)
+      TextField("全体の上り上限 (KiB/s)", text: $up)
       Text("帯域は0で無制限です。").font(.caption)
       TextField(
-        "待受開始ポート", value: Binding(get: { value.basePort ?? 0 }, set: { value.basePort = $0 }),
-        format: .number)
+        "待受開始ポート", text: $port)
       Text("0で自動。固定時は1024〜65533の開始番号から、同時転送ごとに1ポートを使います。").font(.caption)
       Toggle("PublicのDHT・PEX", isOn: $value.discovery)
       Toggle("転送中のアイドルスリープを抑止", isOn: $value.preventSleep)
       Button("適用") {
-        value.downKiB = max(0, value.downKiB)
-        value.upKiB = max(0, value.upKiB)
+        guard let down = bandwidthValue(down), let up = bandwidthValue(up), let port = validPort
+        else { return }
+        value.downKiB = down
+        value.upKiB = up
+        value.basePort = port == 0 ? nil : port
         queue.applySettings(value)
-      }.disabled((value.basePort ?? 0) != 0 && !(1024...65533).contains(value.basePort ?? 0))
-    }.padding(20).frame(width: 380).onAppear { value = queue.settings }
+      }.disabled(validPort == nil || bandwidthValue(down) == nil || bandwidthValue(up) == nil)
+    }.padding(20).frame(width: 380).onAppear {
+      queue.load()
+      value = queue.settings
+      down = String(value.downKiB)
+      up = String(value.upKiB)
+      port = String(value.basePort ?? 0)
+    }
   }
 }

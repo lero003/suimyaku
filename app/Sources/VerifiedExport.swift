@@ -6,22 +6,44 @@ import Foundation
 enum VerifiedExport {
   private static let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
   private static let missing = TransferError("受信データが不足しているか、検証中に変更されました。")
-  private static let outputError = TransferError("保存先に書き込めません。空き容量とアクセス権を確認してください。")
+  static let reserve: Int64 = 2 << 30
+  static func requireSpace(_ available: Int64, bytes: Int64, volume: String = "保存先") throws {
+    guard available - reserve >= bytes else {
+      throw TransferError(volume + "容量不足（空き \(available) B、書込予定 \(bytes) B、確保分 \(reserve) B）。")
+    }
+  }
 
   static func available(_ url: URL) throws -> Int64 {
     var fs = statfs()
-    guard statfs(url.path, &fs) == 0 else { throw outputError }
+    guard statfs(url.path, &fs) == 0 else { throw OperationFailure("export.statfs") }
     return Int64(clamping: UInt64(fs.f_bavail) * UInt64(fs.f_bsize))
   }
 
   static func run(
     metadata m: TorrentMetadata, selected: Set<Int>, staging: URL,
-    privateRoot: URL, destination: URL, progress: @Sendable (Double) -> Void
+    privateRoot: URL, destination: URL, id: UUID = UUID(), legacyPublished: Bool = false,
+    check: BlockingIO.Check = { try Task.checkCancellation() }, progress: @Sendable (Double) -> Void
   ) throws {
     let files = m.files.filter { selected.contains($0.id) && !$0.padding }
     guard !files.isEmpty else { throw TransferError("保存するファイルを選択してください。") }
     let needed = files.reduce(Int64(0)) { $0 + $1.length }
-    guard try available(destination) - (2 << 30) >= needed else { throw outputError }
+    let dest = open(destination.path, directoryFlags)
+    guard dest >= 0 else { throw OperationFailure("export.open-destination") }
+    defer { close(dest) }
+    let identity = try FileIdentity(fd: dest)
+    let receiptURL = ExportReceipt.location(privateRoot, id)
+    if let previous = try ExportReceipt.read(receiptURL), previous.destination == identity {
+      try previous.cleanTemporary(parent: dest, at: destination)
+      if previous.hash == m.hash, previous.selected == selected, let expected = previous.final,
+        try FileIdentity.at(dest, m.name) == expected
+      {
+        try previous.verifyOutput(m, parent: dest, check: check)
+        return
+      }
+    }
+    if !legacyPublished { try requireSpace(available(destination), bytes: needed) }
+    var receipt = ExportReceipt(
+      token: UUID(), hash: m.hash, selected: selected, destination: identity)
     // Selected files can start or end midway through a v1 piece. Snapshot
     // the adjoining data too, and verify whole pieces before publishing.
     var pieces = IndexSet()
@@ -30,35 +52,42 @@ enum VerifiedExport {
         integersIn: Int(
           file.offset / m.pieceLength)...Int((file.offset + file.length - 1) / m.pieceLength))
     }
-    let token = UUID().uuidString
+    let token = receipt.token.uuidString
     let snapshot = privateRoot.appendingPathComponent("verify-" + token)
-    guard mkdir(snapshot.path, 0o700) == 0 else { throw missing }
+    guard mkdir(snapshot.path, 0o700) == 0 else { throw OperationFailure("snapshot.mkdir") }
     defer { try? FileManager.default.removeItem(at: snapshot) }
     let root = open(staging.path, directoryFlags)
-    guard root >= 0 else { throw missing }
+    guard root >= 0 else { throw OperationFailure("snapshot.open-root") }
     defer { close(root) }
     let source = openat(root, "payload", directoryFlags)
-    guard source >= 0 else { throw missing }
+    guard source >= 0 else { throw OperationFailure("snapshot.open-source") }
     defer { close(source) }
     let snapshots = open(snapshot.path, directoryFlags)
-    guard snapshots >= 0 else { throw missing }
+    guard snapshots >= 0 else { throw OperationFailure("snapshot.open-snapshots") }
     defer { close(snapshots) }
 
     for f in m.files where !f.padding && f.length > 0 {
       let range = Int(f.offset / m.pieceLength)...Int((f.offset + f.length - 1) / m.pieceLength)
       guard pieces.intersects(integersIn: range) else { continue }
-      try Task.checkCancellation()
+      try check()
       let fd = openat(source, f.storageName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-      guard fd >= 0 else { throw missing }
+      guard fd >= 0 else { throw OperationFailure("snapshot.open-fd") }
       defer { close(fd) }
       var st = stat()
-      guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG, st.st_nlink == 1,
+      guard fstat(fd, &st) == 0 else { throw OperationFailure("snapshot.stat") }
+      guard st.st_mode & S_IFMT == S_IFREG, st.st_nlink == 1,
         st.st_size <= f.length,
-        !selected.contains(f.id) || st.st_size == f.length,
-        fclonefileat(fd, snapshots, String(f.id), 0) == 0
+        !selected.contains(f.id) || st.st_size == f.length
       else { throw missing }
+      guard fclonefileat(fd, snapshots, String(f.id), 0) == 0 else {
+        throw OperationFailure("snapshot.clone")
+      }
     }
 
+    var cached: FileHandle?
+    var cachedID: Int?
+    var cursor: Int64 = 0
+    defer { try? cached?.close() }
     var index = 0
     var verified = 0
     for range in pieces.rangeView {
@@ -67,24 +96,35 @@ enum VerifiedExport {
         var digest = Insecure.SHA1()
         var remaining = min(m.pieceLength, m.size - pos)
         while remaining > 0 {
-          try Task.checkCancellation()
+          try check()
           while index < m.files.count && m.files[index].offset + m.files[index].length <= pos {
             index += 1
           }
           guard index < m.files.count else { throw missing }
           let f = m.files[index]
           var count = min(remaining, f.offset + f.length - pos)
-          let handle =
-            f.padding
-            ? nil : try FileHandle(forReadingFrom: snapshot.appendingPathComponent(String(f.id)))
-          defer { try? handle?.close() }
-          try handle?.seek(toOffset: UInt64(pos - f.offset))
+          if cachedID != f.id {
+            try cached?.close()
+            cached =
+              f.padding
+              ? nil : try FileHandle(forReadingFrom: snapshot.appendingPathComponent(String(f.id)))
+            cachedID = f.id
+            cursor = 0
+          }
+          if cursor != pos - f.offset {
+            try cached?.seek(toOffset: UInt64(pos - f.offset))
+            cursor = pos - f.offset
+          }
           while count > 0 {
             let n = Int(min(1 << 20, count))
-            let bytes = try handle?.read(upToCount: n) ?? (f.padding ? Data(count: n) : Data())
+            try check()
+            let bytes =
+              try OperationFailure.performing("snapshot.read") { try cached?.read(upToCount: n) }
+              ?? (f.padding ? Data(count: n) : Data())
             guard bytes.count == n else { throw missing }
             digest.update(data: bytes)
             count -= Int64(n)
+            cursor += Int64(n)
             pos += Int64(n)
             remaining -= Int64(n)
           }
@@ -100,64 +140,92 @@ enum VerifiedExport {
       }
     }
 
-    let dest = open(destination.path, directoryFlags)
-    guard dest >= 0 else { throw outputError }
-    defer { close(dest) }
-    let temp = ".suimyaku-" + token
-    guard mkdirat(dest, temp, 0o700) == 0 else { throw outputError }
-    // The temporary tree and the final name are on the destination volume.
-    defer { try? FileManager.default.removeItem(at: destination.appendingPathComponent(temp)) }
+    if legacyPublished {
+      for file in files {
+        if file.length == 0 {
+          receipt.digests[file.id] = hex(SHA256.hash(data: Data()))
+          continue
+        }
+        let handle = try FileHandle(
+          forReadingFrom: snapshot.appendingPathComponent(String(file.id)))
+        defer { try? handle.close() }
+        receipt.digests[file.id] = try ExportReceipt.digest(handle, check: check)
+      }
+      try receipt.verifyOutput(m, parent: dest, check: check)
+      receipt.final = try FileIdentity.at(dest, m.name)
+      try OperationFailure.performing("export.save-receipt") { try receipt.save(receiptURL) }
+      return
+    }
+    let temp = receipt.tempName
+    guard mkdirat(dest, temp, 0o700) == 0 else { throw OperationFailure("export.mkdir-temp") }
     let base = openat(dest, temp, directoryFlags)
-    guard base >= 0 else { throw outputError }
+    guard base >= 0 else { throw OperationFailure("export.open-temp") }
     defer { close(base) }
+    receipt.temporary = try FileIdentity(fd: base)
+    defer { try? receipt.cleanTemporary(parent: dest, at: destination) }
+    try OperationFailure.performing("export.save-receipt") { try receipt.save(receiptURL) }
     var untilSpaceCheck: Int64 = 0
     for f in files {
-      try Task.checkCancellation()
+      try check()
       var parent = dup(base)
-      guard parent >= 0 else { throw outputError }
+      guard parent >= 0 else { throw OperationFailure("export.dup-directory") }
       defer { close(parent) }
       for component in f.components.dropLast() {
-        if mkdirat(parent, component, 0o700) != 0 && errno != EEXIST { throw outputError }
+        let created = mkdirat(parent, component, 0o700) == 0
+        if !created && errno != EEXIST { throw OperationFailure("export.mkdir") }
         let child = openat(parent, component, directoryFlags)
-        guard child >= 0 else { throw outputError }
+        guard child >= 0 else { throw OperationFailure("export.open-directory") }
         close(parent)
         parent = child
-        try quarantine(child)
+        if created { try quarantine(child) }
       }
       let leaf = f.components.last!
       let output = openat(parent, leaf, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-      guard output >= 0 else { throw outputError }
+      guard output >= 0 else { throw OperationFailure("export.create-file") }
       let writer = FileHandle(fileDescriptor: output, closeOnDealloc: true)
       var sourceHash = SHA256()
       if f.length > 0 {
         let reader = try FileHandle(forReadingFrom: snapshot.appendingPathComponent(String(f.id)))
         defer { try? reader.close() }
         while let bytes = try reader.read(upToCount: 1 << 20), !bytes.isEmpty {
-          try Task.checkCancellation()
+          try check()
           if untilSpaceCheck < bytes.count {
-            untilSpaceCheck = min(16 << 20, try available(destination) - (2 << 30))
+            let free = try available(destination)
+            try requireSpace(free, bytes: Int64(bytes.count))
+            untilSpaceCheck = min(16 << 20, free - reserve)
           }
-          guard untilSpaceCheck >= bytes.count else { throw outputError }
           untilSpaceCheck -= Int64(bytes.count)
           sourceHash.update(data: bytes)
-          try writer.write(contentsOf: bytes)
+          try OperationFailure.performing("export.write") { try writer.write(contentsOf: bytes) }
         }
       }
-      try writer.synchronize()
-      try writer.seek(toOffset: 0)
+      try OperationFailure.performing("export.sync") { try writer.synchronize() }
+      try OperationFailure.performing("export.seek") { try writer.seek(toOffset: 0) }
       var destHash = SHA256()
-      while let bytes = try writer.read(upToCount: 1 << 20), !bytes.isEmpty {
-        try Task.checkCancellation()
+      while let bytes = try OperationFailure.performing(
+        "export.readback", { try writer.read(upToCount: 1 << 20) }), !bytes.isEmpty
+      {
+        try check()
         destHash.update(data: bytes)
       }
-      guard sourceHash.finalize() == destHash.finalize() else { throw outputError }
+      let digest = sourceHash.finalize()
+      guard digest == destHash.finalize() else { throw TransferError("書き出し後のSHA-256が一致しません。") }
+      receipt.digests[f.id] = hex(digest)
       try quarantine(output)
-      try writer.close()
+      try OperationFailure.performing("export.close") { try writer.close() }
     }
-    try Task.checkCancellation()
+    try check()
+    guard let final = try FileIdentity.at(base, m.name) else {
+      throw OperationFailure("export.lookup-final", ENOENT)
+    }
+    receipt.final = final
+    try OperationFailure.performing("export.save-receipt") { try receipt.save(receiptURL) }
+    try check()
     guard renameatx_np(base, m.name, dest, m.name, UInt32(RENAME_EXCL)) == 0 else {
-      if errno == EEXIST { throw TransferError("同名の項目があります。別の保存先を選択してください。") }
-      throw outputError
+      if errno == EEXIST {
+        throw TransferError("保存先に同名の項目があります（export.publish, errno \(EEXIST)）。別の保存先を選択してください。")
+      }
+      throw OperationFailure("export.publish")
     }
   }
 
@@ -191,9 +259,8 @@ enum VerifiedExport {
       kLSQuarantineAgentNameKey as String: "Suimyaku",
       kLSQuarantineTimeStampKey as String: Date(),
     ]
-    do { try url.setResourceValue(properties, forKey: .quarantinePropertiesKey) } catch {
-      throw TransferError(
-        "検疫情報の付与に失敗しました（\((error as NSError).domain) \((error as NSError).code)）。")
+    try OperationFailure.performing("export.quarantine") {
+      try url.setResourceValue(properties, forKey: .quarantinePropertiesKey)
     }
     guard present() else { throw TransferError("保存先の検疫属性を確認できません。") }
   }

@@ -84,6 +84,13 @@ func compatibleLayout(info *metainfo.Info) bool {
 	if !info.HasV2() {
 		return true
 	}
+	name := info.NameUtf8
+	if name == "" {
+		name = info.Name
+	}
+	if name != info.BestName() {
+		return false
+	}
 	v1 := info.UpvertedV1Files()
 	files := make([]metainfo.FileInfo, 0, len(info.Files)+1)
 	for file := range v1 {
@@ -180,6 +187,9 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		spec.InfoBytes = mi.InfoBytes
 		spec.PieceLayers = mi.PieceLayers
 		spec.Trackers = safeTrackers(mi.UpvertedAnnounceList())
+		if len(spec.Trackers) == 0 {
+			spec.Trackers = safeTrackers([][]string{{mi.Announce}})
+		}
 	}
 	if spec.InfoHash.HexString() != plan.Hash {
 		return failed("invalid")
@@ -249,6 +259,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	cfg.AcceptPeerConnections = !restricted
 	if restricted {
 		cfg.DisableTrackers = true
+		cfg.DisableTCP = true
 		cfg.DisableUTP = true
 		cfg.DialForPeerConns = false
 		spec.Trackers = nil
@@ -434,6 +445,10 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 				if err != nil {
 					return failed("storage")
 				}
+				status.Completed = 0
+				for _, f := range files {
+					status.Completed += f.BytesCompleted()
+				}
 				status.Result = "checked"
 				return send()
 			default:
@@ -441,7 +456,12 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		} else if !done && stats.PiecesHashing+stats.PiecesQueuedForHash > 0 && status.Downloaded == 0 {
 			status.Result = "checking"
 		} else if done {
+			t.DisallowDataDownload()
+			if err := t.CloseWriters(); err != nil {
+				return failed("storage")
+			}
 			status.Result = "ready"
+			return send()
 		} else {
 			status.Result = "receiving"
 		}

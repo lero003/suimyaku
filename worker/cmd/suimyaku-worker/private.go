@@ -35,7 +35,7 @@ func (p *privatePeers) Dial(ctx context.Context, addr string) (net.Conn, error) 
 	if !allowed || !p.policy.allowed(target.Addr()) {
 		return nil, deniedAddress
 	}
-	var dialer net.Dialer
+	dialer := net.Dialer{Timeout: 5 * time.Second}
 	return dialer.DialContext(ctx, "tcp", target.String())
 }
 func (p *privatePeers) admit(peers []tracker.Peer) []torrent.PeerInfo {
@@ -61,14 +61,7 @@ func announcePrivate(ctx context.Context, raw string, cl *torrent.Client, t *tor
 		return err
 	}
 	defer c.Close()
-	var port uint16
-	for _, a := range cl.ListenAddrs() {
-		if tcp, ok := a.(*net.TCPAddr); ok {
-			port = uint16(tcp.Port)
-			break
-		}
-	}
-	req := tracker.AnnounceRequest{InfoHash: t.InfoHash(), PeerId: cl.PeerID(), Port: port, NumWant: 50, Event: tracker.Started}
+	req := tracker.AnnounceRequest{InfoHash: t.InfoHash(), PeerId: cl.PeerID(), Port: 0, NumWant: 50, Event: tracker.Started}
 	counters := func() {
 		stats := t.Stats()
 		req.Uploaded = stats.BytesWrittenData.Int64()
@@ -85,19 +78,51 @@ func announcePrivate(ctx context.Context, raw string, cl *torrent.Client, t *tor
 		return c.Announce(child, req, tracker.AnnounceOpt{UserAgent: "Suimyaku"})
 	}
 	started := false
+	// A partial file selection never advertises the entire torrent as complete.
+	var completed <-chan struct{}
+	attemptedComplete := false
 	defer func() {
-		if started {
-			req.Event = tracker.Stopped
-			req.NumWant = 0
-			_, _ = announce(context.Background(), 2*time.Second)
+		if !started {
+			return
 		}
+		if completed != nil && !attemptedComplete && t.Complete().Bool() {
+			req.Event = tracker.Completed
+			_, _ = announce(context.Background(), time.Second)
+		}
+		req.Event = tracker.Stopped
+		req.NumWant = 0
+		_, _ = announce(context.Background(), 2*time.Second)
 	}()
 	for {
-		response, err := announce(ctx, 15*time.Second)
-		if err != nil {
-			return err
+		var response tracker.AnnounceResponse
+		for attempt := 0; ; attempt++ {
+			if req.Event == tracker.Completed {
+				// Closing IPC after ready cancels ctx. Let an in-flight completed
+				// announce receive its acknowledgement before sending stopped.
+				attemptedComplete = true
+				response, err = announce(context.Background(), time.Second)
+			} else {
+				response, err = announce(ctx, 15*time.Second)
+			}
+			if err == nil {
+				break
+			}
+			if attempt == 2 || ctx.Err() != nil {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Second << attempt):
+			}
+		}
+		if !started && req.Left > 0 {
+			completed = t.Complete().On()
 		}
 		started = true
+		if req.Event == tracker.Completed {
+			completed = nil
+		}
 		t.AddPeers(p.admit(response.Peers))
 		req.Event = tracker.None
 		timer := time.NewTimer(max(30*time.Second, time.Duration(response.Interval)*time.Second))
@@ -105,10 +130,11 @@ func announcePrivate(ctx context.Context, raw string, cl *torrent.Client, t *tor
 		case <-ctx.Done():
 			timer.Stop()
 			return ctx.Err()
-		case <-timer.C:
-		}
-		if req.Left > 0 && t.Info() != nil && t.BytesCompleted() == t.Length() {
+		case <-completed:
+			timer.Stop()
 			req.Event = tracker.Completed
+			// The deferred notification covers cancellation before this event is sent.
+		case <-timer.C:
 		}
 	}
 }

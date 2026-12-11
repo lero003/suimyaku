@@ -43,8 +43,8 @@ import Foundation
     let deadline = ContinuousClock.now + .seconds(45)
     while ContinuousClock.now < deadline {
       guard let job = queue.job(id) else { throw TransferError("missing job") }
-      if job.phase == .failed { throw TransferError(job.message ?? "failed job") }
       if predicate(job) { return }
+      if job.phase == .failed { throw TransferError(job.message ?? "failed job") }
       try await Task.sleep(for: .milliseconds(75))
     }
     throw TransferError("timeout: " + (queue.job(id)?.phase.rawValue ?? "absent"))
@@ -60,6 +60,16 @@ import Foundation
     ]
     let raw = encoded("Bundle", members)
     let m = try TorrentMetadata(raw)
+    let padded = Data([0]) + raw
+    try require(try TorrentMetadata(padded.dropFirst()).hash == m.hash, "nonzero Data slice")
+    let url = "magnet:?xt=urn:btih:" + m.hash
+    try require(try MagnetInput(url + "&dn=").name == m.hash, "empty magnet name")
+    for name in ["a%00b", "a%E2%80%AEb", String(repeating: "a", count: 256)] {
+      try expectError("unsafe magnet display name") { _ = try MagnetInput(url + "&dn=" + name) }
+    }
+    let tiers = Data("d8:announce18:https://example.jp13:announce-listllee".utf8) + raw.dropFirst()
+    try require(
+      try TorrentMetadata(tiers).trackers == [["https://example.jp"]], "empty tracker tier")
     try require(m.files.count == 3 && m.size == 9 && m.hashes.count == 60, "incorrect file layout")
     for bad in ["..", "/bad", "a/b", "bad\u{202e}txt"] {
       try expectError("accepted unsafe name") {
@@ -76,7 +86,7 @@ import Foundation
     try raw.write(to: input)
     let journal = fm.temporaryDirectory.appendingPathComponent("journal-" + UUID().uuidString)
     defer { try? fm.removeItem(at: journal) }
-    let queue = TransferQueue(root: journal)
+    var queue: TransferQueue! = TransferQueue(root: journal)
     queue.load()
     var settings = QueueSettings()
     settings.concurrency = 1
@@ -91,10 +101,53 @@ import Foundation
     for (f, (_, data)) in zip(m.files, members) {
       try data.write(to: payload.appendingPathComponent(f.storageName))
     }
-    let output = root.appendingPathComponent("output")
+    queue.pause(id)
+    try require(queue.job(id)?.phase == .configure, "paused an unconfigured job")
+    let volume = ProcessInfo.processInfo.environment["SUIMYAKU_TEST_VOLUME"].map {
+      URL(fileURLWithPath: $0)
+    }
+    let output = (volume ?? root).appendingPathComponent("output-" + UUID().uuidString)
+    defer { try? fm.removeItem(at: output) }
     try fm.createDirectory(at: output, withIntermediateDirectories: false)
-    try queue.configure(id, metadata: m, selection: [1], folder: output, up: 0, down: 0)
-    try await wait(queue, id: id) { $0.published && $0.phase == .seeding }
+    if volume != nil {
+      var a = stat()
+      var b = stat()
+      try require(
+        stat(staging.path, &a) == 0 && stat(output.path, &b) == 0 && a.st_dev != b.st_dev,
+        "test needs two volumes")
+      if ProcessInfo.processInfo.environment["SUIMYAKU_EXPECT_LOW_SPACE"] == "1" {
+        do {
+          try queue.configure(id, metadata: m, selection: [1], folder: output, up: 0, down: 0)
+        } catch let failure as TransferError {
+          try require(
+            failure.message.contains("容量不足") && failure.message.contains("2147483648")
+              && fm.fileExists(atPath: payload.path), "low space retained original")
+          print("OK: low-space APFS destination rejected; job payload retained")
+          return
+        }
+        throw TransferError("low-space volume accepted")
+      }
+    }
+    let second = root.appendingPathComponent("second")
+    try fm.createDirectory(at: second, withIntermediateDirectories: false)
+    let original = payload.appendingPathComponent(m.files[0].storageName)
+    try Data("zz".utf8).write(to: original)
+    try expectError("accepted corrupt adjacent piece") {
+      try VerifiedExport.run(
+        metadata: m, selected: [1], staging: staging, privateRoot: journal, destination: second
+      ) { _ in }
+    }
+    try fm.removeItem(at: original)
+    try fm.createSymbolicLink(at: original, withDestinationURL: input)
+    try expectError("followed source symlink") {
+      try VerifiedExport.run(
+        metadata: m, selected: [1], staging: staging, privateRoot: journal, destination: second
+      ) { _ in }
+    }
+    try require(
+      try fm.contentsOfDirectory(atPath: second.path).isEmpty, "published failed verification")
+    try fm.removeItem(at: original)
+    try members[0].1.write(to: original)
     let hybridContent = Data("hybrid fixture".utf8)
     let hybridRaw = hybrid(hybridContent)
     let hybridMeta = try TorrentMetadata(hybridRaw)
@@ -109,6 +162,7 @@ import Foundation
     try fm.createDirectory(at: hybridPayload, withIntermediateDirectories: true)
     try hybridContent.write(
       to: hybridPayload.appendingPathComponent(hybridMeta.files[0].storageName))
+    try queue.configure(id, metadata: m, selection: [1], folder: output, up: 0, down: 0)
     try queue.configure(next, metadata: hybridMeta, selection: [0], folder: output, up: 0, down: 0)
     queue.prioritize(next)
     try require(
@@ -116,75 +170,135 @@ import Foundation
       "queue priority or concurrency")
     queue.pause(id)
     try await wait(queue, id: id) { _ in !queue.isRunning(id) }
-    try await wait(queue, id: next) { $0.published && $0.phase == .seeding }
-    queue.pause(next)
-    try await wait(queue, id: next) { _ in !queue.isRunning(next) }
+    try await wait(queue, id: next) { $0.phase == .complete && !queue.isRunning(next) }
+    try require(
+      queue.job(next)?.stagingCleared == true && !fm.fileExists(atPath: hybridStage.path),
+      "hybrid staging cleanup")
     try require(
       try Data(contentsOf: output.appendingPathComponent("hybrid")) == hybridContent,
       "hybrid export")
+    queue.pause(next)
+    queue.start(next)
+    try require(
+      queue.job(next)?.phase == .complete && !queue.isRunning(next), "restarted complete job")
     try queue.remove(next, staging: true)
+    // Open a fresh queue to check persisted pause and orphaned private snapshot recovery.
+    let orphan = journal.appendingPathComponent("verify-" + UUID().uuidString)
+    try fm.createDirectory(at: orphan, withIntermediateDirectories: false)
+    queue = nil
+    queue = TransferQueue(root: journal)
+    queue.load()
+    try require(
+      queue.job(id)?.phase == .paused && !fm.fileExists(atPath: orphan.path),
+      "pause or private snapshot recovery")
+    queue.rehash(id)
+    try await wait(queue, id: id) { $0.phase == .paused && !queue.isRunning(id) }
+    try require(queue.job(id)?.completed == 4, "rehash after verification settled")
+    try queue.configure(id, metadata: m, selection: [0], folder: output, up: 0, down: 0)
+    try require(queue.job(id)?.completed == 0, "stale bytes after reselection")
+    queue.pause(id)
+    try await wait(queue, id: id) { _ in !queue.isRunning(id) }
+    try queue.configure(id, metadata: m, selection: [1], folder: output, up: 0, down: 0)
+    let published = output.appendingPathComponent("Bundle")
+    try Data("existing".utf8).write(to: published, options: .withoutOverwriting)
+    try await wait(queue, id: id) { $0.phase == .failed && !queue.isRunning(id) }
+    try require(
+      try Data(contentsOf: published) == Data("existing".utf8)
+        && fm.fileExists(atPath: payload.path), "export failure removed original")
+    try require(queue.job(id)?.diagnostics?.count == 1, "missing masked diagnostic")
+    try fm.removeItem(at: published)
+    queue.start(id)
+    try await wait(queue, id: id) { $0.phase == .complete && !queue.isRunning(id) }
+    try require(
+      queue.job(id)?.stagingCleared == true && !fm.fileExists(atPath: staging.path),
+      "staging survived successful export")
+    try require(queue.job(id)?.diagnostics?.count == 1, "retry erased history")
     var policy = settings
     policy.concurrency = 3
     try require(
       policy.bytesPerSecond(jobKiB: 0, globalKiB: 1) == 341
         && policy.bytesPerSecond(jobKiB: 1, globalKiB: 9) == 1024
         && policy.bytesPerSecond(jobKiB: 0, globalKiB: 0) == 0, "aggregate bandwidth")
-    var seed = queue.job(id)!
-    seed.uploaded = seed.total - 1
-    seed.seedSeconds = 24 * 3600 - 1
-    try require(!seed.shouldStopSeeding, "early seed stop")
-    seed.seedSeconds += 1
-    try require(seed.shouldStopSeeding, "seed duration")
-    seed.seedSeconds = 0
-    seed.uploaded = seed.total
-    try require(seed.shouldStopSeeding, "share ratio")
-    let published = output.appendingPathComponent("Bundle")
     try require(
       try fm.contentsOfDirectory(atPath: published.path) == ["middle.txt"], "incorrect selection")
     let file = published.appendingPathComponent("middle.txt")
     try require(try Data(contentsOf: file) == members[1].1, "export corruption")
     try require(getxattr(file.path, "com.apple.quarantine", nil, 0, 0, 0) > 0, "missing quarantine")
-    try expectError("overwrote prior output") {
-      try VerifiedExport.run(
-        metadata: m, selected: [1], staging: staging, privateRoot: root, destination: output
-      ) { _ in }
+    queue.rehash(id)
+    try await wait(queue, id: id) { $0.phase == .complete && !queue.isRunning(id) }
+    try require(!fm.fileExists(atPath: staging.path), "saved output verification recreated staging")
+    // Simulate an interruption after publication and before the final queue checkpoint.
+    queue = nil
+    let queueFile = journal.appendingPathComponent("queue.json")
+    var state =
+      try JSONSerialization.jsonObject(with: Data(contentsOf: queueFile)) as! [String: Any]
+    var jobs = state["jobs"] as! [[String: Any]]
+    jobs[0]["stagingCleared"] = false
+    jobs[0]["phase"] = JobPhase.cleanup.rawValue
+    state["jobs"] = jobs
+    try JSONSerialization.data(withJSONObject: state).write(to: queueFile, options: .atomic)
+    queue = TransferQueue(root: journal)
+    queue.load()
+    try await wait(queue, id: id) { $0.phase == .complete && !queue.isRunning(id) }
+    try require(queue.job(id)?.stagingCleared == true, "interrupted cleanup recovery")
+    // Migrate an old published job without a receipt. A modified destination
+    // must keep the only verified original until the user restores the saved file.
+    queue = nil
+    try fm.createDirectory(at: payload, withIntermediateDirectories: true)
+    for (f, member) in zip(m.files, members) {
+      try member.1.write(to: payload.appendingPathComponent(f.storageName))
     }
-    let second = root.appendingPathComponent("second")
-    try fm.createDirectory(at: second, withIntermediateDirectories: false)
-    try Data("zz".utf8).write(to: payload.appendingPathComponent(m.files[0].storageName))
-    try expectError("accepted corrupt adjacent piece") {
-      try VerifiedExport.run(
-        metadata: m, selected: [1], staging: staging, privateRoot: root, destination: second
-      ) { _ in }
-    }
+    try fm.removeItem(at: ExportReceipt.location(journal, id))
+    jobs[0].removeValue(forKey: "stagingCleared")
+    jobs[0].removeValue(forKey: "readyToExport")
+    jobs[0]["phase"] = JobPhase.seeding.rawValue
+    state["jobs"] = jobs
+    try JSONSerialization.data(withJSONObject: state).write(to: queueFile, options: .atomic)
+    try Data("edit".utf8).write(to: file)
+    queue = TransferQueue(root: journal)
+    queue.load()
+    try await wait(queue, id: id) { $0.phase == .failed && !queue.isRunning(id) }
+    try require(fm.fileExists(atPath: payload.path), "migration discarded original after mismatch")
+    try members[1].1.write(to: file)
+    queue.start(id)
+    try await wait(queue, id: id) { $0.phase == .complete && !queue.isRunning(id) }
+    try require(!fm.fileExists(atPath: staging.path), "verified legacy original survived")
+    try Data("edit".utf8).write(to: file)
+    queue.rehash(id)
+    try await wait(queue, id: id) { $0.phase == .failed && !queue.isRunning(id) }
     try require(
-      try fm.contentsOfDirectory(atPath: second.path).isEmpty, "published failed verification")
-    let original = payload.appendingPathComponent(m.files[0].storageName)
-    try fm.removeItem(at: original)
-    try fm.createSymbolicLink(at: original, withDestinationURL: file)
-    try expectError("followed source symlink") {
-      try VerifiedExport.run(
-        metadata: m, selected: [1], staging: staging, privateRoot: root, destination: second
-      ) { _ in }
-    }
-    try fm.removeItem(at: original)
-    try members[0].1.write(to: original)
-    let restored = TransferQueue(root: journal)
-    restored.load()
-    try require(restored.job(id)?.phase == .paused, "lost pause state")
-    restored.rehash(id)
-    try await wait(restored, id: id) { j in !restored.isRunning(id) && j.phase == .paused }
-    try require(restored.job(id)?.completed == 4, "offline rehash failed")
-    try restored.remove(id, staging: true)
-    try require(
-      !fm.fileExists(atPath: staging.path) && fm.fileExists(atPath: file.path),
-      "incorrect deletion scope")
+      queue.job(id)?.published == true && !fm.fileExists(atPath: staging.path),
+      "modified saved output triggered download")
+    try queue.remove(id, staging: true)
+    try require(try Data(contentsOf: file) == Data("edit".utf8), "modified user file removed")
     print(
-      "OK: signed queue, selected files, boundary pieces, hybrid, priority, limits, seed stops, quarantine, restart, rehash and deletion"
+      "OK: signed v1/hybrid, pause/restart, rehash, collision/retry, quarantine, automatic Staging cleanup and saved-file checks"
     )
   }
+  static func checkSocketCancellation() async throws {
+    var pair: [Int32] = [-1, -1]
+    guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else {
+      throw OperationFailure("test.socketpair")
+    }
+    defer { close(pair[1]) }
+    let socket = ProbeSocket(connection: pair[0])
+    let task = Task { () -> String in try await socket.exchange("status") }
+    try await Task.sleep(for: .milliseconds(100))
+    let start = ContinuousClock.now
+    task.cancel()
+    do {
+      _ = try await task.value
+      throw TransferError("silent worker returned a response")
+    } catch is CancellationError {}
+    try require(start.duration(to: .now) < .seconds(2), "cancellation waited for IPC timeout")
+  }
+
   @MainActor static func main() async {
-    do { try await run() } catch {
+    umask(0o077)
+    do {
+      try await checkSocketCancellation()
+      try await run()
+    } catch {
       FileHandle.standardError.write(Data("Transfer test failed: \(error)\n".utf8))
       exit(1)
     }

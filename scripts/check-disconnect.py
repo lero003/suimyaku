@@ -10,7 +10,7 @@ import uuid
 
 job = str(uuid.uuid4())
 staging = Path.home() / "Library/SuimyakuStaging"
-private = Path.home() / "Library/Containers/dev.suimyaku.app/Data/Library/Application Support/Suimyaku"
+private = Path.home() / "Library/Containers/dev.suimyaku.probe/Data/Library/Application Support/Suimyaku"
 pid = None
 with subprocess.Popen([sys.argv[1], "--check-disconnect", job],
                       stdin=subprocess.PIPE, stdout=subprocess.PIPE) as main:

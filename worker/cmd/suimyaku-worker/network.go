@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"sync"
+	"time"
 
 	"github.com/anacrolix/torrent/iplist"
 )
@@ -26,24 +28,42 @@ type transferNetwork interface {
 	listen(string, string) (net.PacketConn, error)
 }
 
-type destinationPolicy struct{ local map[netip.Addr]bool }
+type destinationPolicy struct {
+	mu        sync.Mutex
+	local     map[netip.Addr]bool
+	refreshed time.Time
+}
 
 func newPolicy() (*destinationPolicy, error) {
+	p := new(destinationPolicy)
+	return p, p.refresh()
+}
+func (p *destinationPolicy) refresh() error {
+	if time.Since(p.refreshed) < time.Second {
+		return nil
+	}
 	ifaces, err := net.InterfaceAddrs()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	p := &destinationPolicy{local: make(map[netip.Addr]bool)}
+	local := make(map[netip.Addr]bool, len(ifaces))
 	for _, iface := range ifaces {
-		if addr, ok := iface.(*net.IPNet); ok {
-			if ip, ok := netip.AddrFromSlice(addr.IP); ok {
-				p.local[ip.Unmap()] = true
+		if a, ok := iface.(*net.IPNet); ok {
+			if ip, ok := netip.AddrFromSlice(a.IP); ok {
+				local[ip.Unmap()] = true
 			}
 		}
 	}
-	return p, nil
+	p.local = local
+	p.refreshed = time.Now()
+	return nil
 }
 func (p *destinationPolicy) allowed(ip netip.Addr) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.refresh() != nil {
+		return false
+	}
 	ip = ip.Unmap()
 	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.Zone() != "" || p.local[ip] {
 		return false
@@ -58,7 +78,11 @@ func (p *destinationPolicy) allowed(ip netip.Addr) bool {
 	}
 	return true
 }
-func (p *destinationPolicy) NumRanges() int { return len(specialNetworks) + len(p.local) }
+func (p *destinationPolicy) NumRanges() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(specialNetworks) + len(p.local)
+}
 func (p *destinationPolicy) Lookup(ip net.IP) (iplist.Range, bool) {
 	addr, ok := netip.AddrFromSlice(ip)
 	return iplist.Range{Description: "non-public destination"}, !ok || !p.allowed(addr)
@@ -79,7 +103,7 @@ func (p *destinationPolicy) dial(ctx context.Context, network, address string) (
 		}
 	}
 	for _, ip := range ips {
-		var d net.Dialer
+		d := net.Dialer{Timeout: 3 * time.Second}
 		c, err := d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
 		if err == nil {
 			return c, nil

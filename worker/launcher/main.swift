@@ -10,7 +10,9 @@ let engine = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/suim
 runEngine(engine)
 
 func runEngine(_ path: String) -> Never {
-    var args: [UnsafeMutablePointer<CChar>?] = [strdup(path), nil]
-    args.withUnsafeMutableBufferPointer { _ = execv(path, $0.baseAddress!) }
-    exit(1)
+  guard let user = getpwuid(getuid()), setenv("SUIMYAKU_ACCOUNT_HOME", user.pointee.pw_dir, 1) == 0
+  else { exit(1) }
+  var args: [UnsafeMutablePointer<CChar>?] = [strdup(path), nil]
+  args.withUnsafeMutableBufferPointer { _ = execv(path, $0.baseAddress!) }
+  exit(1)
 }

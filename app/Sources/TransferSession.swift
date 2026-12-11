@@ -51,7 +51,7 @@ enum TransferSession {
       var op = rehash ? "rehash" : "download"
       while true {
         try Task.checkCancellation()
-        let reply: WorkerStatus = try socket.exchange(Command(op: op, jobID: key))
+        let reply: WorkerStatus = try await socket.exchange(Command(op: op, jobID: key))
         guard reply.version == 1, reply.jobID == key else { throw ProbeError.reply }
         switch reply.result {
         case "resolved", "ready", "receiving", "metadata", "checking", "checked", "retryTracker":
@@ -105,6 +105,12 @@ struct MagnetInput {
     } else {
       throw error
     }
-    name = (c.queryItems ?? []).first { $0.name == "dn" }?.value ?? hash
+    let display = (c.queryItems ?? []).first { $0.name == "dn" }?.value ?? ""
+    guard display.utf8.count <= 255,
+      !display.unicodeScalars.contains(where: {
+        CharacterSet.controlCharacters.contains($0) || $0.properties.isBidiControl
+      })
+    else { throw TransferError("Magnetの表示名に使用できない文字または長さです。") }
+    name = display.isEmpty ? hash : display
   }
 }

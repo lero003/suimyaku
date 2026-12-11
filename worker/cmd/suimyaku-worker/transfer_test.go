@@ -1,3 +1,5 @@
+//go:build suimyaku_probe
+
 package main
 
 import (

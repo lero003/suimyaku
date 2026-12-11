@@ -105,9 +105,10 @@ struct TorrentMetadata: Sendable {
   let trackers: [[String]]
   let rawInfo: Data
 
-  init(_ data: Data) throws {
+  init(_ input: Data) throws {
+    guard input.count <= Self.maxBytes else {throw TransferError("メタデータが32 MiBを超えています。")}
+    let data = input.startIndex == 0 ? input : Data(input)
     let invalid = TransferError("対応するv1またはhybridのTorrentではありません。")
-    guard data.count <= Self.maxBytes else { throw TransferError("メタデータが32 MiBを超えています。") }
     var decoder = BDecoder(data: data)
     let root = try decoder.value()
     guard decoder.offset == data.count, let info = root["info"],
@@ -185,7 +186,7 @@ struct TorrentMetadata: Sendable {
     let privateValue = info["private"]?.integer ?? 0
     guard info["private"] == nil || info["private"]?.integer == 0 || info["private"]?.integer == 1
     else { throw invalid }
-    var tiers = (root["announce-list"]?.list ?? []).compactMap { $0.list?.compactMap(string) }
+    var tiers = (root["announce-list"]?.list ?? []).compactMap { $0.list?.compactMap(string) }.filter { !$0.isEmpty }
     if tiers.isEmpty, let tracker = string(root["announce"]) { tiers = [[tracker]] }
     guard tiers.count <= 256,
       tiers.allSatisfy({ $0.count <= 256 && $0.allSatisfy { $0.utf8.count <= 8192 } })

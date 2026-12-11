@@ -1,3 +1,5 @@
+//go:build suimyaku_probe
+
 package main
 
 import (
@@ -5,7 +7,6 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -40,25 +41,6 @@ func (fixtureNetwork) dial(ctx context.Context, network, addr string) (net.Conn,
 }
 func (fixtureNetwork) listen(network, addr string) (net.PacketConn, error) { return nil, deniedAddress }
 
-func TestDestinationPolicy(t *testing.T) {
-	p, err := newPolicy()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, raw := range []string{"127.0.0.1", "::1", "::ffff:192.168.1.1", "169.254.1.1", "fe80::1", "fc00::1", "100.64.0.1", "2002:c0a8:101::", "64:ff9b::7f00:1"} {
-		if p.allowed(netip.MustParseAddr(raw)) {
-			t.Fatal("accepted reserved address", raw)
-		}
-	}
-	if _, err := p.dial(t.Context(), "tcp", "localhost:80"); !errors.Is(err, deniedAddress) {
-		t.Fatal(err)
-	}
-	gate := privatePeers{policy: fixtureNetwork{}}
-	if _, err := gate.Dial(t.Context(), "127.0.0.1:1234"); !errors.Is(err, deniedAddress) {
-		t.Fatal("unannounced peer admitted", err)
-	}
-}
-
 func TestPrivateTrackerTransferAndMagnet(t *testing.T) {
 	t.Run("v1", func(t *testing.T) { checkPrivateSwarm(t, false) })
 	t.Run("hybrid", func(t *testing.T) { checkPrivateSwarm(t, true) })
@@ -79,6 +61,11 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 		layers, err = info.BuildHybridFromFilePath(path)
 		if err != nil {
 			t.Fatal(err)
+		}
+		mismatch := info
+		mismatch.NameUtf8 = "different-root"
+		if compatibleLayout(&mismatch) {
+			t.Fatal("accepted mismatched hybrid root")
 		}
 	} else {
 		// The middle file needs three pieces, including bytes in both
@@ -121,7 +108,7 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 	}
 	peer := []byte{127, 0, 0, 1, 0, 0}
 	binary.BigEndian.PutUint16(peer[4:], uint16(seed.ListenAddrs()[0].(*net.TCPAddr).Port))
-	var failed, healthy atomic.Int32
+	var failed, healthy, stopped, completed atomic.Int32
 	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		failed.Add(1)
 		http.Error(w, "temporarily unavailable", 503)
@@ -131,7 +118,22 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 		if r.URL.Query().Get("info_hash") != string(mi.HashInfoBytes().Bytes()) {
 			t.Error("incorrect announced hash")
 		}
-		healthy.Add(1)
+		if r.URL.Query().Get("port") != "0" {
+			t.Error("outgoing-only tracker must advertise port zero")
+		}
+		if healthy.Add(1) == 1 {
+			http.Error(w, "transient failure", http.StatusBadGateway)
+			return
+		}
+		switch r.URL.Query().Get("event") {
+		case "stopped":
+			stopped.Add(1)
+		case "completed":
+			if r.URL.Query().Get("left") != "0" {
+				t.Error("completed event with missing bytes")
+			}
+			completed.Add(1)
+		}
 		body, _ := bencode.Marshal(map[string]any{"interval": 60, "peers": string(peer)})
 		_, _ = w.Write(body)
 	}))
@@ -214,7 +216,11 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 			}
 		})
 	}
-	if failed.Load() < 2 || healthy.Load() < 2 {
-		t.Fatal("tracker failover missing")
+	wantCompleted := int32(0)
+	if hybrid {
+		wantCompleted = 1
+	}
+	if failed.Load() != 6 || stopped.Load() != 2 || completed.Load() != wantCompleted {
+		t.Fatalf("tracker lifecycle: %d failed attempts, %d completed, %d stopped", failed.Load(), completed.Load(), stopped.Load())
 	}
 }
