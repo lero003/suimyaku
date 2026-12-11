@@ -39,7 +39,7 @@ import Foundation
     return raw + sha1 + Data("ee".utf8)
   }
   @MainActor static func wait(
-    _ queue: TransferQueue, id: UUID, until predicate: (TransferJob) -> Bool
+    _ queue: TransferQueue, id: UUID, line: Int = #line, until predicate: (TransferJob) -> Bool
   ) async throws {
     let deadline = ContinuousClock.now + .seconds(45)
     while ContinuousClock.now < deadline {
@@ -48,7 +48,11 @@ import Foundation
       if job.phase == .failed { throw TransferError(job.message ?? "failed job") }
       try await Task.sleep(for: .milliseconds(75))
     }
-    throw TransferError("timeout: " + (queue.job(id)?.phase.rawValue ?? "absent"))
+    let job = queue.job(id)
+    let tick = queue.metrics[id]
+    throw TransferError("timeout at line \(line): \(job?.phase.rawValue ?? "absent") "
+      + "running=\(queue.isRunning(id)) status=\(tick != nil) completed=\(job?.completed ?? -1)/\(job?.total ?? -1) "
+      + "ready=\(job?.readyToExport == true) published=\(job?.published == true)")
   }
   @MainActor static func run() async throws {
     let fm = FileManager.default
