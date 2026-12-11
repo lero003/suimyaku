@@ -2,29 +2,78 @@ import CryptoKit
 import Darwin
 import Foundation
 
-struct FileIdentity: Codable, Equatable {
-  let device: dev_t
-  let inode: ino_t
-  let birthSeconds: Int
-  let birthNanoseconds: Int
-  init(_ st: stat) {
+struct FileIdentity: Codable {
+  // device is retained to read receipts written before volume IDs were recorded.
+  private let device: dev_t
+  private let volumeUUID: UUID?
+  private let filesystemID: [Int32]?
+  private let inode: ino_t
+  private let birthSeconds: Int
+  private let birthNanoseconds: Int
+
+  private init(_ st: stat, volumeFD: Int32) throws {
     device = st.st_dev
     inode = st.st_ino
     birthSeconds = st.st_birthtimespec.tv_sec
     birthNanoseconds = st.st_birthtimespec.tv_nsec
+    // Query the mounted filesystem through the already pinned descriptor.
+    var attributes = attrlist()
+    attributes.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+    attributes.volattr = UInt32(ATTR_VOL_INFO) | UInt32(ATTR_VOL_UUID)
+    var value = (length: UInt32(0), uuid: uuid_t(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+    let count = MemoryLayout.size(ofValue: value)
+    let rc = fgetattrlist(volumeFD, &attributes, &value, count, 0)
+    if rc == 0, value.length == count, withUnsafeBytes(of: value.uuid, { $0.contains { $0 != 0 } })
+    {
+      volumeUUID = UUID(uuid: value.uuid)
+      filesystemID = nil
+    } else {
+      if rc != 0 && ![ENOTSUP, EOPNOTSUPP, ENOSYS, EINVAL, ENOTTY].contains(errno) {
+        throw OperationFailure("export.volume-uuid")
+      }
+      var fs = statfs()
+      guard fstatfs(volumeFD, &fs) == 0 else { throw OperationFailure("export.filesystem-id") }
+      volumeUUID = nil
+      filesystemID = [fs.f_fsid.val.0, fs.f_fsid.val.1]
+    }
   }
   init(fd: Int32) throws {
     var st = stat()
     guard fstat(fd, &st) == 0 else { throw OperationFailure("export.identity") }
-    self.init(st)
+    try self.init(st, volumeFD: fd)
   }
+
+  private func sameNode(as other: Self) -> Bool {
+    inode == other.inode && birthSeconds == other.birthSeconds
+      && birthNanoseconds == other.birthNanoseconds
+  }
+
+  func matches(_ current: Self?) -> Bool {
+    guard let current, sameNode(as: current) else { return false }
+    if let volumeUUID { return volumeUUID == current.volumeUUID }
+    if let filesystemID { return filesystemID == current.filesystemID }
+    return device == current.device
+  }
+
+  // This is insufficient proof for cleanup. A published job may use it
+  // to enter the full legacy verification using its original staged pieces.
+  func isLegacyRemountCandidate(_ current: Self?) -> Bool {
+    guard let current, volumeUUID == nil, filesystemID == nil else { return false }
+    return device != current.device && sameNode(as: current)
+  }
+
   static func at(_ parent: Int32, _ name: String) throws -> Self? {
     var st = stat()
     if fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) != 0 {
       if errno == ENOENT { return nil }
       throw OperationFailure("export.lookup")
     }
-    return Self(st)
+    var directory = stat()
+    guard fstat(parent, &directory) == 0 else { throw OperationFailure("export.identity") }
+    // Every object created by this transaction is on its parent's volume.
+    // A new mount at the same name must never be adopted or removed.
+    guard st.st_dev == directory.st_dev else { return nil }
+    return try Self(st, volumeFD: parent)
   }
 }
 
@@ -44,30 +93,62 @@ struct ExportReceipt: Codable {
   static func location(_ root: URL, _ id: UUID) -> URL {
     root.appendingPathComponent(id.uuidString + ".export.json")
   }
-  static func read(_ url: URL) throws -> Self? {
-    do { return try JSONDecoder().decode(Self.self, from: Data(contentsOf: url)) } catch let err
-      as NSError where err.domain == NSCocoaErrorDomain && err.code == NSFileReadNoSuchFileError
-    { return nil }
+  static func read(_ url: URL, allowInvalid: Bool = false) throws -> Self? {
+    let data: Data? = try OperationFailure.performing("export.read-receipt") {
+      do { return try Data(contentsOf: url) } catch let err as NSError
+        where err.domain == NSCocoaErrorDomain && err.code == NSFileReadNoSuchFileError
+      {
+        return nil
+      }
+    }
+    guard let data else { return nil }
+    do { return try JSONDecoder().decode(Self.self, from: data) } catch is DecodingError {
+      if allowInvalid { return nil }
+      throw TransferError("保存時の検証記録が破損しています。")
+    }
   }
   func save(_ url: URL) throws { try JSONEncoder().encode(self).write(to: url, options: .atomic) }
-  func cleanTemporary(parent: Int32, at directory: URL) throws {
-    guard let temporary, try FileIdentity.at(parent, tempName) == temporary else { return }
-    try FileManager.default.removeItem(at: directory.appendingPathComponent(tempName))
+  func cleanTemporary(parent: Int32) throws {
+    guard let temporary, try temporary.matches(FileIdentity.at(parent, tempName)) else { return }
+    guard
+      removefileat(parent, tempName, nil, removefile_flags_t(REMOVEFILE_RECURSIVE)) == 0
+        || errno == ENOENT
+    else { throw OperationFailure("export.clean-temp") }
   }
 
-  static func digest(_ file: FileHandle, check: BlockingIO.Check) throws -> String {
+  static func digest(
+    _ file: FileHandle, step: String, check: BlockingIO.Check,
+    onRead: (Int) throws -> Void = { _ in }
+  ) throws -> String {
     var digest = SHA256()
-    while let bytes = try file.read(upToCount: 1 << 20), !bytes.isEmpty {
+    while true {
       try check()
-      digest.update(data: bytes)
+      guard let data = try OperationFailure.performing(step, { try file.read(upToCount: 1 << 20) }),
+        !data.isEmpty
+      else { break }
+      try onRead(data.count)
+      digest.update(data: data)
     }
     return hex(digest.finalize())
   }
-  func verifyOutput(_ metadata: TorrentMetadata, parent: Int32, check: BlockingIO.Check) throws {
-    guard hash == metadata.hash, Set(digests.keys) == selected else {
+
+  func verifyOutput(
+    _ metadata: TorrentMetadata, parent: Int32, check: BlockingIO.Check,
+    progress: @Sendable (Double) -> Void = { _ in }
+  ) throws {
+    let files = metadata.files.filter { selected.contains($0.id) && !$0.padding }
+    guard hash == metadata.hash, !files.isEmpty, Set(files.map(\.id)) == selected,
+      Set(digests.keys) == selected
+    else {
       throw TransferError("保存記録が一致しません。")
     }
-    for file in metadata.files where selected.contains(file.id) {
+    let mismatch = TransferError("保存済みファイルの内容が検証記録と一致しません。")
+    let total = files.reduce(Int64(0)) { $0 + $1.length }
+    var verifiedBytes: Int64 = 0
+    var lastProgress = 0.0
+    var nextUpdate = ContinuousClock.now + .milliseconds(200)
+    progress(0)
+    for file in files {
       try check()
       var fd = dup(parent)
       guard fd >= 0 else { throw OperationFailure("verify.open-directory") }
@@ -83,9 +164,23 @@ struct ExportReceipt: Codable {
       let reader = FileHandle(fileDescriptor: leaf, closeOnDealloc: true)
       var st = stat()
       guard fstat(leaf, &st) == 0 else { throw OperationFailure("verify.stat") }
-      guard st.st_mode & S_IFMT == S_IFREG, st.st_size == file.length,
-        try Self.digest(reader, check: check) == digests[file.id]
-      else { throw TransferError("保存済みファイルの内容が検証記録と一致しません。") }
+      guard st.st_mode & S_IFMT == S_IFREG, st.st_size == file.length else { throw mismatch }
+      var remaining = file.length
+      let actual = try Self.digest(reader, step: "verify.read", check: check) { count in
+        guard count <= remaining else { throw mismatch }
+        remaining -= Int64(count)
+        verifiedBytes += Int64(count)
+        let fraction = Double(verifiedBytes) / Double(total)
+        let now = ContinuousClock.now
+        if fraction < 1 && (fraction - lastProgress >= 0.01 || now >= nextUpdate) {
+          progress(fraction)
+          lastProgress = fraction
+          nextUpdate = now + .milliseconds(200)
+        }
+      }
+      guard remaining == 0, actual == digests[file.id] else { throw mismatch }
     }
+    try check()
+    progress(1)
   }
 }

@@ -64,14 +64,18 @@ struct TransfersView: View {
           }
         }
         if let row = queue.job(selected) {
-          if let reason = row.message { Text(reason).foregroundStyle(.red).padding(.horizontal) }
+          if let reason = row.message {
+            Text(reason).foregroundStyle(row.phase == .failed ? Color.red : Color.secondary)
+              .padding(.horizontal)
+          }
           if row.phase == .configure
             || (row.phase == .failed && row.magnet == nil && !row.published)
           {
             Button("ファイルと保存先を選ぶ…") { configure(row) }.padding(8)
           }
-          if row.phase == .verifying {
-            ProgressView("検証・保存中", value: queue.metrics[row.id]?.verification ?? 0).padding(8)
+          if row.phase == .verifying || (row.phase == .checking && row.stagingCleared == true) {
+            ProgressView(row.phase.rawValue, value: queue.metrics[row.id]?.verification ?? 0)
+              .padding(8)
           }
         }
       }
@@ -149,7 +153,17 @@ struct TransfersView: View {
           LabeledContent("受信", value: size(row.downloaded))
           LabeledContent("送信", value: size(row.uploaded))
           LabeledContent("保存先", value: row.destinationName ?? "未選択")
-          if row.published { Text("Torrentのハッシュと一致。配布元の署名・無害性は未確認です。") }
+          if row.published { Text("保存時にTorrentのハッシュと一致。配布元の署名・無害性は未確認です。") }
+          if let history = row.diagnostics, !history.isEmpty {
+            DisclosureGroup("診断履歴") {
+              Text(history.joined(separator: "\n")).font(.caption.monospaced()).textSelection(
+                .enabled)
+              Button("診断履歴をコピー") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(history.joined(separator: "\n"), forType: .string)
+              }
+            }
+          }
           if let m = detailMetadata, m.hash == row.hash {
             Text(m.isPrivate ? "Private Torrent" : "Public Torrent")
             if let hash = m.v2Hash {
@@ -174,9 +188,11 @@ struct TransfersView: View {
       comparing = ""
       guard inspector, let id = selected, queue.job(id)?.magnet == nil else { return }
       let url = queue.inputURL(id)
-      let parsed = await Task.detached {
-        try? TorrentMetadata(readBoundedFile(url, limit: TorrentMetadata.maxBytes))
-      }.value
+      let parsed = try? await BlockingIO.run { check in
+        let data = try readBoundedFile(url, limit: TorrentMetadata.maxBytes)
+        try check()
+        return try TorrentMetadata(data)
+      }
       if !Task.isCancelled { detailMetadata = parsed }
     }
     .fileImporter(

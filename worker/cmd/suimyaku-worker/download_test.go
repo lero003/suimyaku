@@ -109,6 +109,7 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 	peer := []byte{127, 0, 0, 1, 0, 0}
 	binary.BigEndian.PutUint16(peer[4:], uint16(seed.ListenAddrs()[0].(*net.TCPAddr).Port))
 	var failed, healthy, stopped, completed atomic.Int32
+	completedRejected := make(chan struct{}, 2)
 	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		failed.Add(1)
 		http.Error(w, "temporarily unavailable", 503)
@@ -133,6 +134,12 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 				t.Error("completed event with missing bytes")
 			}
 			completed.Add(1)
+			http.Error(w, "terminal notification unavailable", http.StatusServiceUnavailable)
+			select {
+			case completedRejected <- struct{}{}:
+			default:
+			}
+			return
 		}
 		body, _ := bencode.Marshal(map[string]any{"interval": 60, "peers": string(peer)})
 		_, _ = w.Write(body)
@@ -145,6 +152,7 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 			name = "magnet"
 		}
 		t.Run(name, func(t *testing.T) {
+			beforeFailed, beforeStopped, beforeCompleted := failed.Load(), stopped.Load(), completed.Load()
 			job := t.TempDir()
 			var encoded bytes.Buffer
 			if err := mi.Write(&encoded); err != nil {
@@ -171,10 +179,25 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 				defer server.Close()
 				exited <- runTransfer(ctx, "job", job, ops, server, false, fixtureNetwork{})
 			}()
-			defer func() { cancel(); controller.Close(); <-exited }()
+			defer func() {
+				cancel()
+				controller.Close()
+				<-exited
+				wantCompleted := int32(0)
+				if hybrid && !magnet {
+					wantCompleted = 1
+				}
+				attempts := failed.Load() - beforeFailed
+				final := completed.Load() - beforeCompleted
+				closed := stopped.Load() - beforeStopped
+				if attempts != 3 || final != wantCompleted || closed != 1 {
+					t.Errorf("tracker lifecycle: %d failed attempts, %d completed, %d stopped", attempts, final, closed)
+				}
+			}()
 			_ = controller.SetReadDeadline(time.Now().Add(20 * time.Second))
 			decoder := json.NewDecoder(controller)
 			rotated := false
+			delayedFinalPoll := false
 			for {
 				var s jobStatus
 				if err := decoder.Decode(&s); err != nil {
@@ -185,6 +208,9 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 					rotated = true
 				case "ready":
 					data, err := os.ReadFile(filepath.Join(job, "payload", keyedPath(requestedPath)))
+					if hybrid && !delayedFinalPoll {
+						t.Fatal("expected a failed completed event before the final poll")
+					}
 					if magnet || !rotated || err != nil || !bytes.Equal(data, payload) || s.Downloaded != expectedPeerBytes || s.Completed != int64(len(payload)) {
 						t.Fatal("incorrect peer transfer", s, err)
 					}
@@ -203,6 +229,22 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 				default:
 					t.Fatal("unexpected status", s.Result)
 				}
+				if hybrid && !magnet && rotated && s.Result != "retryTracker" && !delayedFinalPoll {
+					// The controller can stay busy even after every piece is on disk.
+					// Keep it from asking for ready until the tracker has rejected
+					// completed and the first normal retry would have occurred.
+					select {
+					case <-completedRejected:
+					case <-ctx.Done():
+						t.Fatal("no completed event while polling was paused")
+					}
+					select {
+					case <-completedRejected:
+						t.Fatal("retried a rejected terminal event")
+					case <-time.After(1500 * time.Millisecond):
+					}
+					delayedFinalPoll = true
+				}
 				select {
 				case <-ctx.Done():
 					t.Fatal(ctx.Err())
@@ -215,12 +257,5 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 				}
 			}
 		})
-	}
-	wantCompleted := int32(0)
-	if hybrid {
-		wantCompleted = 1
-	}
-	if failed.Load() != 6 || stopped.Load() != 2 || completed.Load() != wantCompleted {
-		t.Fatalf("tracker lifecycle: %d failed attempts, %d completed, %d stopped", failed.Load(), completed.Load(), stopped.Load())
 	}
 }

@@ -1,28 +1,34 @@
 #!/bin/sh
-# Run the signed integration fixture against two disposable, separately mounted APFS volumes.
+# Keep a second image mounted to occupy the original device ID during reattachment.
 set -eu
 binary=$1
 container="$HOME/Library/Containers/dev.suimyaku.checks/Data/Library"
-mountpoint=$(mktemp -d "$container/suimyaku-volume.XXXXXX")
+workspace=$(mktemp -d "$container/suimyaku-volumes.XXXXXX")
+dest="$workspace/dest"
+spare="$workspace/spare"
+state="$workspace/state"
 images=$(mktemp -d)
-mounted=0
+dest_mounted=0
+spare_mounted=0
 cleanup() {
-    if [ "$mounted" = 1 ]; then
-        hdiutil detach "$mountpoint" || return 1
-    fi
-    rmdir "$mountpoint"
-    rm -rf "$images"
+    if [ "$dest_mounted" = 1 ]; then hdiutil detach "$dest" || return 1; fi
+    if [ "$spare_mounted" = 1 ]; then hdiutil detach "$spare" || return 1; fi
+    rm -rf "$workspace" "$images"
 }
 trap cleanup EXIT
-for capacity in 4g 512m; do
-    image="$images/$capacity.sparseimage"
-    hdiutil create -quiet -size "$capacity" -type SPARSE -fs APFS -volname SuimyakuFixture "$image"
-    hdiutil attach -quiet -nobrowse -mountpoint "$mountpoint" "$image"
-    mounted=1
-    low_space=0
-    if [ "$capacity" = 512m ]; then low_space=1; fi
-    SUIMYAKU_TEST_VOLUME="$mountpoint" SUIMYAKU_EXPECT_LOW_SPACE="$low_space" "$binary"
-    hdiutil detach -quiet "$mountpoint"
-    mounted=0
-    mkdir -p "$mountpoint"
-done
+mkdir "$dest" "$spare" "$state"
+hdiutil create -quiet -size 4g -type SPARSE -fs APFS -volname SuimyakuFixture "$images/export.sparseimage"
+hdiutil create -quiet -size 512m -type SPARSE -fs APFS -volname SuimyakuSpare "$images/spare.sparseimage"
+hdiutil attach -quiet -nobrowse -mountpoint "$dest" "$images/export.sparseimage"
+dest_mounted=1
+SUIMYAKU_TEST_VOLUME="$dest" "$binary"
+"$binary" --prepare-remount "$state" "$dest"
+hdiutil detach -quiet "$dest"
+dest_mounted=0
+hdiutil attach -quiet -nobrowse -mountpoint "$spare" "$images/spare.sparseimage"
+spare_mounted=1
+SUIMYAKU_TEST_VOLUME="$spare" SUIMYAKU_EXPECT_LOW_SPACE=1 "$binary"
+mkdir -p "$dest"
+hdiutil attach -quiet -nobrowse -mountpoint "$dest" "$images/export.sparseimage"
+dest_mounted=1
+"$binary" --recover-remount "$state" "$dest"

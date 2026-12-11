@@ -60,6 +60,7 @@ struct WorkerProbe {
     let pid = worker.processIdentifier
     guard pid > 1 else { throw ProbeError.launch }
     let result: Result<Void, Error>
+    var connected = false
     do {
       let path = shared.appendingPathComponent("ipc-\(pid)").path
       var stale = stat()
@@ -69,6 +70,7 @@ struct WorkerProbe {
         }
       }
       let socket = try await ProbeSocket.acceptWorker(path: path, pid: pid)
+      connected = true
       defer { _ = shutdown(socket.connection, SHUT_RDWR) }
       try await operation(socket, pid)
       result = .success(())
@@ -76,14 +78,14 @@ struct WorkerProbe {
     // EOF cancels the engine and gives its tracker time to send stopped.
     // Teardown also runs to completion when the enclosing task is cancelled.
     let exited: Bool = await withCheckedContinuation { continuation in
-      DispatchQueue.global(qos: .utility).async {
+      DispatchQueue.global(qos: .utility).async { [connected] in
         func gone() -> Bool { kill(pid, 0) < 0 && errno == ESRCH }
         func wait(_ seconds: Double) -> Bool {
           let end = ContinuousClock.now + .seconds(seconds)
           while !gone(), ContinuousClock.now < end { usleep(20_000) }
           return gone()
         }
-        if !wait(4) { _ = kill(pid, SIGTERM) }
+        if !connected || !wait(4) { _ = kill(pid, SIGTERM) }
         if !wait(1) { _ = kill(pid, SIGKILL) }
         continuation.resume(returning: wait(1))
       }

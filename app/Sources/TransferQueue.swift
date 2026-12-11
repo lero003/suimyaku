@@ -37,7 +37,8 @@ struct TransferJob: Identifiable, Codable, Sendable {
   var diagnostics: [String]?
   var message: String?
   var canPause: Bool {
-    !published && [.queued, .downloading, .metadata, .checking, .verifying].contains(phase)
+    if published { return stagingCleared == true && phase == .checking }
+    return [.queued, .downloading, .metadata, .checking, .verifying].contains(phase)
   }
   var canStart: Bool {
     [.paused, .failed, .configure].contains(phase) && stagingCleared != true
@@ -65,9 +66,14 @@ struct TransferMetrics {
   var peerAddresses: [String] = []
   var trackerHost: String?
 }
+private struct PendingRemoval: Codable {
+  let id: UUID
+  let staging: Bool
+}
 private struct Journal: Codable {
   let jobs: [TransferJob]
   let settings: QueueSettings
+  let pendingRemovals: [PendingRemoval]?
 }
 
 @Observable @MainActor
@@ -86,6 +92,7 @@ final class TransferQueue {
   @ObservationIgnored private var loaded = false
   @ObservationIgnored private var lastSave = SuspendingClock.now
   @ObservationIgnored private var journalLock: FileHandle?
+  @ObservationIgnored private var pendingRemovals: [PendingRemoval] = []
   let root: URL
   init(root: URL? = nil) {
     self.root =
@@ -109,6 +116,8 @@ final class TransferQueue {
         let state = try JSONDecoder().decode(Journal.self, from: Data(contentsOf: url))
         jobs = state.jobs
         settings = state.settings
+        let liveIDs = Set(jobs.map(\.id))
+        pendingRemovals = (state.pendingRemovals ?? []).filter { !liveIDs.contains($0.id) }
         for i in jobs.indices {
           if jobs[i].published {
             // Older journals may have stopped seeding with the original still present.
@@ -138,12 +147,16 @@ final class TransferQueue {
       }
       journalLock = lock
       loaded = true
+      recoverRemovals()
       schedule()
     } catch { notice = "キューを開けません。保存済みのデータを確認してください。" }
   }
   private func persist() throws {
     guard loaded else { throw TransferError("キューが使用できません。") }
-    try JSONEncoder().encode(Journal(jobs: jobs, settings: settings)).write(
+    let journal = Journal(
+      jobs: jobs, settings: settings,
+      pendingRemovals: pendingRemovals.isEmpty ? nil : pendingRemovals)
+    try JSONEncoder().encode(journal).write(
       to: root.appendingPathComponent("queue.json"), options: .atomic)
   }
   func checkpoint() { if loaded { save() } }
@@ -278,13 +291,19 @@ final class TransferQueue {
     }
     jobs[i].offlineCheck = true
     jobs[i].phase = .checking
+    jobs[i].message = nil
     save()
     let item = jobs[i]
     running[id] = Task { await execute(item, checkOnly: true) }
   }
   func pause(_ id: UUID) {
     guard let i = index(id), jobs[i].canPause else { return }
-    jobs[i].phase = .paused
+    if jobs[i].published {
+      jobs[i].phase = .complete
+      jobs[i].message = "保存済みファイルの再ハッシュを中止しました。"
+    } else {
+      jobs[i].phase = .paused
+    }
     running[id]?.cancel()
     save()
   }
@@ -296,19 +315,42 @@ final class TransferQueue {
   }
   func remove(_ id: UUID, staging: Bool) throws {
     guard running[id] == nil, let i = index(id) else { throw TransferError("停止処理が完了してから削除してください。") }
-    if staging {
-      try Self.clearStaging(
-        TransferSession.shared.appendingPathComponent(id.uuidString.lowercased()))
-    }
+    let removal = PendingRemoval(id: id, staging: staging)
     let removed = jobs.remove(at: i)
+    pendingRemovals.append(removal)
     do { try persist() } catch {
+      pendingRemovals.removeLast()
       jobs.insert(removed, at: i)
       throw error
     }
-    try? FileManager.default.removeItem(at: inputURL(id))
-    try? FileManager.default.removeItem(at: ExportReceipt.location(root, id))
     metrics.removeValue(forKey: id)
     usageRevision += 1
+    do { try deleteJobFiles(removal) } catch {
+      throw TransferError("ジョブを一覧から削除しました。残った作業ファイルの削除は次回起動時に再試行します。")
+    }
+    pendingRemovals.removeLast()
+    save()
+  }
+  private func deleteJobFiles(_ removal: PendingRemoval) throws {
+    if removal.staging {
+      try Self.removeIfPresent(
+        TransferSession.shared.appendingPathComponent(removal.id.uuidString.lowercased()))
+    }
+    try Self.removeIfPresent(inputURL(removal.id))
+    try Self.removeIfPresent(ExportReceipt.location(root, removal.id))
+  }
+  private func recoverRemovals() {
+    guard !pendingRemovals.isEmpty else { return }
+    pendingRemovals = pendingRemovals.filter { removal in
+      do {
+        try deleteJobFiles(removal)
+        return false
+      } catch { return true }
+    }
+    if !pendingRemovals.isEmpty {
+      notice = "削除済みジョブの作業ファイルが残っています。次回起動時に削除を再試行します。"
+    }
+    save()
   }
   func setLimits(_ id: UUID, down: Int, up: Int) {
     guard let i = index(id), !jobs[i].published else { return }
@@ -421,10 +463,16 @@ final class TransferQueue {
         try await finish(job, metadata: m, checkOnly: false)
       }
     } catch {
-      if let i = index(job.id), !Task.isCancelled || jobs[i].phase == .cleanup {
+      guard let i = index(job.id) else { return }
+      let recheckStaging = VerifiedExport.requiresStagingRecheck(error)
+      if recheckStaging, !jobs[i].published {
+        jobs[i].readyToExport = nil
+        jobs[i].completed = 0
+      }
+      if !Task.isCancelled || jobs[i].phase == .cleanup {
         let detail: String
-        if let op = error as? OperationFailure {
-          detail = op.localizedDescription
+        if recheckStaging || error is OperationFailure {
+          detail = error.localizedDescription
         } else if let transfer = error as? TransferError {
           detail = transfer.message
         } else if let probe = error as? ProbeError {
@@ -445,8 +493,8 @@ final class TransferQueue {
     }
   }
 
-  nonisolated private static func clearStaging(_ stage: URL) throws {
-    do { try FileManager.default.removeItem(at: stage) } catch let e as NSError
+  nonisolated private static func removeIfPresent(_ url: URL) throws {
+    do { try FileManager.default.removeItem(at: url) } catch let e as NSError
       where e.domain == NSCocoaErrorDomain && e.code == NSFileNoSuchFileError
     {}
   }
@@ -487,15 +535,16 @@ final class TransferQueue {
     let stage = try TransferSession.shared.appendingPathComponent(job.id.uuidString.lowercased())
     if job.stagingCleared == true {
       guard checkOnly else { return }
-      try await BlockingIO.run { check in
+      try await withVerificationProgress(for: job.id, phase: .checking) { check, progress in
         guard let receipt = try ExportReceipt.read(ExportReceipt.location(root, job.id)),
           receipt.selected == job.selected
         else { throw TransferError("保存時の検証記録がありません。") }
         let fd = open(dest.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw OperationFailure("verify.open-destination") }
         defer { close(fd) }
-        try receipt.verifyOutput(metadata, parent: fd, check: check)
+        try receipt.verifyOutput(metadata, parent: fd, check: check, progress: progress)
       }
+      try Task.checkCancellation()
       if let current = index(job.id) {
         jobs[current].phase = .complete
         jobs[current].message = "保存済みファイルのSHA-256が一致しました。"
@@ -504,17 +553,11 @@ final class TransferQueue {
     }
     jobs[i].phase = .verifying
     save()
-    try await BlockingIO.run { check in
+    try await withVerificationProgress(for: job.id, phase: .verifying) { check, progress in
       try VerifiedExport.run(
         metadata: metadata, selected: job.selected, staging: stage, privateRoot: root,
-        destination: dest, id: job.id, legacyPublished: job.published, check: check
-      ) { percent in
-        Task { @MainActor in
-          if self.job(job.id)?.phase == .verifying {
-            self.metrics[job.id, default: TransferMetrics()].verification = percent
-          }
-        }
-      }
+        destination: dest, id: job.id, legacyPublished: job.published, check: check,
+        progress: progress)
     }
     // Once rename has committed, finish this transaction even if pause races it.
     guard let current = index(job.id) else { return }
@@ -524,7 +567,7 @@ final class TransferQueue {
     try persist()
     try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
       DispatchQueue.global(qos: .utility).async {
-        done.resume(with: Result { try Self.clearStaging(stage) })
+        done.resume(with: Result { try Self.removeIfPresent(stage) })
       }
     }
     if let current = index(job.id) {
@@ -532,6 +575,25 @@ final class TransferQueue {
       jobs[current].phase = .complete
       jobs[current].message = nil
       try persist()
+    }
+  }
+
+  private func withVerificationProgress(
+    for id: UUID, phase: JobPhase,
+    _ operation: @escaping @Sendable (BlockingIO.Check, @Sendable (Double) -> Void) throws -> Void
+  ) async throws {
+    let (updates, sender) = AsyncStream<Double>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    try await withThrowingTaskGroup(of: Void.self) { group in
+      group.addTask {
+        defer { sender.finish() }
+        try await BlockingIO.run { check in
+          try operation(check) { fraction in sender.yield(fraction) }
+        }
+      }
+      for await fraction in updates where job(id)?.phase == phase {
+        metrics[id, default: TransferMetrics()].verification = fraction
+      }
+      try await group.waitForAll()
     }
   }
 

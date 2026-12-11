@@ -54,6 +54,7 @@ import Foundation
     let root = fm.temporaryDirectory.appendingPathComponent("transfer-test-" + UUID().uuidString)
     try fm.createDirectory(at: root, withIntermediateDirectories: false)
     defer { try? fm.removeItem(at: root) }
+    try checkReceipt(root)
     let members = [
       ("first.txt", Data("aa".utf8)), ("middle.txt", Data("bbbb".utf8)),
       ("last.txt", Data("ccc".utf8)),
@@ -101,6 +102,20 @@ import Foundation
     for (f, (_, data)) in zip(m.files, members) {
       try data.write(to: payload.appendingPathComponent(f.storageName))
     }
+    // If the journal cannot commit a removal, the job and its payload must survive.
+    let queueFile = journal.appendingPathComponent("queue.json")
+    let validJournal = journal.appendingPathComponent("backup.json")
+    try fm.moveItem(at: queueFile, to: validJournal)
+    try fm.createDirectory(at: queueFile, withIntermediateDirectories: false)
+    try expectError("accepted deletion without persisting the queue") {
+      try queue.remove(id, staging: true)
+    }
+    try require(
+      queue.job(id) != nil
+        && fm.fileExists(atPath: payload.appendingPathComponent(m.files[1].storageName).path),
+      "failed queue write discarded a job or payload")
+    try fm.removeItem(at: queueFile)
+    try fm.moveItem(at: validJournal, to: queueFile)
     queue.pause(id)
     try require(queue.job(id)?.phase == .configure, "paused an unconfigured job")
     let volume = ProcessInfo.processInfo.environment["SUIMYAKU_TEST_VOLUME"].map {
@@ -205,14 +220,32 @@ import Foundation
     try require(
       try Data(contentsOf: published) == Data("existing".utf8)
         && fm.fileExists(atPath: payload.path), "export failure removed original")
-    try require(queue.job(id)?.diagnostics?.count == 1, "missing masked diagnostic")
+    try require(
+      queue.job(id)?.diagnostics?.count == 1 && queue.job(id)?.readyToExport == true,
+      "destination failure erased the receive checkpoint")
     try fm.removeItem(at: published)
+    let selectedSource = payload.appendingPathComponent(m.files[1].storageName)
+    try fm.removeItem(at: selectedSource)
+    queue.start(id)
+    try await wait(queue, id: id) { $0.phase == .failed && !queue.isRunning(id) }
+    try require(
+      queue.job(id)?.readyToExport != true && queue.job(id)?.completed == 0,
+      "missing source kept export shortcut")
+    // No tracker or discovery in this fixture. Observe the worker resume and
+    // verify the remaining pieces before restoring the fixture's missing bytes.
+    queue.start(id)
+    try await wait(queue, id: id) { $0.phase == .downloading && queue.metrics[id] != nil }
+    queue.pause(id)
+    try await wait(queue, id: id) { _ in !queue.isRunning(id) }
+    try members[1].1.write(to: selectedSource)
+    let receiptURL = ExportReceipt.location(journal, id)
+    try Data("{broken".utf8).write(to: receiptURL)
     queue.start(id)
     try await wait(queue, id: id) { $0.phase == .complete && !queue.isRunning(id) }
     try require(
       queue.job(id)?.stagingCleared == true && !fm.fileExists(atPath: staging.path),
       "staging survived successful export")
-    try require(queue.job(id)?.diagnostics?.count == 1, "retry erased history")
+    try require(queue.job(id)?.diagnostics?.count == 2, "retry erased history")
     var policy = settings
     policy.concurrency = 3
     try require(
@@ -224,15 +257,33 @@ import Foundation
     let file = published.appendingPathComponent("middle.txt")
     try require(try Data(contentsOf: file) == members[1].1, "export corruption")
     try require(getxattr(file.path, "com.apple.quarantine", nil, 0, 0, 0) > 0, "missing quarantine")
+    let savedReceipt = try Data(contentsOf: receiptURL)
+    try Data("{broken".utf8).write(to: receiptURL)
+    queue.rehash(id)
+    try await wait(queue, id: id) { $0.phase == .failed && !queue.isRunning(id) }
+    try require(
+      queue.job(id)?.published == true && !fm.fileExists(atPath: staging.path),
+      "unreadable published receipt recreated staging")
+    try savedReceipt.write(to: receiptURL, options: .atomic)
+    queue.rehash(id)
+    try require(queue.job(id)?.canPause == true, "saved-file rehash cannot be stopped")
+    queue.pause(id)
+    try await wait(queue, id: id) { $0.phase == .complete && !queue.isRunning(id) }
     queue.rehash(id)
     try await wait(queue, id: id) { $0.phase == .complete && !queue.isRunning(id) }
     try require(!fm.fileExists(atPath: staging.path), "saved output verification recreated staging")
     // Simulate an interruption after publication and before the final queue checkpoint.
     queue = nil
-    let queueFile = journal.appendingPathComponent("queue.json")
     var state =
       try JSONSerialization.jsonObject(with: Data(contentsOf: queueFile)) as! [String: Any]
     var jobs = state["jobs"] as! [[String: Any]]
+    // Journal already committed a user-requested removal before process exit.
+    let removedID = UUID()
+    let removedStage = try TransferSession.shared.appendingPathComponent(
+      removedID.uuidString.lowercased())
+    try fm.createDirectory(at: removedStage, withIntermediateDirectories: false)
+    defer { try? fm.removeItem(at: removedStage) }
+    state["pendingRemovals"] = [["id": removedID.uuidString, "staging": true]]
     jobs[0]["stagingCleared"] = false
     jobs[0]["phase"] = JobPhase.cleanup.rawValue
     state["jobs"] = jobs
@@ -240,7 +291,10 @@ import Foundation
     queue = TransferQueue(root: journal)
     queue.load()
     try await wait(queue, id: id) { $0.phase == .complete && !queue.isRunning(id) }
-    try require(queue.job(id)?.stagingCleared == true, "interrupted cleanup recovery")
+    try require(
+      queue.job(id)?.stagingCleared == true && !fm.fileExists(atPath: removedStage.path),
+      "interrupted cleanup recovery")
+    state.removeValue(forKey: "pendingRemovals")
     // Migrate an old published job without a receipt. A modified destination
     // must keep the only verified original until the user restores the saved file.
     queue = nil
@@ -296,6 +350,14 @@ import Foundation
   @MainActor static func main() async {
     umask(0o077)
     do {
+      let args = CommandLine.arguments
+      if args.count == 4 {
+        try RemountChecks(
+          state: URL(fileURLWithPath: args[2]), volume: URL(fileURLWithPath: args[3])
+        ).run(args[1])
+        return
+      }
+      try require(args.count == 1, "unexpected test arguments")
       try await checkSocketCancellation()
       try await run()
     } catch {

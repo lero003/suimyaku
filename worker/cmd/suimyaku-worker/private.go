@@ -55,7 +55,30 @@ func (p *privatePeers) admit(peers []tracker.Peer) []torrent.PeerInfo {
 	return infos
 }
 
-func announcePrivate(ctx context.Context, raw string, cl *torrent.Client, t *torrent.Torrent, p *privatePeers) error {
+// Fast failover is useful only before establishing this tracker and when
+// another candidate remains. Otherwise allow time for the network to recover.
+func retryPrivateAnnounce(ctx context.Context, started, hasNext bool, announce func() (tracker.AnnounceResponse, error)) (tracker.AnnounceResponse, error) {
+	retries := 6 // 1 + 2 + 4 + 8 + 16 + 32 seconds between attempts.
+	if !started && hasNext {
+		retries = 2
+	}
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return tracker.AnnounceResponse{}, err
+		}
+		response, err := announce()
+		if err == nil || attempt == retries {
+			return response, err
+		}
+		select {
+		case <-ctx.Done():
+			return tracker.AnnounceResponse{}, ctx.Err()
+		case <-time.After(time.Second << attempt):
+		}
+	}
+}
+
+func announcePrivate(ctx context.Context, raw string, cl *torrent.Client, t *torrent.Torrent, p *privatePeers, hasNext bool) error {
 	c, err := tracker.NewClient(raw, tracker.NewClientOpts{Http: trackerHTTP.NewClientOpts{DialContext: p.policy.dial}, ListenPacket: p.policy.listen})
 	if err != nil {
 		return err
@@ -80,49 +103,35 @@ func announcePrivate(ctx context.Context, raw string, cl *torrent.Client, t *tor
 	started := false
 	// A partial file selection never advertises the entire torrent as complete.
 	var completed <-chan struct{}
-	attemptedComplete := false
+	notifyCompleted := func() {
+		completed = nil
+		req.Event = tracker.Completed
+		// Closing IPC after ready cancels ctx; finish this notification within
+		// the controller's teardown grace, even if its acknowledgement fails.
+		_, _ = announce(context.Background(), time.Second)
+	}
 	defer func() {
 		if !started {
 			return
 		}
-		if completed != nil && !attemptedComplete && t.Complete().Bool() {
-			req.Event = tracker.Completed
-			_, _ = announce(context.Background(), time.Second)
+		if completed != nil && t.Complete().Bool() {
+			notifyCompleted()
 		}
 		req.Event = tracker.Stopped
 		req.NumWant = 0
 		_, _ = announce(context.Background(), 2*time.Second)
 	}()
 	for {
-		var response tracker.AnnounceResponse
-		for attempt := 0; ; attempt++ {
-			if req.Event == tracker.Completed {
-				// Closing IPC after ready cancels ctx. Let an in-flight completed
-				// announce receive its acknowledgement before sending stopped.
-				attemptedComplete = true
-				response, err = announce(context.Background(), time.Second)
-			} else {
-				response, err = announce(ctx, 15*time.Second)
-			}
-			if err == nil {
-				break
-			}
-			if attempt == 2 || ctx.Err() != nil {
-				return err
-			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Second << attempt):
-			}
+		response, err := retryPrivateAnnounce(ctx, started, hasNext, func() (tracker.AnnounceResponse, error) {
+			return announce(ctx, 15*time.Second)
+		})
+		if err != nil {
+			return err
 		}
 		if !started && req.Left > 0 {
 			completed = t.Complete().On()
 		}
 		started = true
-		if req.Event == tracker.Completed {
-			completed = nil
-		}
 		t.AddPeers(p.admit(response.Peers))
 		req.Event = tracker.None
 		timer := time.NewTimer(max(30*time.Second, time.Duration(response.Interval)*time.Second))
@@ -132,8 +141,11 @@ func announcePrivate(ctx context.Context, raw string, cl *torrent.Client, t *tor
 			return ctx.Err()
 		case <-completed:
 			timer.Stop()
-			req.Event = tracker.Completed
-			// The deferred notification covers cancellation before this event is sent.
+			notifyCompleted()
+			// The entire torrent is complete. The controller's next poll releases
+			// the client; no tracker failure should rotate it during this window.
+			<-ctx.Done()
+			return ctx.Err()
 		case <-timer.C:
 		}
 	}

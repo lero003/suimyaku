@@ -320,7 +320,10 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	if restricted {
 		announceCtx, cancel := context.WithCancel(ctx)
 		announceDone = make(chan struct{})
-		go func() { defer close(announceDone); _ = announcePrivate(announceCtx, trackerURL, cl, t, peers) }()
+		go func() {
+			defer close(announceDone)
+			_ = announcePrivate(announceCtx, trackerURL, cl, t, peers, attempt+1 < len(candidates))
+		}()
 		defer func() { cancel(); <-announceDone }()
 	}
 	if metadataOnly {
@@ -395,11 +398,6 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		go func() { verified <- t.VerifyDataContext(ctx) }()
 	}
 	for {
-		select {
-		case <-announceDone:
-			return rotate()
-		default:
-		}
 		if spaceStopped {
 			return failed("space")
 		}
@@ -464,6 +462,13 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 			return send()
 		} else {
 			status.Result = "receiving"
+		}
+		// A final tracker error may race the last piece or the next IPC poll.
+		// Give verified selected data precedence over a switch to another client.
+		select {
+		case <-announceDone:
+			return rotate()
+		default:
 		}
 		if err := send(); err != nil {
 			return err
