@@ -79,4 +79,4 @@ make run              # 変更をビルドして実機で操作
 | [tests/](tests/)・[scripts/](scripts/) | 署名済みアプリでの転送・隔離・異常終了試験 |
 | [docs/](docs/) | [アーキテクチャ](docs/architecture.md)と検証記録 |
 | [assets/](assets/) | 仮ロゴ |
-| [.github/workflows/](.github/workflows/) | 手動実行（workflow_dispatch）用のmacOS CI |
+| [AGENTS.md](AGENTS.md) | ローカルでの検証とリリースの運用方針 |
