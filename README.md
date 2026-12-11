@@ -2,9 +2,19 @@
 
 Suimyakuは、受信データを専用の作業領域（Staging）に置き、検証できたファイルを利用者が選んだフォルダに保存するmacOS向けBitTorrentクライアントです。v0.1.0ではv1とhybridのv1互換転送、Magnet、ファイル選択、一時停止・再開、保存後の再ハッシュを使えます。[v0.1.0 リリース](https://github.com/lero003/suimyaku/releases/tag/v0.1.0) ・ [基本仕様書 v1.3](macos_bittorrent_v1_3.md)
 
+## Macにインストールする
+
+Apple Silicon搭載のMac、macOS 14以降に対応しています。ホームは `/Users/<ユーザー名>` に置き、アプリコンテナと同一のAPFSボリュームを使用します。
+
+1. [v0.1.0 の配布ページ](https://github.com/lero003/suimyaku/releases/tag/v0.1.0)から `Suimyaku-0.1.0-macOS-arm64.dmg` をダウンロードします。
+2. DMGを開き、`Suimyaku.app` を隣の `Applications` にドラッグします。
+3. DMGを取り出し、「アプリケーション」からSuimyakuを開きます。
+
+ダウンロードしたDMGのSHA-256を照合するには、同じ配布ページの `SHA256SUMS` をDMGと同じフォルダに置き、そのフォルダで `shasum -a 256 -c SHA256SUMS` を実行します。
+
 ## ソースから起動する
 
-Apple Silicon Mac、Swift 6対応のXcodeまたはCommand Line Tools、Go 1.27.4以降、Python 3.9以降、makeを使います。対象はmacOS 14以降で、ホームは `/Users/<ユーザー名>` に置き、アプリコンテナと同一のAPFSボリュームを使用します。リリースの「Source code (zip)」を展開し、そのフォルダで次のコマンドを実行してください。初回ビルドはGoモジュールを取得します。
+Swift 6対応のXcodeまたはCommand Line Tools、Go 1.27.4以降、Python 3.9以降、makeを使います。リリースの「Source code (zip)」を展開し、そのフォルダで次のコマンドを実行してください。初回ビルドはGoモジュールを取得します。
 
 ```sh
 make run
