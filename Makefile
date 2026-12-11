@@ -44,3 +44,22 @@ check: test smoke
 
 run: build
 	open "$(APP)"
+
+CHECK_APP := .build/TransferChecks.app
+CHECK_BIN := $(CHECK_APP)/Contents/MacOS/TransferChecks
+CHECK_SRC := $(filter-out app/Sources/SuimyakuApp.swift app/Sources/TransfersView.swift,$(SWIFT))
+.PHONY: transfer-checks
+check: transfer-checks
+transfer-checks: $(CHECK_BIN)
+	"$(CHECK_BIN)"
+
+$(CHECK_BIN): Makefile .build/signed tests/TransferChecks.swift $(CHECK_SRC)
+	mkdir -p "$(@D)" "$(CHECK_APP)/Contents/Helpers"
+	ditto "$(HELPER)" "$(CHECK_APP)/Contents/Helpers/SuimyakuWorker.app"
+	cp app/Info.plist "$(CHECK_APP)/Contents/Info.plist"
+	plutil -replace CFBundleExecutable -string TransferChecks "$(CHECK_APP)/Contents/Info.plist"
+	plutil -replace CFBundleIdentifier -string dev.suimyaku.checks "$(CHECK_APP)/Contents/Info.plist"
+	plutil -remove CFBundleURLTypes "$(CHECK_APP)/Contents/Info.plist"
+	plutil -remove CFBundleDocumentTypes "$(CHECK_APP)/Contents/Info.plist"
+	xcrun swiftc -swift-version 6 -target $$(uname -m)-apple-macos14.0 -parse-as-library $(CHECK_SRC) tests/TransferChecks.swift -o "$@"
+	codesign --force --sign - --options runtime --entitlements app/Config/Main.entitlements "$(CHECK_APP)"

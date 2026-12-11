@@ -28,8 +28,9 @@ type downloadPlan struct {
 	Hash           string
 	Magnet         string
 	Selected       []string
-	DownKiB, UpKiB int
+	DownBPS, UpBPS int
 	Discovery      bool
+	PublicMagnet   bool
 }
 type jobStatus struct {
 	Version                         int    `json:"version"`
@@ -37,6 +38,8 @@ type jobStatus struct {
 	Result                          string `json:"result"`
 	Completed, Uploaded, Downloaded int64
 	Peers                           int
+	PeerAddresses                   []string
+	TrackerHost                     string
 }
 
 func loadBounded(path string, limit int64) ([]byte, error) {
@@ -72,13 +75,35 @@ func safeTrackers(tiers [][]string) [][]string {
 	}
 	return good
 }
-func limiter(kib int) *rate.Limiter {
-	if kib <= 0 {
+func limiter(bytesPerSecond int) *rate.Limiter {
+	if bytesPerSecond <= 0 {
 		return rate.NewLimiter(rate.Inf, 128*1024)
 	}
-	return rate.NewLimiter(rate.Limit(kib)*1024, 128*1024)
+	return rate.NewLimiter(rate.Limit(bytesPerSecond), 128*1024)
 }
-func downloadSession(ctx context.Context, id, job string, ops <-chan request, conn net.Conn) error {
+func downloadSession(ctx context.Context, id, job string, ops <-chan request, conn net.Conn, checkOnly bool) error {
+	policy, err := newPolicy()
+	if err != nil {
+		return err
+	}
+	return runTransfer(ctx, id, job, ops, conn, checkOnly, policy)
+}
+
+func runTransfer(ctx context.Context, id, job string, ops <-chan request, conn net.Conn, checkOnly bool, policy transferNetwork) error {
+	for attempt := 0; ; attempt++ {
+		err := downloadAttempt(ctx, id, job, ops, conn, attempt, checkOnly, policy)
+		if !errors.Is(err, errRotateTracker) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, conn net.Conn, attempt int, checkOnly bool, policy transferNetwork) error {
 	status := jobStatus{Version: 1, JobID: id, Result: "receiving"}
 	send := func() error {
 		conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
@@ -131,17 +156,45 @@ func downloadSession(ctx context.Context, id, job string, ops <-chan request, co
 	}
 	allTrackers := spec.Trackers
 	// Before a magnet's privacy flag is known, prefer its designated tracker.
-	restricted := private || (metadataOnly && len(spec.Trackers) > 0)
+	restricted := !checkOnly && (private || (metadataOnly && !(plan.PublicMagnet && plan.Discovery)))
+	var trackerURL string
+	var candidates []string
 	if restricted && len(spec.Trackers) > 0 {
-		spec.Trackers = [][]string{{spec.Trackers[0][0]}}
+
+		for _, tier := range spec.Trackers {
+			candidates = append(candidates, tier...)
+		}
+		trackerURL = candidates[attempt]
+		u, _ := url.Parse(trackerURL)
+		status.TrackerHost = u.Hostname()
 	}
 	if restricted && len(spec.Trackers) == 0 {
 		return failed("noTracker")
 	}
 	cfg := torrent.NewDefaultClientConfig()
-	policy, err := newPolicy()
-	if err != nil {
-		return failed("network")
+	waitStatus := func() error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case req := <-ops:
+			if req.JobID != id || req.Op != "status" {
+				return errProtocol
+			}
+			return nil
+		}
+	}
+	rotate := func() error {
+		if attempt+1 >= len(candidates) {
+			return failed("trackerFailed")
+		}
+		status.Result = "retryTracker"
+		if err := send(); err != nil {
+			return err
+		}
+		if err := waitStatus(); err != nil {
+			return err
+		}
+		return errRotateTracker
 	}
 	cfg.IPBlocklist = policy
 	cfg.TrackerDialContext = policy.dial
@@ -155,13 +208,32 @@ func downloadSession(ctx context.Context, id, job string, ops <-chan request, co
 	cfg.NoDHT = restricted || !plan.Discovery
 	cfg.DisablePEX = cfg.NoDHT
 	cfg.AcceptPeerConnections = !restricted
+	if restricted {
+		cfg.DisableTrackers = true
+		cfg.DisableUTP = true
+		cfg.DialForPeerConns = false
+		spec.Trackers = nil
+	}
+	if checkOnly {
+		if metadataOnly {
+			return failed("invalid")
+		}
+		cfg.NoDHT = true
+		cfg.DisablePEX = true
+		cfg.DisableTrackers = true
+		cfg.DisableTCP = true
+		cfg.DisableUTP = true
+		spec.DisallowDataDownload = true
+		spec.DisallowDataUpload = true
+		spec.IgnoreUnverifiedPieceCompletion = true
+	}
 	cfg.ListenPort = 0
 	cfg.EstablishedConnsPerTorrent = 64
 	cfg.HalfOpenConnsPerTorrent = 16
 	cfg.TotalHalfOpenConns = 16
 	cfg.Seed = true
-	cfg.DownloadRateLimiter = limiter(plan.DownKiB)
-	cfg.UploadRateLimiter = limiter(plan.UpKiB)
+	cfg.DownloadRateLimiter = limiter(plan.DownBPS)
+	cfg.UploadRateLimiter = limiter(plan.UpBPS)
 	cfg.Slogger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	root := filepath.Join(job, "payload")
 	if err := os.Mkdir(root, 0700); err != nil && !errors.Is(err, os.ErrExist) {
@@ -182,9 +254,20 @@ func downloadSession(ctx context.Context, id, job string, ops <-chan request, co
 		return failed("network")
 	}
 	defer cl.Close()
+	peers := &privatePeers{policy: policy}
+	if restricted {
+		cl.AddDialer(peers)
+	}
 	t, _, err := cl.AddTorrentSpec(&spec)
 	if err != nil {
 		return failed("invalid")
+	}
+	var announceDone chan struct{}
+	if restricted {
+		announceCtx, cancel := context.WithCancel(ctx)
+		announceDone = make(chan struct{})
+		go func() { defer close(announceDone); _ = announcePrivate(announceCtx, trackerURL, cl, t, peers) }()
+		defer func() { cancel(); <-announceDone }()
 	}
 	if metadataOnly {
 		status.Result = "metadata"
@@ -192,6 +275,8 @@ func downloadSession(ctx context.Context, id, job string, ops <-chan request, co
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
+			case <-announceDone:
+				return rotate()
 			case <-t.GotInfo():
 				var output bytes.Buffer
 				mi := t.Metainfo()
@@ -215,13 +300,8 @@ func downloadSession(ctx context.Context, id, job string, ops <-chan request, co
 			if err := send(); err != nil {
 				return err
 			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case req := <-ops:
-				if req.JobID != id || req.Op != "status" {
-					return errProtocol
-				}
+			if err := waitStatus(); err != nil {
+				return err
 			}
 		}
 	}
@@ -233,19 +313,40 @@ func downloadSession(ctx context.Context, id, job string, ops <-chan request, co
 	for _, f := range t.Files() {
 		if selected[keyedPath(f.Path())] {
 			files = append(files, f)
-			f.Download()
+			if !checkOnly {
+				f.Download()
+			}
 		}
 	}
 	if len(files) == 0 || len(files) != len(selected) {
 		return failed("invalid")
 	}
+	var verified chan error
+	if checkOnly {
+		verified = make(chan error, 1)
+		go func() { verified <- t.VerifyDataContext(ctx) }()
+	}
 	for {
+		select {
+		case <-announceDone:
+			return rotate()
+		default:
+		}
 		var space unix.Statfs_t
 		if err := unix.Statfs(root, &space); err != nil || uint64(space.Bavail)*uint64(space.Bsize) < 2<<30 {
 			return failed("space")
 		}
 		stats := t.Stats()
 		status.Peers = stats.ActivePeers
+		status.PeerAddresses = nil
+		for _, p := range t.PeerConns() {
+			if len(status.PeerAddresses) >= 16 {
+				break
+			}
+			if a, ok := p.RemoteAddr.(interface{ String() string }); ok {
+				status.PeerAddresses = append(status.PeerAddresses, a.String())
+			}
+		}
 		status.Uploaded = stats.BytesWrittenData.Int64()
 		status.Downloaded = stats.BytesReadUsefulData.Int64()
 		status.Completed = 0
@@ -270,7 +371,20 @@ func downloadSession(ctx context.Context, id, job string, ops <-chan request, co
 				}
 			}
 		}
-		if done {
+		if checkOnly {
+			status.Result = "checking"
+			select {
+			case err := <-verified:
+				if err != nil {
+					return failed("storage")
+				}
+				status.Result = "checked"
+				return send()
+			default:
+			}
+		} else if !done && stats.PiecesHashing+stats.PiecesQueuedForHash > 0 && status.Downloaded == 0 {
+			status.Result = "checking"
+		} else if done {
 			status.Result = "ready"
 		} else {
 			status.Result = "receiving"
@@ -278,13 +392,8 @@ func downloadSession(ctx context.Context, id, job string, ops <-chan request, co
 		if err := send(); err != nil {
 			return err
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case req := <-ops:
-			if req.JobID != id || req.Op != "status" {
-				return errProtocol
-			}
+		if err := waitStatus(); err != nil {
+			return err
 		}
 	}
 }

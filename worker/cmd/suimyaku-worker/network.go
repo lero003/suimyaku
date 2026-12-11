@@ -18,6 +18,14 @@ var specialNetworks = func() []netip.Prefix {
 	return out
 }()
 
+// Implementations validate literal endpoints and every address returned by DNS.
+type transferNetwork interface {
+	iplist.Ranger
+	allowed(netip.Addr) bool
+	dial(context.Context, string, string) (net.Conn, error)
+	listen(string, string) (net.PacketConn, error)
+}
+
 type destinationPolicy struct{ local map[netip.Addr]bool }
 
 func newPolicy() (*destinationPolicy, error) {

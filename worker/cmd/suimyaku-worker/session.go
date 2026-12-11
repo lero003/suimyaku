@@ -93,9 +93,9 @@ func session() error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	if first.Op == "download" {
+	if first.Op == "download" || first.Op == "rehash" {
 		conn.SetDeadline(time.Time{})
-		return downloadSession(ctx, first.JobID, filepath.Join(shared, first.JobID), ops, conn)
+		return downloadSession(ctx, first.JobID, filepath.Join(shared, first.JobID), ops, conn, first.Op == "rehash")
 	}
 	if first.Op != "transfer" {
 		return errProtocol
