@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha1"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -67,24 +66,40 @@ func TestPrivateTrackerTransferAndMagnet(t *testing.T) {
 func checkPrivateSwarm(t *testing.T, hybrid bool) {
 	payload := bytes.Repeat([]byte("private fixture\n"), 2048)
 	seedRoot := t.TempDir()
-	if err := os.WriteFile(filepath.Join(seedRoot, fixtureName), payload, 0600); err != nil {
-		t.Fatal(err)
-	}
-	private := true
-	info := metainfo.Info{Private: &private, Name: fixtureName, PieceLength: 16384, Length: int64(len(payload))}
-	for i := 0; i < len(payload); i += 16384 {
-		sum := sha1.Sum(payload[i:min(i+16384, len(payload))])
-		info.Pieces = append(info.Pieces, sum[:]...)
-	}
+	info := metainfo.Info{PieceLength: 16384}
+	requestedPath := fixtureName
+	expectedPeerBytes := int64(len(payload))
 	var layers map[string]string
 	if hybrid {
+		path := filepath.Join(seedRoot, fixtureName)
+		if err := os.WriteFile(path, payload, 0600); err != nil {
+			t.Fatal(err)
+		}
 		var err error
-		layers, err = info.BuildHybridFromFilePath(filepath.Join(seedRoot, fixtureName))
+		layers, err = info.BuildHybridFromFilePath(path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		info.Private = &private
+	} else {
+		// The middle file needs three pieces, including bytes in both
+		// neighbours. The first and last pieces of the torrent are unselected.
+		dir := filepath.Join(seedRoot, "set")
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		for name, data := range map[string][]byte{"a": bytes.Repeat([]byte("a"), 20000), "middle": payload, "z": bytes.Repeat([]byte("z"), 33000)} {
+			if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := info.BuildFromFilePath(dir); err != nil {
+			t.Fatal(err)
+		}
+		requestedPath = "set/middle"
+		expectedPeerBytes = 3 * info.PieceLength
 	}
+	private := true
+	info.Private = &private
 	raw, err := bencode.Marshal(&info)
 	if err != nil {
 		t.Fatal(err)
@@ -133,7 +148,7 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 			if err := mi.Write(&encoded); err != nil {
 				t.Fatal(err)
 			}
-			plan := downloadPlan{Hash: mi.HashInfoBytes().HexString(), Discovery: true, Selected: []string{keyedPath(fixtureName)}}
+			plan := downloadPlan{Hash: mi.HashInfoBytes().HexString(), Discovery: true, Selected: []string{keyedPath(requestedPath)}}
 			if magnet {
 				plan.Magnet = "magnet:?xt=urn:btih:" + plan.Hash + "&tr=" + url.QueryEscape(first.URL) + "&tr=" + url.QueryEscape(second.URL)
 			} else if err := os.WriteFile(filepath.Join(job, "input.torrent"), encoded.Bytes(), 0600); err != nil {
@@ -167,8 +182,8 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 				case "retryTracker":
 					rotated = true
 				case "ready":
-					data, err := os.ReadFile(filepath.Join(job, "payload", keyedPath(fixtureName)))
-					if magnet || !rotated || err != nil || !bytes.Equal(data, payload) || s.Downloaded != int64(len(payload)) {
+					data, err := os.ReadFile(filepath.Join(job, "payload", keyedPath(requestedPath)))
+					if magnet || !rotated || err != nil || !bytes.Equal(data, payload) || s.Downloaded != expectedPeerBytes || s.Completed != int64(len(payload)) {
 						t.Fatal("incorrect peer transfer", s, err)
 					}
 					return
