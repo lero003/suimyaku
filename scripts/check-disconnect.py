@@ -43,5 +43,3 @@ with subprocess.Popen([sys.argv[1], "--check-disconnect", job],
         for directory in (staging / job, private / job):
             if directory.is_dir():
                 shutil.rmtree(directory)
-        if pid is not None:
-            (staging / f"ipc-{pid}").unlink(missing_ok=True)

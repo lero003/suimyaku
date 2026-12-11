@@ -14,7 +14,7 @@
 	</array>
 	<key>com.apple.security.temporary-exception.sbpl</key>
 	<array>
-		<string>(allow network-outbound (remote unix-socket (path-regex #"^/Users/[^/]+/Library/SuimyakuStaging/ipc-[0-9]+$")))</string>
+		<string>(allow network-outbound (remote unix-socket (path-regex #"^/Users/[^/]+/Library/SuimyakuStaging/ipc-0$")))</string>
 	</array>
 </dict>
 </plist>

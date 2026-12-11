@@ -13,6 +13,7 @@ LAUNCHER := $(HELPER)/Contents/MacOS/WorkerLauncher
 WORKER := $(HELPER)/Contents/Helpers/suimyaku-worker
 MAIN := $(CONTENTS)/MacOS/Suimyaku
 SWIFT := $(wildcard app/Sources/*.swift)
+SWIFT_HEADER := app/Config/Filesystem.h
 GO_SRC := $(filter-out %_test.go,$(wildcard worker/cmd/suimyaku-worker/*.go))
 export CGO_ENABLED := 0
 .PHONY: build test smoke check run
@@ -42,9 +43,9 @@ $(LAUNCHER): worker/launcher/main.swift
 	mkdir -p "$(@D)"
 	xcrun swiftc -target $$(uname -m)-apple-macos14.0 "$<" -o "$@"
 
-$(MAIN): Makefile $(SWIFT)
+$(MAIN): Makefile $(SWIFT_HEADER) $(SWIFT)
 	mkdir -p "$(@D)"
-	xcrun swiftc -swift-version 6 -target $$(uname -m)-apple-macos14.0 $(SWIFT_FLAGS) -parse-as-library $(SWIFT) -o "$@"
+	xcrun swiftc -swift-version 6 -import-objc-header "$(SWIFT_HEADER)" -target $$(uname -m)-apple-macos14.0 $(SWIFT_FLAGS) -parse-as-library $(SWIFT) -o "$@"
 
 test:
 	cd worker && "$(GO)" test -tags nowebtorrent ./...
@@ -68,7 +69,7 @@ CHECK_SRC := $(filter-out app/Sources/SuimyakuApp.swift app/Sources/TransfersVie
 transfer-checks: $(CHECK_BIN)
 	"$(CHECK_BIN)"
 
-$(CHECK_BIN): Makefile .build/signed $(CHECK_TESTS) $(CHECK_SRC)
+$(CHECK_BIN): Makefile $(SWIFT_HEADER) .build/signed $(CHECK_TESTS) $(CHECK_SRC)
 	mkdir -p "$(@D)" "$(CHECK_APP)/Contents/Helpers"
 	ditto "$(HELPER)" "$(CHECK_APP)/Contents/Helpers/SuimyakuWorker.app"
 	cp app/Info.plist "$(CHECK_APP)/Contents/Info.plist"
@@ -76,7 +77,7 @@ $(CHECK_BIN): Makefile .build/signed $(CHECK_TESTS) $(CHECK_SRC)
 	plutil -replace CFBundleIdentifier -string dev.suimyaku.checks "$(CHECK_APP)/Contents/Info.plist"
 	plutil -remove CFBundleURLTypes "$(CHECK_APP)/Contents/Info.plist"
 	plutil -remove CFBundleDocumentTypes "$(CHECK_APP)/Contents/Info.plist"
-	xcrun swiftc -swift-version 6 -target $$(uname -m)-apple-macos14.0 -parse-as-library $(CHECK_SRC) $(CHECK_TESTS) -o "$@"
+	xcrun swiftc -swift-version 6 -import-objc-header "$(SWIFT_HEADER)" -target $$(uname -m)-apple-macos14.0 -parse-as-library $(CHECK_SRC) $(CHECK_TESTS) -o "$@"
 	codesign --force --sign - --options runtime --entitlements app/Config/Main.entitlements "$(CHECK_APP)"
 
 .PHONY: volume-checks

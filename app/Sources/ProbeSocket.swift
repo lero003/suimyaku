@@ -27,54 +27,110 @@ final class ProbeSocket: Sendable {
     throw OperationFailure("ipc.timeout", ETIMEDOUT)
   }
 
-  static func acceptWorker(path: String, pid: pid_t) async throws -> ProbeSocket {
-    try await BlockingIO.run { check in
-      var address = sockaddr_un()
-      let bytes = Array(path.utf8CString)
-      guard bytes.count <= MemoryLayout.size(ofValue: address.sun_path) else {
-        throw ProbeError.pathLength
-      }
-      withUnsafeMutableBytes(of: &address.sun_path) {
-        $0.copyBytes(from: bytes.map { UInt8(bitPattern: $0) })
-      }
-      address.sun_family = sa_family_t(AF_UNIX)
-      address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-      let listener = socket(AF_UNIX, SOCK_STREAM, 0)
-      guard listener >= 0 else { throw OperationFailure("ipc.socket") }
-      defer { close(listener) }
-      let bound = withUnsafePointer(to: &address) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-          bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+  struct Listener: Sendable {
+    fileprivate let descriptor: Int32
+
+    func acceptWorker(pid: pid_t) async throws -> ProbeSocket {
+      try await BlockingIO.run { check in
+        let end = ContinuousClock.now + .seconds(10)
+        while true {
+          try ProbeSocket.wait(descriptor, events: Int16(POLLIN), until: end, check: check)
+          let fd = accept(descriptor, nil, nil)
+          if fd < 0 && (errno == EINTR || errno == EAGAIN) { continue }
+          guard fd >= 0 else { throw OperationFailure("ipc.accept") }
+          let channel = ProbeSocket(connection: fd)
+          var peer: pid_t = 0
+          var size = socklen_t(MemoryLayout<pid_t>.size)
+          guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &peer, &size) == 0, peer == pid else {
+            continue
+          }
+          var one: Int32 = 1
+          guard
+            setsockopt(
+              fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout.size(ofValue: one))) == 0,
+            fcntl(fd, F_SETFL, O_NONBLOCK) == 0
+          else { throw OperationFailure("ipc.configure") }
+          return channel
         }
-      }
-      guard bound == 0 else { throw OperationFailure("ipc.bind") }
-      defer { unlink(path) }
-      guard chmod(path, 0o600) == 0 else { throw OperationFailure("ipc.chmod") }
-      guard listen(listener, 8) == 0 else { throw OperationFailure("ipc.listen") }
-      guard fcntl(listener, F_SETFL, O_NONBLOCK) == 0 else {
-        throw OperationFailure("ipc.configure-listener")
-      }
-      let end = ContinuousClock.now + .seconds(10)
-      while true {
-        try wait(listener, events: Int16(POLLIN), until: end, check: check)
-        let fd = accept(listener, nil, nil)
-        if fd < 0 && (errno == EINTR || errno == EAGAIN) { continue }
-        guard fd >= 0 else { throw OperationFailure("ipc.accept") }
-        let channel = ProbeSocket(connection: fd)
-        var peer: pid_t = 0
-        var size = socklen_t(MemoryLayout<pid_t>.size)
-        guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &peer, &size) == 0, peer == pid else {
-          continue
-        }
-        var one: Int32 = 1
-        guard
-          setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout.size(ofValue: one)))
-            == 0,
-          fcntl(fd, F_SETFL, O_NONBLOCK) == 0
-        else { throw OperationFailure("ipc.configure") }
-        return channel
       }
     }
+  }
+
+  private static func removeListener(in directory: Int32, name: String) throws {
+    var st = stat()
+    if fstatat(directory, name, &st, AT_SYMLINK_NOFOLLOW) != 0 {
+      if errno == ENOENT { return }
+      throw OperationFailure("ipc.stat-endpoint")
+    }
+    guard st.st_mode & S_IFMT == S_IFSOCK, st.st_uid == getuid() else { throw ProbeError.setup }
+    guard unlinkat(directory, name, 0) == 0 else { throw OperationFailure("ipc.unlink") }
+  }
+
+  // Binding before launch lets the worker dial once. The scope always closes
+  // the backlog before teardown, including when accept is cancelled.
+  static func withListener<T: Sendable>(in shared: URL, operation: (Listener) async throws -> T)
+    async throws -> T
+  {
+    try Task.checkCancellation()
+    let endpoint = "ipc-0"
+    let path = shared.appendingPathComponent(endpoint).path
+    var address = sockaddr_un()
+    let bytes = Array(path.utf8CString)
+    guard bytes.count <= MemoryLayout.size(ofValue: address.sun_path) else {
+      throw ProbeError.pathLength
+    }
+    let directory = open(shared.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    guard directory >= 0 else { throw OperationFailure("ipc.open-shared-directory") }
+    defer { close(directory) }
+    let lockName = ".ipc-start.lock"
+    let lock = openat(
+      directory, lockName, O_CREAT | O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard lock >= 0 else { throw OperationFailure("ipc.open-start-lock") }
+    defer { close(lock) }
+    var owner = stat()
+    guard fstat(lock, &owner) == 0 else { throw OperationFailure("ipc.stat-start-lock") }
+    guard owner.st_mode & S_IFMT == S_IFREG, owner.st_uid == getuid(), owner.st_nlink == 1 else {
+      throw ProbeError.setup
+    }
+    // Serialize only launch and PID authentication across controllers. The
+    // returned connection keeps working after this lock and listener close.
+    let end = ContinuousClock.now + .seconds(35)
+    while flock(lock, LOCK_EX | LOCK_NB) != 0 {
+      if errno != EWOULDBLOCK && errno != EINTR { throw OperationFailure("ipc.start-lock") }
+      guard ContinuousClock.now < end else {
+        throw OperationFailure("ipc.start-lock-timeout", ETIMEDOUT)
+      }
+      try await Task.sleep(for: .milliseconds(40))
+    }
+    try Task.checkCancellation()
+    var current = stat()
+    guard fstatat(directory, lockName, &current, AT_SYMLINK_NOFOLLOW) == 0,
+      owner.st_dev == current.st_dev, owner.st_ino == current.st_ino
+    else { throw ProbeError.setup }
+    try removeListener(in: directory, name: endpoint)
+    withUnsafeMutableBytes(of: &address.sun_path) {
+      $0.copyBytes(from: bytes.map { UInt8(bitPattern: $0) })
+    }
+    address.sun_family = sa_family_t(AF_UNIX)
+    address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+    let listener = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard listener >= 0 else { throw OperationFailure("ipc.socket") }
+    defer { close(listener) }
+    let bound = withUnsafePointer(to: &address) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+      }
+    }
+    guard bound == 0 else { throw OperationFailure("ipc.bind") }
+    defer { try? removeListener(in: directory, name: endpoint) }
+    guard fchmodat(directory, endpoint, 0o600, AT_SYMLINK_NOFOLLOW) == 0 else {
+      throw OperationFailure("ipc.chmod")
+    }
+    guard listen(listener, 8) == 0 else { throw OperationFailure("ipc.listen") }
+    guard fcntl(listener, F_SETFL, O_NONBLOCK) == 0 else {
+      throw OperationFailure("ipc.configure-listener")
+    }
+    return try await operation(Listener(descriptor: listener))
   }
 
   #if SUIMYAKU_PROBE

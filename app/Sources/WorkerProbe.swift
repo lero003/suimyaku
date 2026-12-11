@@ -50,28 +50,31 @@ struct WorkerProbe {
   static func withWorker(shared: URL, operation: (ProbeSocket, pid_t) async throws -> Void)
     async throws
   {
-    let config = NSWorkspace.OpenConfiguration()
-    config.activates = false
-    config.createsNewApplicationInstance = true
-    config.addsToRecentItems = false
-    config.promptsUserIfNeeded = false
-    let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/SuimyakuWorker.app")
-    let worker = try await NSWorkspace.shared.openApplication(at: helper, configuration: config)
-    let pid = worker.processIdentifier
-    guard pid > 1 else { throw ProbeError.launch }
+    let (pid, connection): (pid_t, Result<ProbeSocket, Error>) = try await ProbeSocket.withListener(
+      in: shared
+    ) { listener in
+      let config = NSWorkspace.OpenConfiguration()
+      config.activates = false
+      config.createsNewApplicationInstance = true
+      config.addsToRecentItems = false
+      config.promptsUserIfNeeded = false
+      let helper = Bundle.main.bundleURL.appendingPathComponent(
+        "Contents/Helpers/SuimyakuWorker.app")
+      try Task.checkCancellation()
+      let worker = try await NSWorkspace.shared.openApplication(at: helper, configuration: config)
+      let pid = worker.processIdentifier
+      guard pid > 1 else { throw ProbeError.launch }
+      do { return (pid, .success(try await listener.acceptWorker(pid: pid))) } catch {
+        return (pid, .failure(error))
+      }
+    }
     let result: Result<Void, Error>
     var connected = false
     do {
-      let path = shared.appendingPathComponent("ipc-\(pid)").path
-      var stale = stat()
-      if lstat(path, &stale) == 0 {
-        guard stale.st_mode & S_IFMT == S_IFSOCK, stale.st_uid == getuid(), unlink(path) == 0 else {
-          throw ProbeError.setup
-        }
-      }
-      let socket = try await ProbeSocket.acceptWorker(path: path, pid: pid)
+      let socket = try connection.get()
       connected = true
       defer { _ = shutdown(socket.connection, SHUT_RDWR) }
+      try Task.checkCancellation()
       try await operation(socket, pid)
       result = .success(())
     } catch { result = .failure(error) }

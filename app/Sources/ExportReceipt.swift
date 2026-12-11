@@ -111,7 +111,7 @@ struct ExportReceipt: Codable {
   func cleanTemporary(parent: Int32) throws {
     guard let temporary, try temporary.matches(FileIdentity.at(parent, tempName)) else { return }
     guard
-      removefileat(parent, tempName, nil, removefile_flags_t(REMOVEFILE_RECURSIVE)) == 0
+      SuimyakuRemoveTreeAt(parent, tempName) == 0
         || errno == ENOENT
     else { throw OperationFailure("export.clean-temp") }
   }

@@ -1,3 +1,4 @@
+import AppKit
 import CryptoKit
 import Darwin
 import Foundation
@@ -329,6 +330,49 @@ import Foundation
       "OK: signed v1/hybrid, pause/restart, rehash, collision/retry, quarantine, automatic Staging cleanup and saved-file checks"
     )
   }
+  @MainActor static func checkWorkerStartup() async throws {
+    // Endpoint setup errors must be returned before launching a child that
+    // cannot receive a shutdown request.
+    let invalid = FileManager.default.temporaryDirectory.appendingPathComponent(
+      String(repeating: "x", count: 160))
+    do {
+      try await WorkerProbe.withWorker(shared: invalid) { @Sendable _, _ in
+        throw TransferError("unexpected IPC connection")
+      }
+      throw TransferError("accepted an overlong socket path")
+    } catch ProbeError.pathLength {}
+
+    // A helper started after the controller has gone away gets one dial.
+    let shared = try TransferSession.shared
+    try FileManager.default.createDirectory(at: shared, withIntermediateDirectories: true)
+    // Serialize this intentionally unpaired launch with genuine handshakes.
+    let lock = open(
+      shared.appendingPathComponent(".ipc-start.lock").path,
+      O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard lock >= 0 else { throw OperationFailure("test.startup-lock") }
+    defer { close(lock) }
+    let deadline = ContinuousClock.now + .seconds(15)
+    while flock(lock, LOCK_EX | LOCK_NB) != 0 {
+      guard errno == EWOULDBLOCK, ContinuousClock.now < deadline else {
+        throw OperationFailure("test.acquire-lock")
+      }
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    let config = NSWorkspace.OpenConfiguration()
+    config.createsNewApplicationInstance = true
+    config.activates = false
+    config.addsToRecentItems = false
+    config.promptsUserIfNeeded = false
+    let helperURL = Bundle.main.bundleURL.appendingPathComponent(
+      "Contents/Helpers/SuimyakuWorker.app")
+    let child = try await NSWorkspace.shared.openApplication(at: helperURL, configuration: config)
+    let end = ContinuousClock.now + .seconds(4)
+    while !child.isTerminated && ContinuousClock.now < end {
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    try require(child.isTerminated, "helper kept retrying an absent listener")
+  }
+
   static func checkSocketCancellation() async throws {
     var pair: [Int32] = [-1, -1]
     guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else {
@@ -358,6 +402,7 @@ import Foundation
         return
       }
       try require(args.count == 1, "unexpected test arguments")
+      try await checkWorkerStartup()
       try await checkSocketCancellation()
       try await run()
     } catch {

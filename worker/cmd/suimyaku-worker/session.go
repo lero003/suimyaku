@@ -3,11 +3,9 @@ package main
 import (
 	"bufio"
 	"context"
-	"errors"
 	"net"
 	"os"
 	"path/filepath"
-	"strconv"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -31,22 +29,11 @@ func session() error {
 	if !filepath.IsAbs(home) {
 		return errProtocol
 	}
-	var err error
 	shared := filepath.Join(home, "Library", "SuimyakuStaging")
-	path := filepath.Join(shared, "ipc-"+strconv.Itoa(os.Getpid()))
-	var conn net.Conn
-	for deadline := time.Now().Add(8 * time.Second); time.Now().Before(deadline); {
-		conn, err = net.DialTimeout("unix", path, 500*time.Millisecond)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ECONNREFUSED) {
-			return err
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if conn == nil {
-		return errProtocol
+	path := filepath.Join(shared, "ipc-0")
+	conn, err := net.DialTimeout("unix", path, time.Second)
+	if err != nil {
+		return err
 	}
 	defer conn.Close()
 	if !sameUser(conn.(*net.UnixConn)) {
