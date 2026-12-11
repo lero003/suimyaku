@@ -32,12 +32,20 @@ struct TransferJob: Identifiable, Codable, Sendable {
   var completed: Int64 = 0, uploaded: Int64 = 0, downloaded: Int64 = 0
   var seedSeconds: Double = 0
   var message: String?
+  var shouldStopSeeding: Bool { uploaded >= total || seedSeconds >= 24 * 3600 }
 }
 
 struct QueueSettings: Codable {
   var concurrency = 3
+  var basePort: Int?
   var downKiB = 0, upKiB = 0
   var discovery = true, preventSleep = true
+
+  func bytesPerSecond(jobKiB: Int, globalKiB: Int) -> Int {
+    let local = min(max(0, jobKiB), 1_000_000) * 1024
+    let share = min(max(0, globalKiB), 1_000_000) * 1024 / max(1, min(3, concurrency))
+    return local == 0 ? share : (share == 0 ? local : min(share, local))
+  }
 }
 struct TransferMetrics {
   var down: Int64 = 0, up: Int64 = 0
@@ -57,8 +65,8 @@ final class TransferQueue {
   var settings = QueueSettings()
   var metrics: [UUID: TransferMetrics] = [:]
   var notice: String?
-  var revision = 0
-  @ObservationIgnored private var running: [UUID: Task<Void, Never>] = [:]
+  private var running: [UUID: Task<Void, Never>] = [:]
+  @ObservationIgnored private var ports: [UUID: Int] = [:]
   @ObservationIgnored private var assertions: [UUID: NSObjectProtocol] = [:]
   @ObservationIgnored private var lastTick: [UUID: (time: Date, down: Int64, up: Int64)] = [:]
   @ObservationIgnored private var loaded = false
@@ -115,7 +123,21 @@ final class TransferQueue {
       let raw = try readBoundedFile(url, limit: TorrentMetadata.maxBytes)
       return (raw, try TorrentMetadata(raw))
     }.value
-    if let previous = jobs.first(where: { $0.hash == m.hash }) { return previous.id }
+    if let i = jobs.firstIndex(where: { $0.hash == m.hash }) {
+      let id = jobs[i].id
+      if jobs[i].magnet != nil {
+        try raw.write(to: inputURL(id), options: .atomic)
+        running[id]?.cancel()
+        jobs[i].magnet = nil
+        jobs[i].phase = .configure
+        jobs[i].title = m.name
+        jobs[i].selected = Set(m.files.filter { !$0.padding }.map(\.id))
+        jobs[i].total = m.size
+        jobs[i].message = nil
+        try persist()
+      }
+      return id
+    }
     let job = TransferJob(
       hash: m.hash, title: m.name, selected: Set(m.files.filter { !$0.padding }.map(\.id)),
       total: m.size)
@@ -161,6 +183,11 @@ final class TransferQueue {
     guard let i = index(id), running[id] == nil, !selection.isEmpty else {
       throw TransferError("ファイルを選択してください。")
     }
+    guard metadata.hash == jobs[i].hash,
+      selection.isSubset(of: Set(metadata.files.filter { !$0.padding }.map(\.id)))
+    else {
+      throw TransferError("ファイルの選択内容がメタデータと一致しません。")
+    }
     let access = folder.startAccessingSecurityScopedResource()
     defer { if access { folder.stopAccessingSecurityScopedResource() } }
     let total = metadata.files.filter { selection.contains($0.id) && !$0.padding }.reduce(Int64(0))
@@ -183,6 +210,7 @@ final class TransferQueue {
     }
     let bookmark = try folder.bookmarkData(
       options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
+    let previous = jobs[i]
     jobs[i].bookmark = bookmark
     jobs[i].destinationName = folder.lastPathComponent
     jobs[i].selected = selection
@@ -192,7 +220,10 @@ final class TransferQueue {
     jobs[i].phase = .queued
     jobs[i].published = false
     jobs[i].message = nil
-    try persist()
+    do { try persist() } catch {
+      jobs[i] = previous
+      throw error
+    }
     schedule()
   }
   func start(_ id: UUID) {
@@ -242,10 +273,21 @@ final class TransferQueue {
     try? FileManager.default.removeItem(at: inputURL(id))
     metrics.removeValue(forKey: id)
   }
+  func setLimits(_ id: UUID, down: Int, up: Int) {
+    guard let i = index(id) else { return }
+    jobs[i].downLimit = max(0, down)
+    jobs[i].upLimit = max(0, up)
+    if let task = running[id], jobs[i].offlineCheck != true {
+      jobs[i].phase = .queued
+      task.cancel()
+    }
+    save()
+    schedule()
+  }
   func applySettings(_ value: QueueSettings) {
     settings = value
     for (id, task) in running {
-      if let i = index(id) { jobs[i].phase = .queued }
+      if let i = index(id) { jobs[i].phase = jobs[i].offlineCheck == true ? .paused : .queued }
       task.cancel()
     }
     save()
@@ -264,11 +306,11 @@ final class TransferQueue {
       if let token = assertions.removeValue(forKey: job.id) {
         ProcessInfo.processInfo.endActivity(token)
       }
+      ports.removeValue(forKey: job.id)
       lastTick.removeValue(forKey: job.id)
       metrics.removeValue(forKey: job.id)
       if let i = index(job.id) { jobs[i].offlineCheck = nil }
       running.removeValue(forKey: job.id)
-      revision += 1
       save()
       schedule()
     }
@@ -287,15 +329,19 @@ final class TransferQueue {
       }.value
       try Task.checkCancellation()
       guard let i = index(job.id) else { return }
-      func limit(_ local: Int, _ global: Int) -> Int {
-        let local = min(max(0, local), 1_000_000) * 1024
-        let share = min(max(0, global), 1_000_000) * 1024 / max(1, settings.concurrency)
-        return local == 0 ? share : (share == 0 ? local : min(share, local))
+      var port = 0
+      if !checkOnly, let first = settings.basePort, (1024...65533).contains(first) {
+        guard let free = (first...first + 2).first(where: { !ports.values.contains($0) }) else {
+          throw TransferError("待受ポートに空きがありません。")
+        }
+        port = free
+        ports[job.id] = free
       }
       let plan = WorkerPlan(
         hash: job.hash, magnet: job.magnet ?? "", selected: names,
-        downBPS: limit(job.downLimit, settings.downKiB), upBPS: limit(job.upLimit, settings.upKiB),
-        discovery: settings.discovery, publicMagnet: job.publicMagnet ?? false)
+        downBPS: settings.bytesPerSecond(jobKiB: job.downLimit, globalKiB: settings.downKiB),
+        upBPS: settings.bytesPerSecond(jobKiB: job.upLimit, globalKiB: settings.upKiB),
+        listenPort: port, discovery: settings.discovery, publicMagnet: job.publicMagnet ?? false)
       jobs[i].phase = checkOnly ? .checking : (m == nil ? .metadata : .downloading)
       save()
       if settings.preventSleep {
@@ -309,7 +355,14 @@ final class TransferQueue {
     } catch {
       if let i = index(job.id), !Task.isCancelled {
         jobs[i].phase = .failed
-        jobs[i].message = (error as? TransferError)?.message ?? "転送または保存に失敗しました。保存先と接続を確認してください。"
+        if let transfer = error as? TransferError {
+          jobs[i].message = transfer.message
+        } else if let probe = error as? ProbeError {
+          jobs[i].message = "ワーカーとの通信が中断されました（\(probe.rawValue)）。再開すると受信済みデータを確認します。"
+        } else {
+          let detail = error as NSError
+          jobs[i].message = "転送または保存に失敗しました（\(detail.domain) \(detail.code)）。保存先を確認してください。"
+        }
       }
     }
   }
@@ -369,9 +422,15 @@ final class TransferQueue {
       if !jobs[i].published {
         guard let bookmark = job.bookmark else { throw TransferError("保存先を選択してください。") }
         var stale = false
-        let dest = try URL(
-          resolvingBookmarkData: bookmark, options: [.withSecurityScope, .withoutUI],
-          relativeTo: nil, bookmarkDataIsStale: &stale)
+        let dest: URL
+        do {
+          dest = try URL(
+            resolvingBookmarkData: bookmark, options: [.withSecurityScope, .withoutUI],
+            relativeTo: nil, bookmarkDataIsStale: &stale)
+        } catch {
+          throw TransferError(
+            "保存先へのアクセスを復元できません（\((error as NSError).code)）。フォルダを接続し、保存先を選び直してください。")
+        }
         let access = dest.startAccessingSecurityScopedResource()
         defer { if access { dest.stopAccessingSecurityScopedResource() } }
         if stale {
@@ -394,7 +453,7 @@ final class TransferQueue {
       }
       guard let current = index(job.id) else { return false }
       jobs[current].phase = .seeding
-      if jobs[current].uploaded >= jobs[current].total || jobs[current].seedSeconds >= 24 * 3600 {
+      if jobs[current].shouldStopSeeding {
         jobs[current].phase = .complete
         return false
       }

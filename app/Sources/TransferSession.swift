@@ -6,6 +6,7 @@ struct WorkerPlan: Codable, Sendable {
   let magnet: String
   let selected: [String]
   let downBPS, upBPS: Int
+  let listenPort: Int
   let discovery: Bool
   let publicMagnet: Bool
 }

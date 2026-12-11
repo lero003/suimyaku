@@ -1,30 +1,43 @@
 # Suimyaku
 
-Suimyakuは、受信データを作業領域（Staging）に隔離するmacOS向けBitTorrentクライアントです。現在は[基本仕様書 v1.3](macos_bittorrent_v1_3.md)のStep 1を実装した開発用PoCです。
+Suimyakuは、受信データを専用の作業領域（Staging）に置き、検証できたファイルを利用者が選んだフォルダに保存するmacOS向けBitTorrentクライアントです。開発版ではv1とhybridのv1互換転送、Magnet、ファイル選択、一時停止・再開、シードを使えます。[基本仕様書 v1.3](macos_bittorrent_v1_3.md)
 
-「確認する」を押すと、同じMac上の2つのBitTorrentピアが106,496バイトの試験ファイルを転送します。メインアプリは受信ファイルを専用コンテナにAPFSクローンし、ワーカーからのアクセス拒否と内容の一致を確認します。試験データは正常終了時に片付けます。公開スウォームや任意のTorrent・Magnetを扱う機能は今後の段階です。
+## 起動する
 
-## 起動と検証
-
-Apple Silicon Mac、同一APFSボリューム上のホームとアプリコンテナ、Swift 6対応のXcodeまたはCommand Line Tools、Go 1.27.4以降、make、Python 3を使用します。アプリのdeployment targetはmacOS 14です。
+Apple Silicon Mac、Swift 6対応のXcodeまたはCommand Line Tools、Go 1.27.4以降、makeを使います。ビルド対象はmacOS 14以降です。ホームとアプリコンテナには同一のAPFSボリュームが必要です。初回ビルドはGoモジュールを取得します。
 
 ```sh
-make run      # 開発署名付きの .app を作成して起動
-make check    # Goテスト、署名確認、転送・隔離・クローン・異常終了試験
+make run
 ```
 
-ビルド成果物は `.build/Suimyaku.app` です。Goを個別に配置した場合は `make GO=/absolute/path/to/go check` を使えます。初回ビルド時にGoモジュールを取得します。試験転送はループバックだけで完結します。
+ビルド済みの `.build/Suimyaku.app` はFinderからも開けます。この作業環境では開発用Goを `.build/dev-go/` に配置してあり、makeが検出します。別の場所にGoを配置した場合は `make GO=/absolute/path/to/go run` で指定できます。手元で動作を確かめるためのアドホック署名付き開発版です。
 
-`make smoke` は、ホーム直下・Downloads・Library/Preferencesにテスト専用ファイルを一時作成し、ワーカーによる読み書きがすべて拒否されることを確認します。異常終了試験では専用に起動したメインを強制終了します。
+## 最初の転送
 
-## 開発資料
+1. 「＋」またはドラッグで `.torrent` を開きます。Magnetはリンクボタンから貼り付けます。macOSから渡されたMagnetも同じ確認画面で開きます。
+2. 公開配布のMagnetでDHT・PEXを使う場合は「Public TorrentとしてDHT・PEXで検索する」を選びます。Privateまたは出所が不明な場合は指定トラッカーを使います。メタデータを取得すると「ファイル選択待ち」になります。
+3. ファイルと保存先を選び、空き容量を確認して「転送を開始」を押します。受信、piece検証、書き出しが終わると、選んだフォルダにファイルが現れます。検証はTorrentが指定した内容との一致を示します。配布元が公表するチェックサムや署名は別途照合できます。
+4. 一覧の再生・一時停止ボタンで転送を操作します。右クリックで再ハッシュ、優先順位、ジョブの帯域を変更できます。「詳細」にはInfoHash、ピア、トラッカー、送受信量を表示します。
+5. シードは共有比率1.0または累積24時間で終了します。手動停止も可能です。削除時は一覧だけを消すか、Staging原本も消すかを選べます。書き出したファイルはどちらを選んでも保存先に残ります。
 
-| 場所 | 内容 |
+設定画面（⌘,）では同時転送数（1〜3）、上下帯域、待受ポート、公開ピア探索、転送中のアイドルスリープ抑止を変更できます。通常接続では接続先に自分のIPアドレスが伝わります。
+
+## 作って、触って、直す
+
+```sh
+make test             # GoのIPC・ピア転送・Privateトラッカー・Magnet試験
+make transfer-checks  # 署名済みのメインとワーカーで部分選択・保存・再開を検証
+make check            # 上記と隔離・異常終了のスモーク試験
+make run              # 変更をビルドして実機で操作
+```
+
+Python 3を使うのはスモーク試験です。自動試験はローカルのfixtureを使い、公開スウォームの状態に依存しません。実機で更新版を触るときは起動中の開発版を⌘Qで終了してから `make run` を実行します。開発時の確認項目と実施結果は[ロードマップ](docs/roadmap.md)にまとめています。
+
+| ディレクトリ | 内容 |
 | --- | --- |
-| [app/](app/) | SwiftUI、ワーカー起動、ローカルIPC、クローンと独立検証、署名設定 |
-| [worker/](worker/) | Goの転送・隔離試験とLaunchServices用の起動処理 |
-| [scripts/](scripts/) | 署名済みアプリに対する正常・異常終了試験 |
-| [アーキテクチャ](docs/architecture.md) | 権限、IPC契約、ファイルの流れ |
-| [ロードマップ](docs/roadmap.md) | Step 1の証拠とStep 2の受け入れ条件 |
+| [app/](app/) | SwiftUI、キュー、入力検証、保存処理、署名設定 |
+| [worker/](worker/) | Go転送エンジン、通信制限、トラッカー、独立したヘルパーの起動処理 |
+| [tests/](tests/)・[scripts/](scripts/) | 署名済みアプリでの転送・隔離・異常終了試験 |
+| [docs/](docs/) | [アーキテクチャ](docs/architecture.md)と検証記録 |
 | [assets/](assets/) | 仮ロゴ |
-| [CI](.github/workflows/check.yml) | pushとpull requestでのmacOS検証 |
+| [.github/workflows/](.github/workflows/) | push・pull requestごとのmacOS CI |

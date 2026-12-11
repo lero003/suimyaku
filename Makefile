@@ -1,4 +1,4 @@
-GO ?= go
+GO ?= $(or $(shell command -v go),$(wildcard $(abspath .build/dev-go/go/bin/go)),go)
 APP := .build/Suimyaku.app
 CONTENTS := $(APP)/Contents
 HELPER := $(CONTENTS)/Helpers/SuimyakuWorker.app
@@ -6,7 +6,7 @@ LAUNCHER := $(HELPER)/Contents/MacOS/WorkerLauncher
 WORKER := $(HELPER)/Contents/Helpers/suimyaku-worker
 MAIN := $(CONTENTS)/MacOS/Suimyaku
 SWIFT := $(wildcard app/Sources/*.swift)
-GO_SRC := $(wildcard worker/cmd/suimyaku-worker/*.go)
+GO_SRC := $(filter-out %_test.go,$(wildcard worker/cmd/suimyaku-worker/*.go))
 export CGO_ENABLED := 0
 .PHONY: build test smoke check run
 build: .build/signed
@@ -23,7 +23,7 @@ build: .build/signed
 
 $(WORKER): $(GO_SRC) worker/go.mod worker/go.sum
 	mkdir -p "$(@D)"
-	cd worker && $(GO) build -trimpath -tags nowebtorrent -o "$(abspath $@)" ./cmd/suimyaku-worker
+	cd worker && "$(GO)" build -trimpath -tags nowebtorrent -o "$(abspath $@)" ./cmd/suimyaku-worker
 
 $(LAUNCHER): worker/launcher/main.swift
 	mkdir -p "$(@D)"
@@ -34,13 +34,13 @@ $(MAIN): $(SWIFT)
 	xcrun swiftc -swift-version 6 -target $$(uname -m)-apple-macos14.0 -parse-as-library $(SWIFT) -o "$@"
 
 test:
-	cd worker && $(GO) test -tags nowebtorrent ./...
+	cd worker && "$(GO)" test -tags nowebtorrent ./...
 
 smoke: build
 	scripts/check-poc.sh "$(MAIN)"
 	python3 scripts/check-disconnect.py "$(MAIN)"
 
-check: test smoke
+check: test smoke transfer-checks
 
 run: build
 	open "$(APP)"
@@ -49,7 +49,6 @@ CHECK_APP := .build/TransferChecks.app
 CHECK_BIN := $(CHECK_APP)/Contents/MacOS/TransferChecks
 CHECK_SRC := $(filter-out app/Sources/SuimyakuApp.swift app/Sources/TransfersView.swift,$(SWIFT))
 .PHONY: transfer-checks
-check: transfer-checks
 transfer-checks: $(CHECK_BIN)
 	"$(CHECK_BIN)"
 

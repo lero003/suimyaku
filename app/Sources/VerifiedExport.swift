@@ -110,6 +110,7 @@ enum VerifiedExport {
     let base = openat(dest, temp, directoryFlags)
     guard base >= 0 else { throw outputError }
     defer { close(base) }
+    var untilSpaceCheck: Int64 = 0
     for f in files {
       try Task.checkCancellation()
       var parent = dup(base)
@@ -133,6 +134,11 @@ enum VerifiedExport {
         defer { try? reader.close() }
         while let bytes = try reader.read(upToCount: 1 << 20), !bytes.isEmpty {
           try Task.checkCancellation()
+          if untilSpaceCheck < bytes.count {
+            untilSpaceCheck = min(16 << 20, try available(destination) - (2 << 30))
+          }
+          guard untilSpaceCheck >= bytes.count else { throw outputError }
+          untilSpaceCheck -= Int64(bytes.count)
           sourceHash.update(data: bytes)
           try writer.write(contentsOf: bytes)
         }
@@ -141,6 +147,7 @@ enum VerifiedExport {
       try writer.seek(toOffset: 0)
       var destHash = SHA256()
       while let bytes = try writer.read(upToCount: 1 << 20), !bytes.isEmpty {
+        try Task.checkCancellation()
         destHash.update(data: bytes)
       }
       guard sourceHash.finalize() == destHash.finalize() else { throw outputError }

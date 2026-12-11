@@ -61,6 +61,10 @@ func TestDestinationPolicy(t *testing.T) {
 }
 
 func TestPrivateTrackerTransferAndMagnet(t *testing.T) {
+	t.Run("v1", func(t *testing.T) { checkPrivateSwarm(t, false) })
+	t.Run("hybrid", func(t *testing.T) { checkPrivateSwarm(t, true) })
+}
+func checkPrivateSwarm(t *testing.T, hybrid bool) {
 	payload := bytes.Repeat([]byte("private fixture\n"), 2048)
 	seedRoot := t.TempDir()
 	if err := os.WriteFile(filepath.Join(seedRoot, fixtureName), payload, 0600); err != nil {
@@ -72,11 +76,20 @@ func TestPrivateTrackerTransferAndMagnet(t *testing.T) {
 		sum := sha1.Sum(payload[i:min(i+16384, len(payload))])
 		info.Pieces = append(info.Pieces, sum[:]...)
 	}
-	raw, err := bencode.Marshal(info)
+	var layers map[string]string
+	if hybrid {
+		var err error
+		layers, err = info.BuildHybridFromFilePath(filepath.Join(seedRoot, fixtureName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		info.Private = &private
+	}
+	raw, err := bencode.Marshal(&info)
 	if err != nil {
 		t.Fatal(err)
 	}
-	mi := metainfo.MetaInfo{InfoBytes: raw}
+	mi := metainfo.MetaInfo{InfoBytes: raw, PieceLayers: layers}
 	seed, err := client(seedRoot, true)
 	if err != nil {
 		t.Fatal(err)

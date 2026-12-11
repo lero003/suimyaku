@@ -3,7 +3,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 private func size(_ bytes: Int64) -> String {
-  ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+  bytes == 0 ? "0 B" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
 }
 private struct Setup: Identifiable {
   let id: UUID
@@ -14,6 +14,7 @@ struct TransfersView: View {
   @Bindable var queue: TransferQueue
   @State private var selected: UUID?
   @State private var setup: Setup?
+  @State private var bandwidth: TransferJob?
   @State private var magnet = ""
   @State private var showMagnet = false
   @State private var publicMagnet = false
@@ -55,6 +56,7 @@ struct TransfersView: View {
             .contextMenu {
               Button("ファイルと保存先…") { configure(row) }.disabled(
                 queue.isRunning(row.id) || row.magnet != nil)
+              Button("帯域上限…") { bandwidth = row }
               Button("優先する") { queue.prioritize(row.id) }
               Button("再ハッシュ") { queue.rehash(row.id) }.disabled(
                 queue.isRunning(row.id) || row.bookmark == nil)
@@ -63,7 +65,11 @@ struct TransfersView: View {
         }
         if let row = queue.job(selected) {
           if let reason = row.message { Text(reason).foregroundStyle(.red).padding(.horizontal) }
-          if row.phase == .configure { Button("ファイルと保存先を選ぶ…") { configure(row) }.padding(8) }
+          if row.phase == .configure
+            || (row.phase == .failed && row.magnet == nil && !row.published)
+          {
+            Button("ファイルと保存先を選ぶ…") { configure(row) }.padding(8)
+          }
           if row.phase == .verifying {
             ProgressView("検証・保存中", value: queue.metrics[row.id]?.verification ?? 0).padding(8)
           }
@@ -186,6 +192,7 @@ struct TransfersView: View {
       for url in urls { open(url) }
       return !urls.isEmpty
     }
+    .sheet(item: $bandwidth) { job in JobBandwidth(queue: queue, job: job) }
     .sheet(item: $setup) { item in
       if let job = queue.job(item.id) {
         FileSelection(queue: queue, job: job, metadata: item.metadata)
@@ -359,6 +366,32 @@ private struct FileSelection: View {
   }
 }
 
+private struct JobBandwidth: View {
+  let queue: TransferQueue
+  let job: TransferJob
+  @Environment(\.dismiss) var dismiss
+  @State private var down = 0
+  @State private var up = 0
+  var body: some View {
+    Form {
+      Text(job.title).lineLimit(1)
+      TextField("下り上限 (KiB/s)", value: $down, format: .number)
+      TextField("上り上限 (KiB/s)", value: $up, format: .number)
+      Text("0で無制限です。").font(.caption)
+      HStack {
+        Button("閉じる") { dismiss() }
+        Button("適用") {
+          queue.setLimits(job.id, down: down, up: up)
+          dismiss()
+        }.keyboardShortcut(.defaultAction)
+      }
+    }.padding().frame(width: 360).onAppear {
+      down = job.downLimit
+      up = job.upLimit
+    }
+  }
+}
+
 struct QueuePreferences: View {
   let queue: TransferQueue
   @State private var value = QueueSettings()
@@ -368,13 +401,17 @@ struct QueuePreferences: View {
       TextField("全体の下り上限 (KiB/s)", value: $value.downKiB, format: .number)
       TextField("全体の上り上限 (KiB/s)", value: $value.upKiB, format: .number)
       Text("帯域は0で無制限です。").font(.caption)
+      TextField(
+        "待受開始ポート", value: Binding(get: { value.basePort ?? 0 }, set: { value.basePort = $0 }),
+        format: .number)
+      Text("0で自動。固定時は1024〜65533の開始番号から、同時転送ごとに1ポートを使います。").font(.caption)
       Toggle("PublicのDHT・PEX", isOn: $value.discovery)
       Toggle("転送中のアイドルスリープを抑止", isOn: $value.preventSleep)
       Button("適用") {
         value.downKiB = max(0, value.downKiB)
         value.upKiB = max(0, value.upKiB)
         queue.applySettings(value)
-      }
+      }.disabled((value.basePort ?? 0) != 0 && !(1024...65533).contains(value.basePort ?? 0))
     }.padding(20).frame(width: 380).onAppear { value = queue.settings }
   }
 }

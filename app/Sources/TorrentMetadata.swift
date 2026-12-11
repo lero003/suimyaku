@@ -132,8 +132,14 @@ struct TorrentMetadata: Sendable {
     guard !isMulti || info["files"]?.list != nil else { throw invalid }
     let entries = isMulti ? info["files"]!.list! : [info]
     guard (1...50_000).contains(entries.count) else { throw invalid }
-    var paths: [String: String] = [:]
-    var leaves = Set<String>()
+    // Store each path component once. A table of all full prefixes can grow
+    // quadratically for deeply nested torrents.
+    struct PathNode {
+      let spelling: String
+      let leaf: Bool
+      var children: [String: Int] = [:]
+    }
+    var tree = [PathNode(spelling: "", leaf: false)]
     var offset: Int64 = 0
     var files: [TorrentFile] = []
     for (i, entry) in entries.enumerated() {
@@ -149,19 +155,24 @@ struct TorrentMetadata: Sendable {
         else { throw invalid }
         parts += try list.map(component)
       }
-      var prefix = ""
-      for (partIndex, part) in parts.enumerated() where !attr.contains("p") {
-        prefix += "/" + part
-        let key = prefix.folding(
-          options: [.caseInsensitive], locale: Locale(identifier: "en_US_POSIX")
-        ).precomposedStringWithCanonicalMapping
-        guard !leaves.contains(key), paths[key].map({ $0.utf8.elementsEqual(prefix.utf8) }) ?? true
-        else { throw invalid }
-        if partIndex == parts.count - 1 {
-          guard paths[key] == nil else { throw invalid }
-          leaves.insert(key)
+      if !attr.contains("p") {
+        var index = 0
+        for (position, part) in parts.enumerated() {
+          let leaf = position == parts.count - 1
+          let key = part.folding(
+            options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX")
+          ).precomposedStringWithCanonicalMapping
+          if let child = tree[index].children[key] {
+            guard !tree[child].leaf, !leaf, tree[child].spelling.utf8.elementsEqual(part.utf8)
+            else { throw invalid }
+            index = child
+          } else {
+            let child = tree.count
+            tree[index].children[key] = child
+            tree.append(PathNode(spelling: part, leaf: leaf))
+            index = child
+          }
         }
-        paths[key] = prefix
       }
       files.append(
         TorrentFile(

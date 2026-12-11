@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,6 +30,7 @@ type downloadPlan struct {
 	Magnet         string
 	Selected       []string
 	DownBPS, UpBPS int
+	ListenPort     int
 	Discovery      bool
 	PublicMagnet   bool
 }
@@ -75,6 +77,34 @@ func safeTrackers(tiers [][]string) [][]string {
 	}
 	return good
 }
+
+// The controller selects the v1 file layout, while the engine uses the v2
+// tree when present. Check that both describe the same bytes on disk.
+func compatibleLayout(info *metainfo.Info) bool {
+	if !info.HasV2() {
+		return true
+	}
+	v1 := info.UpvertedV1Files()
+	files := make([]metainfo.FileInfo, 0, len(info.Files)+1)
+	for file := range v1 {
+		if !strings.Contains(file.Attr, "p") {
+			files = append(files, file)
+		}
+	}
+	i := 0
+	for file := range info.UpvertedFilesIter() {
+		if i >= len(files) {
+			return false
+		}
+		v := files[i]
+		if file.Length != v.Length || (file.Length != 0 && file.TorrentOffset != v.TorrentOffset) || !slices.Equal(file.BestPath(), v.BestPath()) {
+			return false
+		}
+		i++
+	}
+	return i == len(files)
+}
+
 func limiter(bytesPerSecond int) *rate.Limiter {
 	if bytesPerSecond <= 0 {
 		return rate.NewLimiter(rate.Inf, 128*1024)
@@ -143,7 +173,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 			return failed("invalid")
 		}
 		info, err := mi.UnmarshalInfo()
-		if err != nil || !info.HasV1() || info.PieceLength <= 0 {
+		if err != nil || !info.HasV1() || info.PieceLength <= 0 || !compatibleLayout(&info) {
 			return failed("invalid")
 		}
 		private = info.Private != nil && *info.Private
@@ -164,6 +194,9 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		for _, tier := range spec.Trackers {
 			candidates = append(candidates, tier...)
 		}
+		if attempt >= len(candidates) {
+			return failed("trackerFailed")
+		}
 		trackerURL = candidates[attempt]
 		u, _ := url.Parse(trackerURL)
 		status.TrackerHost = u.Hostname()
@@ -172,15 +205,21 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		return failed("noTracker")
 	}
 	cfg := torrent.NewDefaultClientConfig()
+	var spaceTick <-chan time.Time
+	var stopForSpace func()
 	waitStatus := func() error {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case req := <-ops:
-			if req.JobID != id || req.Op != "status" {
-				return errProtocol
+		for {
+			select {
+			case <-spaceTick:
+				stopForSpace()
+			case <-ctx.Done():
+				return ctx.Err()
+			case req := <-ops:
+				if req.JobID != id || req.Op != "status" {
+					return errProtocol
+				}
+				return nil
 			}
-			return nil
 		}
 	}
 	rotate := func() error {
@@ -227,10 +266,14 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		spec.DisallowDataUpload = true
 		spec.IgnoreUnverifiedPieceCompletion = true
 	}
-	cfg.ListenPort = 0
+	if plan.ListenPort != 0 && (plan.ListenPort < 1024 || plan.ListenPort > 65535) {
+		return failed("invalid")
+	}
+	cfg.ListenPort = plan.ListenPort
 	cfg.EstablishedConnsPerTorrent = 64
 	cfg.HalfOpenConnsPerTorrent = 16
 	cfg.TotalHalfOpenConns = 16
+	cfg.MaxPendingIncomingHandshakes = 5
 	cfg.Seed = true
 	cfg.DownloadRateLimiter = limiter(plan.DownBPS)
 	cfg.UploadRateLimiter = limiter(plan.UpBPS)
@@ -321,6 +364,20 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	if len(files) == 0 || len(files) != len(selected) {
 		return failed("invalid")
 	}
+	spaceStopped := false
+	if !checkOnly {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		spaceTick = ticker.C
+		stopForSpace = func() {
+			var space unix.Statfs_t
+			if err := unix.Statfs(root, &space); err != nil || uint64(space.Bavail)*uint64(space.Bsize) < 2<<30 {
+				spaceStopped = true
+				t.DisallowDataDownload()
+			}
+		}
+		stopForSpace()
+	}
 	var verified chan error
 	if checkOnly {
 		verified = make(chan error, 1)
@@ -332,8 +389,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 			return rotate()
 		default:
 		}
-		var space unix.Statfs_t
-		if err := unix.Statfs(root, &space); err != nil || uint64(space.Bavail)*uint64(space.Bsize) < 2<<30 {
+		if spaceStopped {
 			return failed("space")
 		}
 		stats := t.Stats()
