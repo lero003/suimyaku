@@ -13,7 +13,7 @@
 | キュー・帯域・完了 | 同時転送数、優先順位、帯域配分、手動停止の永続化、ファイル再選択、保存失敗時の再試行、完了時の原本削除、保存後の再ハッシュ | `make transfer-checks` |
 | 別APFSボリューム | 4 GiBのイメージで部分選択・hybridの保存と原本削除、512 MiBのイメージで空き容量不足の通知と原本保持。保存確定直前にプロセスを終了し、異なるデバイス番号で再マウントして一時領域の回収と確定済み出力の復旧を確認 | `make volume-checks` |
 
-テストでループバックを許可する通信実装はGoのテストファイルの中だけに置いている。通常ビルドにはその選択肢がない。GitHub ActionsのmacOSランナーはpush・pull requestごとに `make check volume-checks` を実行する。[CI定義](../.github/workflows/check.yml)
+テストでループバックを許可する通信実装はGoのテストファイルの中だけに置いている。通常ビルドにはその選択肢がない。GitHub ActionsのmacOSランナーは手動実行（workflow_dispatch）で `make check volume-checks` を実行する。[CI定義](../.github/workflows/check.yml)
 
 ## 実機で試した転送
 

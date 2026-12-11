@@ -43,15 +43,23 @@ struct TransferJob: Identifiable, Codable, Sendable {
   var canStart: Bool {
     [.paused, .failed, .configure].contains(phase) && stagingCleared != true
   }
+  var canResume: Bool {
+    canStart && phase != .configure && (bookmark != nil || magnet != nil)
+  }
 }
 
 struct QueueSettings: Codable, Equatable {
+  static let maxConcurrency = 8
+  static func maxFixedBasePort(for concurrency: Int) -> Int {
+    65536 - max(1, min(maxConcurrency, concurrency))
+  }
+
   var concurrency = 3
   var basePort: Int?
   var downKiB = 0, upKiB = 0
   var discovery = true, preventSleep = true
 
-  var slots: Int { max(1, min(3, concurrency)) }
+  var slots: Int { max(1, min(Self.maxConcurrency, concurrency)) }
 
   func bytesPerSecond(jobKiB: Int, globalKiB: Int) -> Int {
     let local = min(max(0, jobKiB), 1_000_000) * 1024
@@ -84,6 +92,11 @@ final class TransferQueue {
   var notice: String?
   private(set) var usageRevision = 0
   var hasWorkers: Bool { !running.isEmpty }
+  var activeWorkerCount: Int { running.count }
+  var totalDownRate: Int64 { metrics.values.reduce(0) { $0 + $1.down } }
+  var totalUpRate: Int64 { metrics.values.reduce(0) { $0 + $1.up } }
+  var canPauseAny: Bool { jobs.contains { $0.canPause } }
+  var canResumeAny: Bool { jobs.contains { $0.canResume } }
   private var running: [UUID: Task<Void, Never>] = [:]
   @ObservationIgnored private var ports: [UUID: Int] = [:]
   @ObservationIgnored private var assertions: [UUID: NSObjectProtocol] = [:]
@@ -298,18 +311,88 @@ final class TransferQueue {
   }
   func pause(_ id: UUID) {
     guard let i = index(id), jobs[i].canPause else { return }
+    pauseJob(at: i)
+    save()
+  }
+  private func pauseJob(at i: Int) {
     if jobs[i].published {
       jobs[i].phase = .complete
       jobs[i].message = "保存済みファイルの再ハッシュを中止しました。"
     } else {
       jobs[i].phase = .paused
     }
-    running[id]?.cancel()
+    metrics.removeValue(forKey: jobs[i].id)
+    running[jobs[i].id]?.cancel()
+  }
+  func pauseAll() {
+    guard canPauseAny else { return }
+    for i in jobs.indices where jobs[i].canPause {
+      pauseJob(at: i)
+    }
     save()
+  }
+  func resumeAll() {
+    guard canResumeAny else { return }
+    for i in jobs.indices where jobs[i].canResume {
+      // A cancelled worker may still be exiting. schedule() starts its replacement after teardown.
+      jobs[i].phase = .queued
+      jobs[i].offlineCheck = nil
+      jobs[i].message = nil
+    }
+    save()
+    schedule()
+  }
+  func revealInFinder(_ id: UUID) {
+    guard let job = job(id), let bookmark = job.bookmark else {
+      notice = "保存先が設定されていません。"
+      return
+    }
+    var stale = false
+    let dest: URL
+    do {
+      dest = try URL(
+        resolvingBookmarkData: bookmark, options: [.withSecurityScope, .withoutUI], relativeTo: nil,
+        bookmarkDataIsStale: &stale)
+    } catch {
+      notice = "保存先を開けません（\((error as NSError).code)）。ドライブの接続を確認してください。"
+      return
+    }
+    guard dest.startAccessingSecurityScopedResource() else {
+      notice = "保存先フォルダへのアクセス権を復元できません。"
+      return
+    }
+    defer { dest.stopAccessingSecurityScopedResource() }
+    if stale, let i = index(id),
+      let refreshed = try? dest.bookmarkData(
+        options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
+    {
+      jobs[i].bookmark = refreshed
+      save()
+    }
+    if job.published, let m = try? metadata(id) {
+      let target = dest.appendingPathComponent(m.name)
+      if FileManager.default.fileExists(atPath: target.path) {
+        NSWorkspace.shared.activateFileViewerSelecting([target])
+        return
+      }
+    }
+    NSWorkspace.shared.activateFileViewerSelecting([dest])
   }
   func prioritize(_ id: UUID) {
     guard let i = index(id) else { return }
     jobs.insert(jobs.remove(at: i), at: 0)
+    save()
+    schedule()
+  }
+  func move(fromOffsets source: IndexSet, toOffset destination: Int) {
+    let items = source.sorted().map { jobs[$0] }
+    var adjusted = destination
+    for idx in source.sorted(by: >) {
+      if idx < adjusted { adjusted -= 1 }
+      jobs.remove(at: idx)
+    }
+    let target = max(0, min(adjusted, jobs.count))
+    jobs.insert(contentsOf: items, at: target)
     save()
     schedule()
   }
@@ -438,8 +521,12 @@ final class TransferQueue {
         return
       }
       var port = 0
-      if !checkOnly, let first = settings.basePort, (1024...65533).contains(first) {
-        guard let free = (first...first + 2).first(where: { !ports.values.contains($0) }) else {
+      if !checkOnly, let first = settings.basePort {
+        guard (1024...QueueSettings.maxFixedBasePort(for: settings.slots)).contains(first) else {
+          throw TransferError("同時転送数に合わせて待受開始ポートを設定し直してください。")
+        }
+        let available = first..<(first + settings.slots)
+        guard let free = available.first(where: { !ports.values.contains($0) }) else {
           throw TransferError("待受ポートに空きがありません。")
         }
         port = free
@@ -617,6 +704,7 @@ final class TransferQueue {
     if status.result == "retryTracker" {
       jobs[i].message = "次の指定トラッカーに接続します。"
       lastTick.removeValue(forKey: job.id)
+      metrics.removeValue(forKey: job.id)
       return true
     }
     jobs[i].message = nil
@@ -654,6 +742,7 @@ final class TransferQueue {
     jobs[i].uploaded = min(Int64.max / 2, jobs[i].uploaded + up)
     if status.result == "ready" {
       guard metadata != nil, status.Completed == job.total else { throw ProbeError.reply }
+      metrics.removeValue(forKey: job.id)
       jobs[i].phase = .verifying
       save()
       return false

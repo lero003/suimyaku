@@ -2,239 +2,163 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-private func size(_ bytes: Int64) -> String {
-  bytes == 0 ? "0 B" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-}
-private struct Setup: Identifiable {
+private struct SetupTarget: Identifiable {
   let id: UUID
   let metadata: TorrentMetadata
 }
 
 struct TransfersView: View {
   @Bindable var queue: TransferQueue
-  @State private var selected: UUID?
-  @State private var setup: Setup?
+  @Bindable var commands: AppCommandsState
+
+  @Environment(\.openWindow) private var openWindow
+  @Environment(\.uiFontScale) private var fontScale
+  @State private var filter: TransferFilter = .all
+  @State private var searchText = ""
+  @FocusState private var searchFocused: Bool
+  @State private var setup: SetupTarget?
   @State private var bandwidth: TransferJob?
-  @State private var magnet = ""
-  @State private var showMagnet = false
-  @State private var publicMagnet = false
-  @State private var deleting = false
-  @State private var inspector = false
-  @State private var filePicker = false
-  @State private var comparing = ""
+  @State private var deletionTarget: TransferJob?
+  @State private var comparingHash = ""
   @State private var stagingBytes: Int64 = 0
   @State private var detailMetadata: TorrentMetadata?
+  @State private var metadataError: String?
+  @State private var dropTargeted = false
+  @State private var mainViewVisible = false
+
+  private var selectedJob: TransferJob? {
+    queue.job(commands.selectedJobID)
+  }
+
+  private var filteredJobs: [TransferJob] {
+    let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    return queue.jobs.filter { job in
+      guard filter.matches(job) else { return false }
+      guard !q.isEmpty else { return true }
+      return job.title.localizedCaseInsensitiveContains(q)
+        || job.hash.localizedCaseInsensitiveContains(q)
+        || (job.destinationName?.localizedCaseInsensitiveContains(q) ?? false)
+    }
+  }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 0) {
-      if queue.jobs.isEmpty {
-        ContentUnavailableView {
-          Label("転送はありません", systemImage: "arrow.down.circle")
-        } description: {
-          Text("Torrentファイルをここにドロップするか、Magnetリンクを追加してください。")
-        }
-      } else {
-        List(selection: $selected) {
-          ForEach(queue.jobs) { row in
-            HStack {
-              VStack(alignment: .leading, spacing: 4) {
-                Text(row.title).lineLimit(1)
-                Text(row.phase.rawValue + " · " + size(row.completed) + " / " + size(row.total))
-                  .foregroundStyle(.secondary).font(.caption)
-              }
-              Spacer()
-              VStack(alignment: .trailing) {
-                ProgressView(
-                  value: Double(min(row.completed, row.total)), total: Double(max(row.total, 1))
-                ).frame(width: 96)
-                let rate = queue.metrics[row.id] ?? TransferMetrics()
-                Text("↓ " + size(rate.down) + "/s  ↑ " + size(rate.up) + "/s").font(
-                  .caption.monospacedDigit())
-              }
-            }
-            .padding(.vertical, 3).tag(row.id)
-            .contextMenu {
-              Button("ファイルと保存先…") { configure(row) }.disabled(
-                queue.isRunning(row.id) || row.magnet != nil || row.published)
-              Button("帯域上限…") { bandwidth = row }.disabled(row.published)
-              Button("優先する") { queue.prioritize(row.id) }
-              Button("再ハッシュ") { queue.rehash(row.id) }.disabled(
-                queue.isRunning(row.id) || row.bookmark == nil)
-            }
-          }
-        }
-        if let row = queue.job(selected) {
-          if let reason = row.message {
-            Text(reason).foregroundStyle(row.phase == .failed ? Color.red : Color.secondary)
-              .padding(.horizontal)
-          }
-          if row.phase == .configure
-            || (row.phase == .failed && row.magnet == nil && !row.published)
-          {
-            Button("ファイルと保存先を選ぶ…") { configure(row) }.padding(8)
-          }
-          if row.phase == .verifying || (row.phase == .checking && row.stagingCleared == true) {
-            ProgressView(row.phase.rawValue, value: queue.metrics[row.id]?.verification ?? 0)
-              .padding(8)
-          }
-        }
+    VStack(spacing: 0) {
+      if !queue.jobs.isEmpty {
+        filterBar
+        Divider()
       }
+
+      contentArea
+
+      if let row = selectedJob {
+        selectedBanner(for: row)
+      }
+
       Divider()
-      HStack {
-        Text("通常接続 · 転送先にIPを公開").foregroundStyle(.secondary)
-        Spacer()
-        Text("Staging " + size(stagingBytes))
-      }.font(.caption).padding(8)
+      statusBar
     }
-    .frame(minWidth: 580, minHeight: 300)
-    .toolbar {
-      Button {
-        filePicker = true
-      } label: {
-        Label("Torrentを追加", systemImage: "plus")
-      }.keyboardShortcut("o")
-      Button {
-        magnet = ""
-        publicMagnet = false
-        showMagnet = true
-      } label: {
-        Label("Magnetを追加", systemImage: "link")
-      }
-      Button {
-        if let job = queue.job(selected) {
-          if job.phase == .configure { configure(job) } else { queue.start(job.id) }
-        }
-      } label: {
-        Label("開始・再開", systemImage: "play.fill")
-      }
-      .disabled(queue.job(selected)?.canStart != true || selected.map(queue.isRunning) == true)
-      Button {
-        if let selected { queue.pause(selected) }
-      } label: {
-        Label("一時停止", systemImage: "pause.fill")
-      }
-      .disabled(queue.job(selected)?.canPause != true)
-      Button {
-        deleting = true
-      } label: {
-        Label("削除", systemImage: "trash")
-      }
-      .disabled(selected == nil || selected.map(queue.isRunning) == true)
-      Spacer()
-      Button {
-        inspector.toggle()
-      } label: {
-        Label("詳細", systemImage: "sidebar.right")
+    .frame(minWidth: 660, minHeight: 380)
+    .overlay {
+      if dropTargeted {
+        dropOverlay
       }
     }
-    .inspector(isPresented: $inspector) {
-      if let row = queue.job(selected) {
-        Form {
-          Text(row.title)
-          Text(row.hash).font(.caption.monospaced()).textSelection(.enabled)
-          Button("InfoHashをコピー") {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(row.hash, forType: .string)
-          }
-          TextField("照合するInfoHash", text: $comparing)
-          if !comparing.isEmpty {
-            Text(
-              [row.hash, detailMetadata?.v2Hash].compactMap { $0 }.contains(
-                comparing.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-                ? "一致" : "不一致")
-          }
-          LabeledContent("接続ピア", value: String(queue.metrics[row.id]?.peers ?? 0))
-          ForEach(queue.metrics[row.id]?.peerAddresses ?? [], id: \.self) {
-            Text($0).font(.caption.monospaced())
-          }
-          if let host = queue.metrics[row.id]?.trackerHost, !host.isEmpty {
-            LabeledContent("使用中のトラッカー", value: host)
-          }
-          LabeledContent("受信", value: size(row.downloaded))
-          LabeledContent("送信", value: size(row.uploaded))
-          LabeledContent("保存先", value: row.destinationName ?? "未選択")
-          if row.published { Text("保存時にTorrentのハッシュと一致。配布元の署名・無害性は未確認です。") }
-          if let history = row.diagnostics, !history.isEmpty {
-            DisclosureGroup("診断履歴") {
-              Text(history.joined(separator: "\n")).font(.caption.monospaced()).textSelection(
-                .enabled)
-              Button("診断履歴をコピー") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(history.joined(separator: "\n"), forType: .string)
-              }
-            }
-          }
-          if let m = detailMetadata, m.hash == row.hash {
-            Text(m.isPrivate ? "Private Torrent" : "Public Torrent")
-            if let hash = m.v2Hash {
-              Text("v2 " + hash).font(.caption.monospaced()).textSelection(.enabled)
-              Button("v2 InfoHashをコピー") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(hash, forType: .string)
-              }
-            }
-            ForEach(
-              Array(Set(m.trackers.flatMap { $0 }.compactMap { URL(string: $0)?.host })).sorted()
-                .prefix(32), id: \.self
-            ) { Text($0).font(.caption) }
-          }
-        }.formStyle(.grouped).inspectorColumnWidth(260)
-      } else {
-        Text("転送を選択してください。").padding()
-      }
+    .toolbar { toolbarContent }
+    .onAppear { mainViewVisible = true }
+    .onDisappear {
+      mainViewVisible = false
+      commands.selectedJobID = nil
+      deletionTarget = nil
     }
-    .task(id: inspector && queue.job(selected)?.magnet == nil ? selected : nil) {
+    .inspector(isPresented: $commands.showInspector) {
+      TransferInspectorView(
+        queue: queue,
+        job: selectedJob,
+        metadata: detailMetadata,
+        metadataError: metadataError,
+        tab: $commands.inspectorTab,
+        comparingHash: $comparingHash,
+        onConfigure: configure,
+        onOpenBandwidth: { bandwidth = $0 }
+      )
+    }
+    .task(
+      id: commands.showInspector && selectedJob?.magnet == nil ? commands.selectedJobID : nil
+    ) {
       detailMetadata = nil
-      comparing = ""
-      guard inspector, let id = selected, queue.job(id)?.magnet == nil else { return }
+      metadataError = nil
+      comparingHash = ""
+      guard commands.showInspector, let id = commands.selectedJobID, queue.job(id)?.magnet == nil
+      else { return }
       let url = queue.inputURL(id)
-      let parsed = try? await BlockingIO.run { check in
-        let data = try readBoundedFile(url, limit: TorrentMetadata.maxBytes)
-        try check()
-        return try TorrentMetadata(data)
+      do {
+        let parsed = try await BlockingIO.run { check in
+          let data = try readBoundedFile(url, limit: TorrentMetadata.maxBytes)
+          try check()
+          return try TorrentMetadata(data)
+        }
+        guard !Task.isCancelled else { return }
+        if parsed.hash == selectedJob?.hash {
+          detailMetadata = parsed
+        } else {
+          metadataError = "保存されたメタデータのInfoHashが一致しません。"
+        }
+      } catch {
+        if !Task.isCancelled { metadataError = error.localizedDescription }
       }
-      if !Task.isCancelled { detailMetadata = parsed }
     }
     .fileImporter(
-      isPresented: $filePicker, allowedContentTypes: [UTType(filenameExtension: "torrent") ?? .data]
+      isPresented: $commands.showTorrentPicker,
+      allowedContentTypes: [UTType(filenameExtension: "torrent") ?? .data],
+      allowsMultipleSelection: true
     ) { result in
-      if case .success(let url) = result { open(url) }
+      switch result {
+      case .success(let urls): openURLs(urls)
+      case .failure(let error):
+        if (error as NSError).code != NSUserCancelledError { queue.notice = error.localizedDescription }
+      }
     }
     .onOpenURL { url in
       queue.load()
-      open(url)
+      openURLs([url])
     }
     .dropDestination(for: URL.self) { urls, _ in
-      for url in urls { open(url) }
+      openURLs(urls)
       return !urls.isEmpty
-    }
-    .sheet(item: $bandwidth) { job in JobBandwidth(queue: queue, job: job) }
-    .sheet(item: $setup) { item in
-      if let job = queue.job(item.id) {
-        FileSelection(queue: queue, job: job, metadata: item.metadata)
+    } isTargeted: { targeted in
+      withAnimation(.easeOut(duration: 0.15)) {
+        dropTargeted = targeted
       }
     }
-    .sheet(isPresented: $showMagnet) {
-      VStack(alignment: .leading, spacing: 14) {
-        Text("Magnetリンクを追加").font(.headline)
-        TextField("magnet:?xt=urn:btih:…", text: $magnet).frame(minWidth: 400)
-        Toggle("Public TorrentとしてDHT・PEXで検索する", isOn: $publicMagnet)
-        Text("Private Torrentではオフのまま、指定トラッカーを使用してください。").font(.caption)
-        HStack {
-          Spacer()
-          Button("キャンセル") { showMagnet = false }
-          Button("取得") {
-            showMagnet = false
-            addMagnet(magnet)
-          }.keyboardShortcut(.defaultAction)
-        }
-      }.padding(20)
+    .sheet(item: $bandwidth) { job in
+      JobBandwidthSheet(queue: queue, job: job)
     }
-    .confirmationDialog("ジョブの削除", isPresented: $deleting) {
-      Button("一覧から削除") { remove(false) }
-      Button("一覧とStagingのデータを削除", role: .destructive) { remove(true) }
-    } message: {
-      Text("書き出したファイルは保存先に残ります。")
+    .sheet(item: $setup) { item in
+      if let job = queue.job(item.id) {
+        FileSelectionSheet(queue: queue, job: job, metadata: item.metadata)
+      }
+    }
+    .sheet(isPresented: $commands.showMagnetSheet) {
+      MagnetSheet(magnet: $commands.magnetInput, publicDiscovery: $commands.publicMagnet) {
+        raw, isPublic in
+        addMagnet(raw, publicDiscovery: isPublic)
+      }
+    }
+    .confirmationDialog("ジョブの削除", isPresented: Binding(
+      get: { deletionTarget != nil }, set: { if !$0 { deletionTarget = nil } }
+    ), presenting: deletionTarget) { job in
+      if job.stagingCleared == true {
+        Button("一覧から削除", role: .destructive) { remove(job.id, staging: false) }
+      } else {
+        Button("一覧から削除") { remove(job.id, staging: false) }
+        Button("一覧とStagingのデータを削除", role: .destructive) { remove(job.id, staging: true) }
+      }
+    } message: { job in
+      if job.stagingCleared == true {
+        Text("「\(job.title)」の一覧の記録を削除します。保存先のファイルは残ります。")
+      } else {
+        Text("「\(job.title)」を削除します。書き出したファイルは保存先に残ります。")
+      }
     }
     .alert(
       "Suimyaku",
@@ -244,7 +168,34 @@ struct TransfersView: View {
     } message: {
       Text(queue.notice ?? "")
     }
+    .onChange(of: filteredJobs.map(\.id)) { _, visibleIDs in
+      if let id = commands.selectedJobID, !visibleIDs.contains(id) {
+        commands.selectedJobID = nil
+      }
+    }
+    .onChange(of: commands.requestFocusSearchCount) {
+      if !queue.jobs.isEmpty { searchFocused = true }
+    }
+    .onChange(of: commands.requestDeleteCount) {
+      if let job = selectedJob, !queue.isRunning(job.id) {
+        deletionTarget = job
+      }
+    }
+    .onChange(of: commands.requestConfigureSelectedCount) {
+      if let job = selectedJob, !queue.isRunning(job.id), job.magnet == nil, !job.published {
+        configure(job)
+      }
+    }
+    .onChange(of: commands.requestBandwidthSelectedCount) {
+      if let job = selectedJob, !job.published {
+        bandwidth = job
+      }
+    }
     .task(id: queue.usageRevision) {
+      commands.openMainWindow = {
+        NSApp.activate(ignoringOtherApps: true)
+        openWindow(id: "main")
+      }
       queue.load()
       do {
         repeat {
@@ -254,6 +205,447 @@ struct TransfersView: View {
         } while !Task.isCancelled
       } catch { return }
     }
+  }
+
+  private var filterBar: some View {
+    HStack(spacing: 8) {
+      HStack(spacing: 4) {
+        ForEach(TransferFilter.allCases) { item in
+          let count = queue.jobs.filter { item.matches($0) }.count
+          let active = filter == item
+          Button {
+            filter = item
+          } label: {
+            HStack(spacing: 4) {
+              Text(item.rawValue)
+              if count > 0 || item == .all {
+                Text("\(count)")
+                  .uiFont(.caption2, monospacedDigit: true)
+                  .foregroundStyle(active ? Color.white.opacity(0.85) : Color.secondary)
+              }
+            }
+            .uiFont(.caption, weight: active ? .semibold : .regular)
+            .foregroundStyle(active ? Color.white : Color.primary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(
+              active ? SuimyakuTheme.stream : Color.primary.opacity(0.06),
+              in: Capsule()
+            )
+          }
+          .buttonStyle(.plain)
+          .accessibilityAddTraits(active ? .isSelected : [])
+        }
+      }
+
+      Spacer(minLength: 12)
+
+      HStack(spacing: 6) {
+        Image(systemName: "magnifyingglass")
+          .uiFont(.caption)
+          .foregroundStyle(.secondary)
+        TextField("検索 (⌘F)", text: $searchText)
+          .textFieldStyle(.plain)
+          .uiFont(.callout)
+          .focused($searchFocused)
+          .frame(width: (170 * (1 + (fontScale - 1) * 0.45)).rounded())
+          .onExitCommand {
+            searchText = ""
+            searchFocused = false
+          }
+        if !searchText.isEmpty {
+          Button {
+            searchText = ""
+          } label: {
+            Image(systemName: "xmark.circle.fill")
+              .uiFont(.caption)
+              .foregroundStyle(.secondary)
+          }
+          .buttonStyle(.borderless)
+          .accessibilityLabel("検索をクリア")
+        }
+      }
+      .padding(.horizontal, 8)
+      .padding(.vertical, 4)
+      .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
+    }
+    .padding(.horizontal, 14)
+    .padding(.vertical, 8)
+    .background(Color(nsColor: .windowBackgroundColor))
+  }
+
+  @ViewBuilder
+  private var contentArea: some View {
+    if queue.jobs.isEmpty {
+      emptyStateView
+    } else if filteredJobs.isEmpty {
+      ContentUnavailableView {
+        Label("一致する転送はありません", systemImage: "line.3.horizontal.decrease.circle")
+      } description: {
+        Text("フィルタや検索キーワードを変更してください。")
+      } actions: {
+        Button("すべて表示") {
+          filter = .all
+          searchText = ""
+        }
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+    } else {
+      List(selection: $commands.selectedJobID) {
+        ForEach(filteredJobs) { row in
+          TransferRowView(
+            job: row,
+            metrics: queue.metrics[row.id],
+            isRunning: queue.isRunning(row.id),
+            isSelected: commands.selectedJobID == row.id,
+            onPrimaryAction: { toggleRunState(row) },
+            onConfigure: { configure(row) },
+            onReveal: { queue.revealInFinder(row.id) }
+          )
+          .tag(row.id)
+          .simultaneousGesture(
+            TapGesture(count: 2).onEnded {
+              handleDoubleClick(row)
+            }
+          )
+          .contextMenu { contextMenuItems(for: row) }
+        }
+        .onMove(perform: canReorder ? { queue.move(fromOffsets: $0, toOffset: $1) } : nil)
+      }
+      .listStyle(.inset(alternatesRowBackgrounds: true))
+      .onKeyPress(.space) {
+        guard !searchFocused, let job = selectedJob else { return .ignored }
+        toggleRunState(job)
+        return .handled
+      }
+    }
+  }
+
+  private var emptyStateView: some View {
+    VStack(spacing: 16) {
+      if let icon = appIconImage() {
+        Image(nsImage: icon)
+          .resizable()
+          .interpolation(.high)
+          .frame(width: 72, height: 72)
+          .shadow(color: SuimyakuTheme.stream.opacity(0.22), radius: 12, y: 4)
+      }
+
+      VStack(spacing: 6) {
+        Text("Suimyaku")
+          .uiFont(.title2)
+        Text("受信データをStagingに隔離し、独立検証できたファイルだけを保存します。")
+          .uiFont(.callout)
+          .foregroundStyle(.secondary)
+          .multilineTextAlignment(.center)
+      }
+
+      HStack(spacing: 10) {
+        Button {
+          commands.showTorrentPicker = true
+        } label: {
+          Label("Torrentを開く", systemImage: "plus")
+            .uiFont(.callout, weight: .medium)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(SuimyakuTheme.stream)
+
+        Button {
+          commands.openMagnetSheet()
+        } label: {
+          Label("Magnetを追加", systemImage: "link")
+            .uiFont(.callout)
+        }
+        .buttonStyle(.bordered)
+      }
+
+      Button {
+        commands.openMagnetSheet(prefill: commands.clipboardMagnet())
+      } label: {
+        Label("クリップボードのMagnetリンクを追加", systemImage: "doc.on.clipboard")
+          .uiFont(.caption)
+      }
+      .buttonStyle(.link)
+
+      Text(".torrentファイルをここへドラッグ＆ドロップ · ⌘O で開く · ⌘U でMagnet追加")
+        .uiFont(.caption)
+        .foregroundStyle(.tertiary)
+        .padding(.top, 4)
+    }
+    .padding(32)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+  }
+
+  @ViewBuilder
+  private func selectedBanner(for row: TransferJob) -> some View {
+    if row.phase == .failed, let reason = row.message {
+      HStack(spacing: 10) {
+        Image(systemName: "exclamationmark.triangle.fill")
+          .foregroundStyle(.red)
+        Text(reason)
+          .uiFont(.caption)
+          .foregroundStyle(.primary)
+          .lineLimit(2)
+        Spacer()
+        if row.canStart && !queue.isRunning(row.id) {
+          Button("再試行") { queue.start(row.id) }
+            .controlSize(.small)
+        }
+        if row.magnet == nil && !row.published && !queue.isRunning(row.id) {
+          Button("保存先を選び直す…") { configure(row) }
+            .controlSize(.small)
+        }
+        if !(row.diagnostics ?? []).isEmpty {
+          Button("診断を見る") { commands.openInspector(tab: .diagnostics) }
+            .controlSize(.small)
+        }
+      }
+      .padding(.horizontal, 14)
+      .padding(.vertical, 8)
+      .background(Color.red.opacity(0.08))
+    } else if row.phase == .configure {
+      HStack(spacing: 10) {
+        Image(systemName: "checklist")
+          .foregroundStyle(SuimyakuTheme.stream)
+        Text("メタデータを取得しました。保存するファイルと保存先を選択して開始してください。")
+          .uiFont(.caption)
+          .foregroundStyle(.primary)
+        Spacer()
+        Button("ファイルと保存先を選ぶ…") { configure(row) }
+          .buttonStyle(.borderedProminent)
+          .tint(SuimyakuTheme.stream)
+          .controlSize(.small)
+      }
+      .padding(.horizontal, 14)
+      .padding(.vertical, 8)
+      .background(SuimyakuTheme.stream.opacity(0.08))
+    } else if row.phase == .verifying || (row.phase == .checking && row.stagingCleared == true) {
+      let progress = queue.metrics[row.id]?.verification ?? 0
+      HStack(spacing: 12) {
+        Image(systemName: "checkmark.shield.fill")
+          .foregroundStyle(SuimyakuTheme.verify)
+        VStack(alignment: .leading, spacing: 3) {
+          HStack {
+            Text(row.phase == .verifying ? "piece検証と保存先への書き出し中" : "保存済みファイルのSHA-256照合中")
+              .uiFont(.caption, weight: .medium)
+            Spacer()
+            Text(UIFormat.percent(progress))
+              .uiFont(.caption, monospacedDigit: true)
+              .foregroundStyle(.secondary)
+          }
+          SlimProgressBar(progress: progress, color: SuimyakuTheme.verify)
+        }
+        if row.canPause {
+          Button("中止") { queue.pause(row.id) }
+            .controlSize(.small)
+        }
+      }
+      .padding(.horizontal, 14)
+      .padding(.vertical, 8)
+      .background(SuimyakuTheme.verify.opacity(0.07))
+    } else if let info = row.message, !info.isEmpty, row.phase != .complete {
+      HStack(spacing: 8) {
+        Image(systemName: "info.circle")
+          .foregroundStyle(.secondary)
+        Text(info)
+          .uiFont(.caption)
+          .foregroundStyle(.secondary)
+        Spacer()
+      }
+      .padding(.horizontal, 14)
+      .padding(.vertical, 6)
+      .background(Color.primary.opacity(0.03))
+    }
+  }
+
+  private var statusBar: some View {
+    HStack(spacing: 12) {
+      HStack(spacing: 10) {
+        Label("Sandbox隔離 · UPnPオフ", systemImage: "shield.lefthalf.filled")
+          .foregroundStyle(SuimyakuTheme.stream)
+        Text("·").foregroundStyle(.tertiary)
+        Label("通常接続（IP公開）", systemImage: "network")
+          .foregroundStyle(.secondary)
+      }
+      .help("通信ワーカーはSandboxでStagingのみに制限され、UPnP・LPD・Webseedは無効です。通常接続のため接続先には自分のIPアドレスが公開されます。")
+
+      Spacer()
+
+      Label("稼働 \(queue.activeWorkerCount) / \(queue.settings.slots) 枠", systemImage: "bolt.horizontal.circle")
+        .foregroundStyle(queue.activeWorkerCount > 0 ? SuimyakuTheme.stream : .secondary)
+        .monospacedDigit()
+      Text("·").foregroundStyle(.tertiary)
+
+      if queue.hasWorkers {
+        HStack(spacing: 10) {
+          Label(UIFormat.rate(queue.totalDownRate), systemImage: "arrow.down")
+            .foregroundStyle(queue.totalDownRate > 0 ? SuimyakuTheme.stream : .secondary)
+          Label(UIFormat.rate(queue.totalUpRate), systemImage: "arrow.up")
+            .foregroundStyle(.secondary)
+        }
+        .monospacedDigit()
+        Text("·").foregroundStyle(.tertiary)
+      }
+
+      HStack(spacing: 4) {
+        if stagingBytes == 0 {
+          Image(systemName: "checkmark.circle")
+            .foregroundStyle(.green)
+          Text("Staging 整理済")
+            .foregroundStyle(.secondary)
+        } else {
+          Image(systemName: "tray.full")
+            .foregroundStyle(.secondary)
+          Text("Staging \(UIFormat.bytes(stagingBytes))")
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+        }
+      }
+    }
+    .uiFont(.caption)
+    .padding(.horizontal, 14)
+    .padding(.vertical, 7)
+    .background(Color(nsColor: .windowBackgroundColor))
+  }
+
+  private var canReorder: Bool {
+    filter == .all && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
+  private var dropOverlay: some View {
+    ZStack {
+      Color(nsColor: .windowBackgroundColor).opacity(0.82)
+      RoundedRectangle(cornerRadius: 14, style: .continuous)
+        .strokeBorder(
+          SuimyakuTheme.stream,
+          style: StrokeStyle(lineWidth: 2.5, dash: [8, 6])
+        )
+        .padding(16)
+      VStack(spacing: 10) {
+        Image(systemName: "arrow.down.doc.fill")
+          .font(.system(size: 38))
+          .foregroundStyle(SuimyakuTheme.stream)
+        Text("ここにドロップしてTorrentを追加")
+          .uiFont(.title3)
+        Text("メタデータを検証してからファイル選択画面を開きます")
+          .uiFont(.caption)
+          .foregroundStyle(.secondary)
+      }
+    }
+    .allowsHitTesting(false)
+  }
+
+  @ToolbarContentBuilder
+  private var toolbarContent: some ToolbarContent {
+    ToolbarItemGroup(placement: .primaryAction) {
+      Button {
+        commands.showTorrentPicker = true
+      } label: {
+        Label("Torrentを追加", systemImage: "plus")
+      }
+      .help("Torrentファイルを開く (⌘O)")
+
+      Button {
+        commands.openMagnetSheet()
+      } label: {
+        Label("Magnetを追加", systemImage: "link")
+      }
+      .help("Magnetリンクを追加 (⌘U)")
+    }
+
+    ToolbarItemGroup(placement: .automatic) {
+      Button {
+        if let job = selectedJob {
+          if job.phase == .configure { configure(job) } else { queue.start(job.id) }
+        }
+      } label: {
+        Label("開始・再開", systemImage: "play.fill")
+      }
+      .help("開始・再開 (⌘R)")
+      .disabled(
+        selectedJob?.canStart != true || selectedJob.map { queue.isRunning($0.id) } == true)
+
+      Button {
+        if let id = selectedJob?.id { queue.pause(id) }
+      } label: {
+        Label("一時停止", systemImage: "pause.fill")
+      }
+      .help("一時停止 (⌘.)")
+      .disabled(selectedJob?.canPause != true)
+
+      Button {
+        if let id = selectedJob?.id { queue.revealInFinder(id) }
+      } label: {
+        Label("Finderで表示", systemImage: "folder")
+      }
+      .help("保存先をFinderで表示 (⇧⌘R)")
+      .disabled(selectedJob?.bookmark == nil)
+
+      Button {
+        deletionTarget = selectedJob
+      } label: {
+        Label("削除", systemImage: "trash")
+      }
+      .help("ジョブを削除 (⌘⌫)")
+      .disabled(selectedJob == nil || selectedJob.map { queue.isRunning($0.id) } == true)
+    }
+
+    ToolbarItem(placement: .automatic) {
+      Button {
+        commands.toggleInspector()
+      } label: {
+        Label("詳細", systemImage: "sidebar.right")
+      }
+      .help("詳細インスペクタを切り替え (⌘I)")
+    }
+  }
+
+  @ViewBuilder
+  private func contextMenuItems(for row: TransferJob) -> some View {
+    if row.phase == .configure {
+      Button("ファイルと保存先を選ぶ…") { configure(row) }
+    } else if row.canPause {
+      Button("一時停止") { queue.pause(row.id) }
+    } else if row.canStart && !queue.isRunning(row.id) {
+      Button("開始・再開") { queue.start(row.id) }
+    }
+
+    if row.bookmark != nil {
+      Button("Finderで表示") { queue.revealInFinder(row.id) }
+    }
+
+    Divider()
+
+    Button("ファイルと保存先…") { configure(row) }
+      .disabled(queue.isRunning(row.id) || row.magnet != nil || row.published)
+
+    Button("帯域上限…") { bandwidth = row }
+      .disabled(row.published)
+
+    Button("優先する") { queue.prioritize(row.id) }
+
+    Button("再ハッシュ") { queue.rehash(row.id) }
+      .disabled(queue.isRunning(row.id) || row.bookmark == nil)
+
+    Divider()
+
+    Button("InfoHashをコピー") {
+      NSPasteboard.general.clearContents()
+      NSPasteboard.general.setString(row.hash, forType: .string)
+    }
+
+    Button("詳細を表示") {
+      commands.selectedJobID = row.id
+      commands.openInspector(tab: .overview)
+    }
+
+    Divider()
+
+    Button("削除…", role: .destructive) {
+      commands.selectedJobID = row.id
+      deletionTarget = row
+    }
+    .disabled(queue.isRunning(row.id))
   }
 
   nonisolated private static func usage(check: BlockingIO.Check) throws -> Int64 {
@@ -273,191 +665,80 @@ struct TransfersView: View {
     }
     return total
   }
-  private func addMagnet(_ raw: String) {
-    do { selected = try queue.importMagnet(raw, publicDiscovery: publicMagnet) } catch {
-      queue.notice = error.localizedDescription
+
+  private func toggleRunState(_ job: TransferJob) {
+    if job.phase == .configure {
+      configure(job)
+    } else if job.canPause {
+      queue.pause(job.id)
+    } else if job.canStart && !queue.isRunning(job.id) {
+      queue.start(job.id)
     }
   }
-  private func open(_ url: URL) {
-    if url.scheme?.lowercased() == "magnet" {
-      magnet = url.absoluteString
-      publicMagnet = false
-      showMagnet = true
-      return
-    }
-    guard url.isFileURL else { return }
-    Task {
-      do {
-        let id = try await queue.importTorrent(url)
-        selected = id
-        if setup == nil, let j = queue.job(id), j.phase == .configure { configure(j) }
-      } catch { queue.notice = error.localizedDescription }
+
+  private func handleDoubleClick(_ job: TransferJob) {
+    commands.selectedJobID = job.id
+    if job.phase == .configure {
+      configure(job)
+    } else if job.phase == .complete && job.bookmark != nil {
+      queue.revealInFinder(job.id)
+    } else {
+      commands.openInspector(tab: .overview)
     }
   }
-  private func configure(_ job: TransferJob) {
-    do { setup = Setup(id: job.id, metadata: try queue.metadata(job.id)) } catch {
-      queue.notice = error.localizedDescription
-    }
-  }
-  private func remove(_ data: Bool) {
-    guard let id = selected else { return }
+
+  private func addMagnet(_ raw: String, publicDiscovery: Bool) {
     do {
-      try queue.remove(id, staging: data)
-      selected = nil
-    } catch { queue.notice = error.localizedDescription }
-  }
-}
-
-private func bandwidthValue(_ text: String) -> Int? {
-  guard let n = Int(text), (0...1_000_000).contains(n) else { return nil }
-  return n
-}
-
-private struct FileSelection: View {
-  let queue: TransferQueue
-  let job: TransferJob
-  let metadata: TorrentMetadata
-  @Environment(\.dismiss) var dismiss
-  @State private var selection: Set<Int>
-  @State private var folder: URL?
-  @State private var free: Int64?
-  @State private var up: String
-  @State private var down: String
-  @State private var error: String?
-  init(queue: TransferQueue, job: TransferJob, metadata: TorrentMetadata) {
-    self.queue = queue
-    self.job = job
-    self.metadata = metadata
-    _selection = State(initialValue: job.selected)
-    _up = State(initialValue: String(job.upLimit))
-    _down = State(initialValue: String(job.downLimit))
-  }
-  var body: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      Text(metadata.name).font(.headline)
-      List(metadata.files.filter { !$0.padding }) { f in
-        Toggle(
-          isOn: Binding(
-            get: { selection.contains(f.id) },
-            set: { if $0 { selection.insert(f.id) } else { selection.remove(f.id) } })
-        ) {
-          HStack {
-            Text(f.path)
-            Spacer()
-            Text(size(f.length)).foregroundStyle(.secondary)
-          }
-        }.toggleStyle(.checkbox)
-      }.frame(minHeight: 110)
-      Text(
-        "選択容量 "
-          + size(metadata.files.filter { selection.contains($0.id) }.reduce(0) { $0 + $1.length })
-          + (free.map { " · 保存先の空き " + size($0) } ?? ""))
-      HStack {
-        Button("保存先を選択…") { chooseFolder() }
-        Text(folder?.path ?? "未選択").lineLimit(1).truncationMode(.middle)
-      }
-      HStack {
-        Text("帯域上限 (KiB/s、0は無制限)")
-        TextField("下り", text: $down).frame(width: 70)
-        TextField("上り", text: $up).frame(width: 70)
-      }
-      if let error { Text(error).foregroundStyle(.red) }
-      HStack {
-        Spacer()
-        Button("閉じる") { dismiss() }
-        Button("転送を開始") {
-          guard let folder, let down = bandwidthValue(down), let up = bandwidthValue(up) else {
-            return
-          }
-          do {
-            try queue.configure(
-              job.id, metadata: metadata, selection: selection, folder: folder, up: max(0, up),
-              down: max(0, down))
-            dismiss()
-          } catch { self.error = error.localizedDescription }
-        }.keyboardShortcut(.defaultAction).disabled(
-          folder == nil || selection.isEmpty || bandwidthValue(down) == nil
-            || bandwidthValue(up) == nil)
-      }
-    }.padding(20).frame(minWidth: 520, minHeight: 340)
-  }
-  func chooseFolder() {
-    let panel = NSOpenPanel()
-    panel.canChooseFiles = false
-    panel.canChooseDirectories = true
-    panel.canCreateDirectories = true
-    if panel.runModal() == .OK, let url = panel.url {
-      folder = url
-      let scoped = url.startAccessingSecurityScopedResource()
-      free = try? VerifiedExport.available(url)
-      if scoped { url.stopAccessingSecurityScopedResource() }
+      selectImported(try queue.importMagnet(raw, publicDiscovery: publicDiscovery))
+    } catch {
+      queue.notice = error.localizedDescription
     }
   }
-}
 
-private struct JobBandwidth: View {
-  let queue: TransferQueue
-  let job: TransferJob
-  @Environment(\.dismiss) var dismiss
-  @State private var down = "0"
-  @State private var up = "0"
-  var body: some View {
-    Form {
-      Text(job.title).lineLimit(1)
-      TextField("下り上限 (KiB/s)", text: $down)
-      TextField("上り上限 (KiB/s)", text: $up)
-      Text("0で無制限です。").font(.caption)
-      HStack {
-        Button("閉じる") { dismiss() }
-        Button("適用") {
-          guard let down = bandwidthValue(down), let up = bandwidthValue(up) else { return }
-          queue.setLimits(job.id, down: down, up: up)
-          dismiss()
-        }.keyboardShortcut(.defaultAction).disabled(
-          bandwidthValue(down) == nil || bandwidthValue(up) == nil)
+  private func openURLs(_ urls: [URL]) {
+    if let magnetURL = urls.first(where: { $0.scheme?.lowercased() == "magnet" }) {
+      commands.openMagnetSheet(prefill: magnetURL.absoluteString)
+    }
+    let fileURLs = urls.filter(\.isFileURL)
+    guard !fileURLs.isEmpty else { return }
+    Task {
+      for url in fileURLs {
+        do {
+          let id = try await queue.importTorrent(url)
+          guard mainViewVisible else { continue }
+          selectImported(id)
+          if setup == nil, let j = queue.job(id), j.phase == .configure {
+            configure(j)
+          }
+        } catch {
+          queue.notice = error.localizedDescription
+        }
       }
-    }.padding().frame(width: 360).onAppear {
-      down = String(job.downLimit)
-      up = String(job.upLimit)
     }
   }
-}
 
-struct QueuePreferences: View {
-  let queue: TransferQueue
-  @State private var value = QueueSettings()
-  @State private var down = "0"
-  @State private var up = "0"
-  @State private var port = "0"
-  private var validPort: Int? {
-    guard let n = Int(port), n == 0 || (1024...65533).contains(n) else { return nil }
-    return n
+  private func configure(_ job: TransferJob) {
+    do {
+      setup = SetupTarget(id: job.id, metadata: try queue.metadata(job.id))
+    } catch {
+      queue.notice = error.localizedDescription
+    }
   }
-  var body: some View {
-    Form {
-      Stepper("同時転送数  \(value.concurrency)", value: $value.concurrency, in: 1...3)
-      TextField("全体の下り上限 (KiB/s)", text: $down)
-      TextField("全体の上り上限 (KiB/s)", text: $up)
-      Text("帯域は0で無制限です。").font(.caption)
-      TextField(
-        "待受開始ポート", text: $port)
-      Text("0で自動。固定時は1024〜65533の開始番号から、同時転送ごとに1ポートを使います。").font(.caption)
-      Toggle("PublicのDHT・PEX", isOn: $value.discovery)
-      Toggle("転送中のアイドルスリープを抑止", isOn: $value.preventSleep)
-      Button("適用") {
-        guard let down = bandwidthValue(down), let up = bandwidthValue(up), let port = validPort
-        else { return }
-        value.downKiB = down
-        value.upKiB = up
-        value.basePort = port == 0 ? nil : port
-        queue.applySettings(value)
-      }.disabled(validPort == nil || bandwidthValue(down) == nil || bandwidthValue(up) == nil)
-    }.padding(20).frame(width: 380).onAppear {
-      queue.load()
-      value = queue.settings
-      down = String(value.downKiB)
-      up = String(value.upKiB)
-      port = String(value.basePort ?? 0)
+
+  private func selectImported(_ id: UUID) {
+    if !filteredJobs.contains(where: { $0.id == id }) {
+      filter = .all
+      searchText = ""
+    }
+    commands.selectedJobID = id
+  }
+
+  private func remove(_ id: UUID, staging: Bool) {
+    do {
+      try queue.remove(id, staging: staging)
+      if commands.selectedJobID == id { commands.selectedJobID = nil }
+    } catch {
+      queue.notice = error.localizedDescription
     }
   }
 }

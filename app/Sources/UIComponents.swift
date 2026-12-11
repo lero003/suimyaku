@@ -1,0 +1,494 @@
+import AppKit
+import Observation
+import SwiftUI
+
+enum SuimyakuTheme {
+  static let stream = Color(red: 0.07, green: 0.58, blue: 0.76)
+  static let verify = Color.blue
+  static let complete = Color.green
+  static let attention = Color.orange
+  static let failure = Color.red
+
+  static func tint(for phase: JobPhase) -> Color {
+    switch phase {
+    case .downloading, .metadata, .seeding: return stream
+    case .verifying, .checking, .cleanup: return verify
+    case .complete: return complete
+    case .configure: return attention
+    case .failed: return failure
+    case .queued, .paused: return .secondary
+    }
+  }
+
+  static func symbol(for phase: JobPhase) -> String {
+    switch phase {
+    case .configure: return "checklist"
+    case .queued: return "clock"
+    case .downloading: return "arrow.down.circle.fill"
+    case .metadata: return "doc.text.magnifyingglass"
+    case .verifying: return "checkmark.shield.fill"
+    case .cleanup: return "sparkles"
+    case .checking: return "shield.lefthalf.filled"
+    case .seeding: return "arrow.up.circle.fill"
+    case .paused: return "pause.circle.fill"
+    case .complete: return "checkmark.circle.fill"
+    case .failed: return "exclamationmark.triangle.fill"
+    }
+  }
+
+  static func badgeLabel(for job: TransferJob, metrics: TransferMetrics?) -> String {
+    switch job.phase {
+    case .configure: return "選択待ち"
+    case .queued: return "待機中"
+    case .metadata: return "メタデータ取得"
+    case .downloading: return "Staging受信"
+    case .verifying:
+      let pct = Int(((metrics?.verification ?? 0) * 100).rounded())
+      return pct > 0 && pct < 100 ? "検証・保存 \(pct)%" : "検証・保存中"
+    case .cleanup: return "原本整理中"
+    case .checking:
+      if job.stagingCleared == true {
+        let pct = Int(((metrics?.verification ?? 0) * 100).rounded())
+        return pct > 0 && pct < 100 ? "再ハッシュ \(pct)%" : "保存先を再ハッシュ"
+      }
+      return "再ハッシュ中"
+    case .seeding: return "シード中"
+    case .paused: return "一時停止"
+    case .complete: return "保存完了"
+    case .failed: return "停止"
+    }
+  }
+}
+
+enum UIFormat {
+  static func bytes(_ value: Int64) -> String {
+    value == 0 ? "0 B" : ByteCountFormatter.string(fromByteCount: value, countStyle: .file)
+  }
+
+  static func rate(_ bytesPerSecond: Int64) -> String {
+    bytesPerSecond <= 0 ? "0 B/s" : bytes(bytesPerSecond) + "/s"
+  }
+
+  static func compactRate(_ bytesPerSecond: Int64) -> String {
+    guard bytesPerSecond > 0 else { return "" }
+    return ByteCountFormatter.string(fromByteCount: bytesPerSecond, countStyle: .file) + "/s"
+  }
+
+  static func percent(_ fraction: Double) -> String {
+    let clamped = min(max(fraction, 0), 1)
+    return String(format: "%.1f%%", clamped * 100)
+  }
+
+  static func eta(remaining: Int64, downRate: Int64) -> String? {
+    guard remaining > 0, downRate > 0 else { return nil }
+    let seconds = Double(remaining) / Double(downRate)
+    guard seconds.isFinite, seconds < 7 * 86400 else { return nil }
+    let rounded = Int(seconds.rounded(.up))
+    if rounded < 60 { return "残り \(rounded)秒" }
+    let minutes = rounded / 60
+    if minutes < 60 {
+      let sec = rounded % 60
+      return sec == 0 ? "残り \(minutes)分" : "残り \(minutes)分\(sec)秒"
+    }
+    let hours = minutes / 60
+    let min = minutes % 60
+    return min == 0 ? "残り \(hours)時間" : "残り \(hours)時間\(min)分"
+  }
+
+  static func fileSymbol(for path: String) -> String {
+    let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+    switch ext {
+    case "iso", "img", "dmg", "pkg": return "opticaldiscdrive"
+    case "zip", "tar", "gz", "xz", "bz2", "zst", "7z", "rar": return "doc.zipper"
+    case "mp4", "mkv", "mov", "avi", "webm": return "film"
+    case "mp3", "flac", "wav", "aac", "m4a", "ogg": return "music.note"
+    case "png", "jpg", "jpeg", "webp", "gif", "svg", "heic": return "photo"
+    case "pdf", "txt", "md", "rtf", "epub": return "doc.text"
+    case "sha256", "sha512", "asc", "sig", "gpg": return "checkmark.seal"
+    default: return "doc"
+    }
+  }
+}
+
+enum TransferFilter: String, CaseIterable, Identifiable {
+  case all = "すべて"
+  case active = "進行中"
+  case attention = "要確認"
+  case complete = "完了"
+
+  var id: Self { self }
+
+  func matches(_ job: TransferJob) -> Bool {
+    switch self {
+    case .all: return true
+    case .active:
+      return [.queued, .metadata, .downloading, .verifying, .cleanup, .checking, .seeding]
+        .contains(job.phase)
+    case .attention:
+      return [.configure, .paused, .failed].contains(job.phase)
+    case .complete:
+      return job.phase == .complete
+    }
+  }
+}
+
+enum InspectorTab: String, CaseIterable, Identifiable {
+  case overview = "概要"
+  case files = "ファイル"
+  case network = "通信"
+  case diagnostics = "診断"
+
+  var id: Self { self }
+
+  var symbol: String {
+    switch self {
+    case .overview: return "info.circle"
+    case .files: return "doc.on.doc"
+    case .network: return "network"
+    case .diagnostics: return "stethoscope"
+    }
+  }
+}
+
+enum UIFontScale {
+  static let storageKey = "suimyaku.fontScale"
+  static let min: Double = 1.0
+  static let max: Double = 1.5
+  static let step: Double = 0.1
+
+  static func clamp(_ value: Double) -> Double {
+    let clamped = Swift.min(Swift.max(value, min), max)
+    return (clamped * 10).rounded() / 10
+  }
+}
+
+enum UITextStyle {
+  case title2, title3, headline, body, callout, caption, caption2, mono, monoSmall
+
+  var baseSize: CGFloat {
+    switch self {
+    case .title2: return 17
+    case .title3: return 15
+    case .headline: return 13.5
+    case .body: return 13
+    case .callout: return 12
+    case .caption: return 11
+    case .caption2: return 10
+    case .mono: return 11.5
+    case .monoSmall: return 10.5
+    }
+  }
+
+  var defaultWeight: Font.Weight {
+    switch self {
+    case .title2, .title3, .headline: return .semibold
+    default: return .regular
+    }
+  }
+
+  var design: Font.Design {
+    switch self {
+    case .mono, .monoSmall: return .monospaced
+    default: return .default
+    }
+  }
+}
+
+private struct UIFontScaleKey: EnvironmentKey {
+  static let defaultValue: CGFloat = 1.0
+}
+
+extension EnvironmentValues {
+  var uiFontScale: CGFloat {
+    get { self[UIFontScaleKey.self] }
+    set { self[UIFontScaleKey.self] = CGFloat(UIFontScale.clamp(Double(newValue))) }
+  }
+}
+
+private struct ScaledFontModifier: ViewModifier {
+  @Environment(\.uiFontScale) private var scale
+  let base: CGFloat
+  let weight: Font.Weight
+  let design: Font.Design
+  let monospacedDigit: Bool
+
+  func body(content: Content) -> some View {
+    let font = Font.system(
+      size: (base * scale * 2).rounded() / 2,
+      weight: weight,
+      design: design
+    )
+    if monospacedDigit {
+      content.font(font.monospacedDigit())
+    } else {
+      content.font(font)
+    }
+  }
+}
+
+extension View {
+  func uiFont(
+    _ style: UITextStyle,
+    weight: Font.Weight? = nil,
+    design: Font.Design? = nil,
+    monospacedDigit: Bool = false
+  ) -> some View {
+    modifier(
+      ScaledFontModifier(
+        base: style.baseSize,
+        weight: weight ?? style.defaultWeight,
+        design: design ?? style.design,
+        monospacedDigit: monospacedDigit
+      )
+    )
+  }
+
+  func uiFont(
+    size: CGFloat,
+    weight: Font.Weight = .regular,
+    design: Font.Design = .default,
+    monospacedDigit: Bool = false
+  ) -> some View {
+    modifier(
+      ScaledFontModifier(
+        base: size,
+        weight: weight,
+        design: design,
+        monospacedDigit: monospacedDigit
+      )
+    )
+  }
+}
+
+@Observable @MainActor
+final class AppCommandsState {
+  var selectedJobID: UUID?
+  var showInspector = false
+  var inspectorTab: InspectorTab = .overview
+  var showTorrentPicker = false
+  var showMagnetSheet = false
+  var magnetInput = ""
+  var publicMagnet = false
+  var requestFocusSearchCount = 0
+  var requestDeleteCount = 0
+  var requestConfigureSelectedCount = 0
+  var requestBandwidthSelectedCount = 0
+  @ObservationIgnored var openMainWindow: (() -> Void)?
+
+  func openTorrentPicker() {
+    openMainWindow?()
+    showTorrentPicker = true
+  }
+
+  func openMagnetSheet(prefill: String? = nil) {
+    openMainWindow?()
+    magnetInput = prefill ?? ""
+    publicMagnet = false
+    showMagnetSheet = true
+  }
+
+  func toggleInspector() {
+    showInspector.toggle()
+  }
+
+  func openInspector(tab: InspectorTab) {
+    inspectorTab = tab
+    showInspector = true
+  }
+
+  func focusSearch() {
+    requestFocusSearchCount += 1
+  }
+
+  func requestDeleteSelected() {
+    guard selectedJobID != nil else { return }
+    requestDeleteCount += 1
+  }
+
+  func requestConfigureSelected() {
+    guard selectedJobID != nil else { return }
+    requestConfigureSelectedCount += 1
+  }
+
+  func requestBandwidthSelected() {
+    guard selectedJobID != nil else { return }
+    requestBandwidthSelectedCount += 1
+  }
+
+  func clipboardMagnet() -> String? {
+    guard let raw = NSPasteboard.general.string(forType: .string)?
+      .trimmingCharacters(in: .whitespacesAndNewlines),
+      raw.lowercased().hasPrefix("magnet:?")
+    else { return nil }
+    return raw
+  }
+}
+
+struct PhaseBadge: View {
+  let job: TransferJob
+  let metrics: TransferMetrics?
+
+  var body: some View {
+    let color = SuimyakuTheme.tint(for: job.phase)
+    let label = SuimyakuTheme.badgeLabel(for: job, metrics: metrics)
+    HStack(spacing: 4) {
+      Circle()
+        .fill(color)
+        .frame(width: 6, height: 6)
+      Text(label)
+        .uiFont(.caption2, weight: .medium, monospacedDigit: true)
+    }
+    .foregroundStyle(color)
+    .padding(.horizontal, 7)
+    .padding(.vertical, 2.5)
+    .background(color.opacity(0.12), in: Capsule())
+  }
+}
+
+struct SlimProgressBar: View {
+  let progress: Double
+  let color: Color
+  var indeterminate: Bool = false
+
+  var body: some View {
+    if indeterminate {
+      ProgressView()
+        .progressViewStyle(.linear)
+        .tint(color)
+        .scaleEffect(x: 1, y: 0.7, anchor: .center)
+        .frame(height: 5)
+    } else {
+      GeometryReader { proxy in
+        let clamped = min(max(progress, 0), 1)
+        ZStack(alignment: .leading) {
+          Capsule()
+            .fill(Color.primary.opacity(0.09))
+          Capsule()
+            .fill(color)
+            .frame(width: clamped > 0 ? max(5, proxy.size.width * clamped) : 0)
+            .animation(.easeOut(duration: 0.2), value: clamped)
+        }
+      }
+      .frame(height: 5)
+    }
+  }
+}
+
+struct CopyFeedbackButton: View {
+  let title: String
+  let value: String
+  var compact: Bool = false
+  @State private var copied = false
+
+  var body: some View {
+    Button {
+      NSPasteboard.general.clearContents()
+      NSPasteboard.general.setString(value, forType: .string)
+      copied = true
+      Task {
+        try? await Task.sleep(for: .seconds(1.4))
+        copied = false
+      }
+    } label: {
+      Label(
+        copied ? "コピー済" : title,
+        systemImage: copied ? "checkmark" : "doc.on.doc"
+      )
+      .uiFont(compact ? .caption : .callout)
+      .foregroundStyle(copied ? Color.green : Color.accentColor)
+    }
+    .buttonStyle(.borderless)
+  }
+}
+
+struct SecurityPipelineView: View {
+  let job: TransferJob
+
+  private struct Stage: Identifiable {
+    let id: Int
+    let title: String
+    let symbol: String
+  }
+
+  private let stages: [Stage] = [
+    Stage(id: 0, title: "Staging受信", symbol: "tray.and.arrow.down"),
+    Stage(id: 1, title: "独立検証", symbol: "checkmark.shield"),
+    Stage(id: 2, title: "検疫保存", symbol: "externaldrive.badge.checkmark"),
+    Stage(id: 3, title: "原本整理", symbol: "sparkles"),
+  ]
+
+  private var activeIndex: Int? {
+    if job.stagingCleared == true { return 4 }
+    switch job.phase {
+    case .complete: return 4
+    case .cleanup: return 3
+    case .verifying: return job.published ? 2 : 1
+    case .seeding: return 2
+    case .metadata, .configure: return nil
+    case .downloading, .queued, .paused, .checking, .failed:
+      if job.published { return 2 }
+      if job.readyToExport == true { return 1 }
+      return job.magnet == nil ? 0 : nil
+    }
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(alignment: .top, spacing: 0) {
+        ForEach(stages) { stage in
+          let done = activeIndex.map { stage.id < $0 } ?? false
+          let current = stage.id == activeIndex && job.phase != .queued && job.phase != .paused
+          let failedHere = current && job.phase == .failed
+          let color: Color =
+            failedHere
+            ? .red
+            : (done ? .green : (current ? SuimyakuTheme.stream : .secondary.opacity(0.45)))
+
+          VStack(spacing: 4) {
+            ZStack {
+              Circle()
+                .fill(color.opacity(done || current ? 0.16 : 0.08))
+                .frame(width: 24, height: 24)
+              Image(
+                systemName: done
+                  ? "checkmark" : (failedHere ? "exclamationmark" : stage.symbol)
+              )
+              .font(.system(size: 10, weight: .semibold))
+              .foregroundStyle(color)
+            }
+            Text(stage.title)
+              .uiFont(size: 9.5, weight: current ? .semibold : .regular)
+              .foregroundStyle(done || current ? .primary : .secondary)
+              .multilineTextAlignment(.center)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+          .frame(maxWidth: .infinity)
+
+          if stage.id < stages.count - 1 {
+            Rectangle()
+              .fill(done ? Color.green.opacity(0.55) : Color.secondary.opacity(0.2))
+              .frame(height: 1.5)
+              .frame(maxWidth: 16)
+              .padding(.top, 11)
+          }
+        }
+      }
+    }
+    .padding(.vertical, 4)
+  }
+}
+
+@MainActor private var cachedAppIcon: NSImage?
+@MainActor private var cachedAppIconLoaded = false
+
+@MainActor func appIconImage() -> NSImage? {
+  if !cachedAppIconLoaded {
+    cachedAppIconLoaded = true
+    if let url = Bundle.main.url(forResource: "Suimyaku", withExtension: "icns"),
+      let img = NSImage(contentsOf: url)
+    {
+      cachedAppIcon = img
+    }
+  }
+  return cachedAppIcon ?? NSApp.applicationIconImage
+}

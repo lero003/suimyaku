@@ -1,0 +1,424 @@
+import AppKit
+import SwiftUI
+
+struct TransferInspectorView: View {
+  let queue: TransferQueue
+  let job: TransferJob?
+  let metadata: TorrentMetadata?
+  let metadataError: String?
+  @Binding var tab: InspectorTab
+  @Binding var comparingHash: String
+  let onConfigure: (TransferJob) -> Void
+  let onOpenBandwidth: (TransferJob) -> Void
+
+  @Environment(\.uiFontScale) private var fontScale
+
+  private var minCol: CGFloat { (270 * (1 + (fontScale - 1) * 0.45)).rounded() }
+  private var idealCol: CGFloat { (315 * (1 + (fontScale - 1) * 0.5)).rounded() }
+  private var maxCol: CGFloat { (440 * (1 + (fontScale - 1) * 0.5)).rounded() }
+
+  var body: some View {
+    if let job {
+      VStack(spacing: 0) {
+        header(for: job)
+        Divider()
+        tabBar(for: job)
+        Divider()
+        ScrollView {
+          VStack(alignment: .leading, spacing: 14) {
+            switch tab {
+            case .overview: overviewTab(for: job)
+            case .files: filesTab(for: job)
+            case .network: networkTab(for: job)
+            case .diagnostics: diagnosticsTab(for: job)
+            }
+          }
+          .padding(14)
+        }
+      }
+      .inspectorColumnWidth(min: minCol, ideal: idealCol, max: maxCol)
+    } else {
+      ContentUnavailableView {
+        Label("転送を選択", systemImage: "sidebar.right")
+      } description: {
+        Text("一覧からジョブを選ぶと、検証フェーズ・InfoHash・ファイル・通信状況を確認できます。")
+      }
+      .inspectorColumnWidth(min: minCol, ideal: idealCol, max: maxCol)
+    }
+  }
+
+  private func header(for job: TransferJob) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text(job.title)
+        .uiFont(.headline)
+        .lineLimit(2)
+        .textSelection(.enabled)
+      HStack(spacing: 6) {
+        PhaseBadge(job: job, metrics: queue.metrics[job.id])
+        if let m = metadata, m.hash == job.hash {
+          Text(m.isPrivate ? "Private" : "Public")
+            .uiFont(.caption2, weight: .medium)
+            .foregroundStyle(m.isPrivate ? Color.purple : Color.secondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+              (m.isPrivate ? Color.purple : Color.secondary).opacity(0.12), in: Capsule())
+        }
+        Spacer()
+        if job.bookmark != nil {
+          Button {
+            queue.revealInFinder(job.id)
+          } label: {
+            Label("Finder", systemImage: "folder")
+              .uiFont(.caption)
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.small)
+          .help("保存先をFinderで表示")
+        }
+      }
+    }
+    .padding(14)
+  }
+
+  private func tabBar(for job: TransferJob) -> some View {
+    let diagCount = job.diagnostics?.count ?? 0
+    return Picker("詳細タブ", selection: $tab) {
+      ForEach(InspectorTab.allCases) { item in
+        if item == .diagnostics && diagCount > 0 {
+          Text("\(item.rawValue) (\(diagCount))").tag(item)
+        } else {
+          Text(item.rawValue).tag(item)
+        }
+      }
+    }
+    .labelsHidden()
+    .pickerStyle(.segmented)
+    .padding(.horizontal, 12)
+    .padding(.vertical, 8)
+  }
+
+  @ViewBuilder
+  private func overviewTab(for job: TransferJob) -> some View {
+    InspectorCard(title: "保護・保存フェーズ") {
+      SecurityPipelineView(job: job)
+      if job.published {
+        Divider()
+        HStack(alignment: .top, spacing: 6) {
+          Image(systemName: "checkmark.seal.fill")
+            .foregroundStyle(.green)
+            .font(.caption)
+            .padding(.top, 1)
+          Text("保存時にTorrentのハッシュと一致。配布元の署名・無害性は未確認です。")
+            .uiFont(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+    }
+
+    InspectorCard(title: "転送サマリー") {
+      infoRow("完了 / 選択容量", "\(UIFormat.bytes(job.completed)) / \(UIFormat.bytes(job.total))")
+      infoRow("受信合計", UIFormat.bytes(job.downloaded))
+      infoRow("送信合計", UIFormat.bytes(job.uploaded))
+      infoRow("保存先", job.destinationName ?? "未選択")
+      if !job.published {
+        let down = job.downLimit == 0 ? "全体設定" : "\(job.downLimit) KiB/s"
+        let up = job.upLimit == 0 ? "全体設定" : "\(job.upLimit) KiB/s"
+        HStack {
+          Text("帯域上限")
+            .uiFont(.caption)
+            .foregroundStyle(.secondary)
+          Spacer()
+          Text("↓ \(down) · ↑ \(up)")
+            .uiFont(.caption, monospacedDigit: true)
+          Button("変更") { onOpenBandwidth(job) }
+            .buttonStyle(.borderless)
+            .uiFont(.caption)
+        }
+      }
+      if job.phase == .configure || (job.phase == .failed && job.magnet == nil && !job.published) {
+        Divider()
+        Button {
+          onConfigure(job)
+        } label: {
+          Label("ファイルと保存先を選ぶ…", systemImage: "folder.badge.gearshape")
+            .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(SuimyakuTheme.stream)
+        .controlSize(.small)
+      }
+    }
+
+    InspectorCard(title: "InfoHash 照合") {
+      VStack(alignment: .leading, spacing: 6) {
+        HStack {
+          Text("v1 InfoHash")
+            .uiFont(.caption2, weight: .semibold)
+            .foregroundStyle(.secondary)
+          Spacer()
+          CopyFeedbackButton(title: "コピー", value: job.hash, compact: true)
+        }
+        Text(job.hash)
+          .uiFont(.mono)
+          .textSelection(.enabled)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(6)
+          .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+
+        if let m = metadata, m.hash == job.hash, let v2 = m.v2Hash {
+          HStack {
+            Text("v2 InfoHash")
+              .uiFont(.caption2, weight: .semibold)
+              .foregroundStyle(.secondary)
+            Spacer()
+            CopyFeedbackButton(title: "コピー", value: v2, compact: true)
+          }
+          .padding(.top, 4)
+          Text(v2)
+            .uiFont(.mono)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(6)
+            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+        }
+
+        Divider().padding(.vertical, 2)
+
+        TextField("配布元のInfoHashを貼り付けて照合", text: $comparingHash)
+          .textFieldStyle(.roundedBorder)
+          .uiFont(.mono)
+        let trimmed = comparingHash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !trimmed.isEmpty {
+          let v1Match = trimmed == job.hash
+          let v2Match = metadata?.hash == job.hash && metadata?.v2Hash == trimmed
+          HStack(spacing: 5) {
+            Image(systemName: (v1Match || v2Match) ? "checkmark.circle.fill" : "xmark.circle.fill")
+            Text(v1Match ? "v1 InfoHash と一致" : (v2Match ? "v2 InfoHash と一致" : "一致しません"))
+          }
+          .uiFont(.caption, weight: .medium)
+          .foregroundStyle((v1Match || v2Match) ? Color.green : Color.red)
+        }
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func filesTab(for job: TransferJob) -> some View {
+    if let m = metadata, m.hash == job.hash {
+      let realFiles = m.files.filter { !$0.padding }
+      let selectedFiles = realFiles.filter { job.selected.contains($0.id) }
+      InspectorCard(title: "選択ファイル (\(selectedFiles.count) / \(realFiles.count))") {
+        ForEach(realFiles) { file in
+          let chosen = job.selected.contains(file.id)
+          HStack(spacing: 8) {
+            Image(systemName: chosen ? "checkmark.circle.fill" : "circle")
+              .uiFont(.caption)
+              .foregroundStyle(chosen ? SuimyakuTheme.stream : .secondary.opacity(0.45))
+            Image(systemName: UIFormat.fileSymbol(for: file.path))
+              .uiFont(.caption)
+              .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 1) {
+              Text(file.components.last ?? file.path)
+                .uiFont(.caption, weight: chosen ? .medium : .regular)
+                .lineLimit(1)
+                .truncationMode(.middle)
+              if file.components.count > 1 {
+                Text(file.components.dropLast().joined(separator: "/"))
+                  .uiFont(.caption2)
+                  .foregroundStyle(.tertiary)
+                  .lineLimit(1)
+                  .truncationMode(.head)
+              }
+            }
+            Spacer(minLength: 4)
+            Text(UIFormat.bytes(file.length))
+              .uiFont(.caption2, monospacedDigit: true)
+              .foregroundStyle(.secondary)
+          }
+          .opacity(chosen ? 1 : 0.5)
+          if file.id != realFiles.last?.id {
+            Divider()
+          }
+        }
+      }
+    } else if job.magnet != nil {
+      InspectorCard(title: "ファイル一覧") {
+        Text("Magnetからメタデータを取得すると、ここにファイル一覧が表示されます。")
+          .uiFont(.caption)
+          .foregroundStyle(.secondary)
+      }
+    } else if let metadataError {
+      InspectorCard(title: "ファイル一覧を読み込めません") {
+        Text(metadataError)
+          .uiFont(.caption)
+          .foregroundStyle(.secondary)
+      }
+    } else {
+      ProgressView("メタデータを読み込み中…")
+        .frame(maxWidth: .infinity)
+        .padding(.top, 24)
+    }
+  }
+
+  @ViewBuilder
+  private func networkTab(for job: TransferJob) -> some View {
+    let m = queue.metrics[job.id]
+    InspectorCard(title: "通信保護ポリシー") {
+      policyChip("通常接続（外向きIP公開）", symbol: "network")
+      policyChip("UPnP / NAT-PMP / LPD 無効", symbol: "shield.lefthalf.filled")
+      policyChip("Webseed / WebTorrent 無効 · SSRF遮断", symbol: "lock.shield")
+      if let meta = metadata, meta.hash == job.hash, meta.isPrivate {
+        policyChip("Private厳格モード（指定トラッカーのみ）", symbol: "hand.raised.fill")
+      }
+    }
+
+    InspectorCard(title: "接続ピア (\(m?.peers ?? 0))") {
+      let addresses = m?.peerAddresses ?? []
+      if addresses.isEmpty {
+        Text(queue.isRunning(job.id) ? "接続中のピアはありません。" : "転送停止中")
+          .uiFont(.caption)
+          .foregroundStyle(.secondary)
+      } else {
+        ForEach(addresses, id: \.self) { addr in
+          Text(addr)
+            .uiFont(.mono)
+            .textSelection(.enabled)
+        }
+      }
+    }
+
+    InspectorCard(title: "トラッカー（ホスト名のみ表示）") {
+      if let active = m?.trackerHost, !active.isEmpty {
+        HStack {
+          Image(systemName: "dot.radiowaves.left.and.right")
+            .foregroundStyle(SuimyakuTheme.stream)
+            .uiFont(.caption)
+          Text(active)
+            .uiFont(.caption, weight: .medium)
+          Spacer()
+          Text("使用中")
+            .uiFont(.caption2)
+            .foregroundStyle(SuimyakuTheme.stream)
+        }
+        Divider()
+      }
+      if let meta = metadata, meta.hash == job.hash {
+        let hosts = Array(
+          Set(meta.trackers.flatMap { $0 }.compactMap { URL(string: $0)?.host })
+        ).sorted().prefix(32)
+        if hosts.isEmpty {
+          Text("指定トラッカーはありません。")
+            .uiFont(.caption)
+            .foregroundStyle(.secondary)
+        } else {
+          ForEach(Array(hosts), id: \.self) { host in
+            Text(host)
+              .uiFont(.mono)
+              .foregroundStyle(.secondary)
+              .lineLimit(1)
+              .truncationMode(.middle)
+          }
+        }
+      } else {
+        Text("メタデータ読み込み後に表示されます。")
+          .uiFont(.caption)
+          .foregroundStyle(.secondary)
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func diagnosticsTab(for job: TransferJob) -> some View {
+    let history = job.diagnostics ?? []
+    InspectorCard(title: "診断履歴（マスク済 · 直近16件）") {
+      if history.isEmpty {
+        HStack(spacing: 6) {
+          Image(systemName: "checkmark.circle")
+            .foregroundStyle(.green)
+          Text("記録されたエラー履歴はありません。")
+            .uiFont(.caption)
+            .foregroundStyle(.secondary)
+        }
+      } else {
+        HStack {
+          Text("\(history.count)件の記録")
+            .uiFont(.caption)
+            .foregroundStyle(.secondary)
+          Spacer()
+          CopyFeedbackButton(
+            title: "すべてコピー",
+            value: history.joined(separator: "\n"),
+            compact: true
+          )
+        }
+        Divider()
+        ForEach(Array(history.reversed().enumerated()), id: \.offset) { _, entry in
+          Text(entry)
+            .uiFont(.monoSmall)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(6)
+            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 6))
+        }
+      }
+      Text("パス・トラッカーのクエリ・ピアIPは記録されません。")
+        .uiFont(.caption2)
+        .foregroundStyle(.tertiary)
+        .padding(.top, 2)
+    }
+  }
+
+  private func infoRow(_ label: String, _ value: String) -> some View {
+    HStack(alignment: .firstTextBaseline) {
+      Text(label)
+        .uiFont(.caption)
+        .foregroundStyle(.secondary)
+      Spacer(minLength: 8)
+      Text(value)
+        .uiFont(.caption, monospacedDigit: true)
+        .multilineTextAlignment(.trailing)
+        .lineLimit(1)
+        .truncationMode(.middle)
+    }
+  }
+
+  private func policyChip(_ text: String, symbol: String) -> some View {
+    HStack(spacing: 6) {
+      Image(systemName: symbol)
+        .uiFont(.caption)
+        .foregroundStyle(SuimyakuTheme.stream)
+        .frame(width: 14)
+      Text(text)
+        .uiFont(.caption)
+        .foregroundStyle(.secondary)
+    }
+  }
+}
+
+private struct InspectorCard<Content: View>: View {
+  let title: String
+  @ViewBuilder let content: Content
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text(title)
+        .uiFont(.caption, weight: .semibold)
+        .foregroundStyle(.secondary)
+      VStack(alignment: .leading, spacing: 7) {
+        content
+      }
+      .padding(10)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(
+        Color(nsColor: .controlBackgroundColor),
+        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+      )
+      .overlay(
+        RoundedRectangle(cornerRadius: 8, style: .continuous)
+          .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
+      )
+    }
+  }
+}

@@ -330,6 +330,34 @@ import Foundation
       "OK: signed v1/hybrid, pause/restart, rehash, collision/retry, quarantine, automatic Staging cleanup and saved-file checks"
     )
   }
+  @MainActor static func checkBulkQueueControls() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let queue = TransferQueue(root: root)
+    queue.load()
+    var settings = QueueSettings()
+    settings.concurrency = 1
+    settings.discovery = false
+    queue.applySettings(settings)
+
+    let active = try queue.importMagnet("magnet:?xt=urn:btih:" + String(repeating: "a", count: 40))
+    let waiting = try queue.importMagnet("magnet:?xt=urn:btih:" + String(repeating: "b", count: 40))
+    try require(queue.isRunning(active) && !queue.isRunning(waiting), "one active transfer slot")
+    queue.pauseAll()
+    try require(queue.jobs.allSatisfy { $0.phase == .paused }, "pause queued and active transfers")
+    try require(queue.canResumeAny, "resume while the previous worker is stopping")
+    queue.resumeAll()
+    try require(queue.jobs.allSatisfy { $0.phase == .queued }, "resume skipped the stopping worker")
+    try require(queue.activeWorkerCount == 1, "duplicate worker before teardown")
+    // Cancel before yielding so this test uses no tracker, staging, or worker process.
+    queue.pauseAll()
+    try await wait(queue, id: active) { _ in !queue.hasWorkers }
+
+    try require(
+      QueueSettings.maxFixedBasePort(for: 3) == 65533 && QueueSettings.maxFixedBasePort(for: 8) == 65528,
+      "fixed port range must preserve three-slot settings and fit eight slots")
+  }
+
   @MainActor static func checkWorkerStartup() async throws {
     // Endpoint setup errors must be returned before launching a child that
     // cannot receive a shutdown request.
@@ -402,6 +430,7 @@ import Foundation
         return
       }
       try require(args.count == 1, "unexpected test arguments")
+      try await checkBulkQueueControls()
       try await checkWorkerStartup()
       try await checkSocketCancellation()
       try await run()

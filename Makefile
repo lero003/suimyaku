@@ -6,23 +6,31 @@ BUILD_DIR := .build/probe
 GO_TAGS += suimyaku_probe
 SWIFT_FLAGS := -D SUIMYAKU_PROBE
 endif
+ifeq ($(PROFILE),release)
+BUILD_DIR := .build/release-build
+SWIFT_FLAGS := -O
+endif
 APP := $(BUILD_DIR)/Suimyaku.app
 CONTENTS := $(APP)/Contents
 HELPER := $(CONTENTS)/Helpers/SuimyakuWorker.app
 LAUNCHER := $(HELPER)/Contents/MacOS/WorkerLauncher
 WORKER := $(HELPER)/Contents/Helpers/suimyaku-worker
 MAIN := $(CONTENTS)/MacOS/Suimyaku
+ICON := .build/Suimyaku.icns
 SWIFT := $(wildcard app/Sources/*.swift)
 SWIFT_HEADER := app/Config/Filesystem.h
 GO_SRC := $(filter-out %_test.go,$(wildcard worker/cmd/suimyaku-worker/*.go))
 export CGO_ENABLED := 0
-.PHONY: build test smoke check run
+.PHONY: build test smoke check run check-deps update-deps
 build: $(BUILD_DIR)/signed
 
-$(BUILD_DIR)/signed: Makefile $(MAIN) $(WORKER) $(LAUNCHER) app/Config/Inherit.entitlements app/Config/Main.entitlements app/Config/Worker.entitlements app/Config/WorkerInfo.plist app/Info.plist
+$(BUILD_DIR)/signed: Makefile scripts/embed-build-info.py $(MAIN) $(WORKER) $(LAUNCHER) $(ICON) app/Config/Inherit.entitlements app/Config/Main.entitlements app/Config/Worker.entitlements app/Config/WorkerInfo.plist app/Info.plist
 	rm -f "$(CONTENTS)/Helpers/suimyaku-worker" "$(HELPER)/Contents/MacOS/suimyaku-worker"
+	mkdir -p "$(CONTENTS)/Resources"
+	cp "$(ICON)" "$(CONTENTS)/Resources/Suimyaku.icns"
 	cp app/Config/WorkerInfo.plist "$(HELPER)/Contents/Info.plist"
 	cp app/Info.plist "$(CONTENTS)/Info.plist"
+	python3 scripts/embed-build-info.py "$(GO)" "$(WORKER)" "$(CONTENTS)/Info.plist"
 ifeq ($(PROFILE),probe)
 	plutil -replace CFBundleIdentifier -string dev.suimyaku.probe "$(CONTENTS)/Info.plist"
 	plutil -replace CFBundleIdentifier -string dev.suimyaku.probe.worker "$(HELPER)/Contents/Info.plist"
@@ -33,7 +41,26 @@ endif
 	codesign --force --sign - --options runtime --entitlements app/Config/Worker.entitlements "$(HELPER)"
 	codesign --force --sign - --options runtime --entitlements app/Config/Main.entitlements "$(APP)"
 	codesign --verify --deep --strict "$(APP)"
+	touch "$(APP)"
+ifeq ($(PROFILE),)
+	-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$(APP)" >/dev/null 2>&1
+endif
 	touch $@
+
+$(ICON): assets/suimyaku_logo_kari.png
+	mkdir -p .build/Suimyaku.iconset
+	sips -z 16 16     "$<" --out .build/Suimyaku.iconset/icon_16x16.png >/dev/null
+	sips -z 32 32     "$<" --out .build/Suimyaku.iconset/icon_16x16@2x.png >/dev/null
+	sips -z 32 32     "$<" --out .build/Suimyaku.iconset/icon_32x32.png >/dev/null
+	sips -z 64 64     "$<" --out .build/Suimyaku.iconset/icon_32x32@2x.png >/dev/null
+	sips -z 128 128   "$<" --out .build/Suimyaku.iconset/icon_128x128.png >/dev/null
+	sips -z 256 256   "$<" --out .build/Suimyaku.iconset/icon_128x128@2x.png >/dev/null
+	sips -z 256 256   "$<" --out .build/Suimyaku.iconset/icon_256x256.png >/dev/null
+	sips -z 512 512   "$<" --out .build/Suimyaku.iconset/icon_256x256@2x.png >/dev/null
+	sips -z 512 512   "$<" --out .build/Suimyaku.iconset/icon_512x512.png >/dev/null
+	sips -z 1024 1024 "$<" --out .build/Suimyaku.iconset/icon_512x512@2x.png >/dev/null
+	iconutil -c icns .build/Suimyaku.iconset -o "$@"
+	rm -rf .build/Suimyaku.iconset
 
 $(WORKER): $(GO_SRC) worker/go.mod worker/go.sum
 	mkdir -p "$(@D)"
@@ -61,10 +88,20 @@ check: test smoke transfer-checks
 run: build
 	open "$(APP)"
 
+.PHONY: release
+release:
+	GO="$(GO)" bash scripts/package-release.sh
+
+check-deps:
+	GO="$(GO)" scripts/update-deps.sh --check
+
+update-deps:
+	GO="$(GO)" scripts/update-deps.sh
+
 CHECK_APP := .build/TransferChecks.app
 CHECK_BIN := $(CHECK_APP)/Contents/MacOS/TransferChecks
 CHECK_TESTS := $(wildcard tests/*.swift)
-CHECK_SRC := $(filter-out app/Sources/SuimyakuApp.swift app/Sources/TransfersView.swift,$(SWIFT))
+CHECK_SRC := $(filter-out app/Sources/SuimyakuApp.swift app/Sources/TransfersView.swift app/Sources/UI%.swift,$(SWIFT))
 .PHONY: transfer-checks
 transfer-checks: $(CHECK_BIN)
 	"$(CHECK_BIN)"

@@ -39,17 +39,202 @@ enum EntryPoint {
 
 @MainActor private final class AppDelegate: NSObject, NSApplicationDelegate {
   let queue = TransferQueue()
-  func applicationDidFinishLaunching(_ notification: Notification) { queue.load() }
+  let commands = AppCommandsState()
+  func applicationWillFinishLaunching(_ notification: Notification) {
+    if let icon = appIconImage() { NSApp.applicationIconImage = icon }
+  }
+  func applicationDidFinishLaunching(_ notification: Notification) {
+    if let icon = appIconImage() { NSApp.applicationIconImage = icon }
+    queue.load()
+  }
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+    false
+  }
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+    if !flag {
+      commands.openMainWindow?()
+    }
+    return true
+  }
   func applicationWillTerminate(_ notification: Notification) { queue.checkpoint() }
 }
 
 private struct SuimyakuApp: App {
   @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+  @AppStorage("suimyaku.showMenuBar") private var showMenuBar = true
+  @AppStorage(UIFontScale.storageKey) private var fontScale = 1.0
+
+  private var clampedFontScale: CGFloat {
+    CGFloat(UIFontScale.clamp(fontScale))
+  }
+
   var body: some Scene {
     Window("Suimyaku", id: "main") {
-      TransfersView(queue: delegate.queue)
+      TransfersView(queue: delegate.queue, commands: delegate.commands)
+        .environment(\.uiFontScale, clampedFontScale)
     }
-    .defaultSize(width: 820, height: 480)
-    Settings { QueuePreferences(queue: delegate.queue) }
+    .defaultSize(width: 960, height: 580)
+    .windowToolbarStyle(.unified)
+    .windowResizability(.contentMinSize)
+    .commands {
+      SuimyakuCommands(queue: delegate.queue, commands: delegate.commands, fontScale: $fontScale)
+    }
+
+    Settings {
+      QueuePreferencesView(queue: delegate.queue)
+        .environment(\.uiFontScale, clampedFontScale)
+    }
+
+    MenuBarExtra(
+      isInserted: Binding(
+        get: { showMenuBar },
+        set: { newValue in
+          guard showMenuBar != newValue else { return }
+          showMenuBar = newValue
+        }
+      )
+    ) {
+      MenuBarPopoverView(queue: delegate.queue, commands: delegate.commands)
+        .environment(\.uiFontScale, clampedFontScale)
+    } label: {
+      MenuBarLabelView(queue: delegate.queue, commands: delegate.commands)
+    }
+    .menuBarExtraStyle(.window)
+  }
+}
+
+private struct SuimyakuCommands: Commands {
+  let queue: TransferQueue
+  let commands: AppCommandsState
+  @Binding var fontScale: Double
+
+  private var selectedJob: TransferJob? {
+    queue.job(commands.selectedJobID)
+  }
+
+  var body: some Commands {
+    CommandGroup(replacing: .newItem) {
+      Button("Torrentファイルを開く…") {
+        commands.openTorrentPicker()
+      }
+      .keyboardShortcut("o", modifiers: .command)
+
+      Button("Magnetリンクを追加…") {
+        commands.openMagnetSheet()
+      }
+      .keyboardShortcut("u", modifiers: .command)
+
+      Button("クリップボードからMagnetを追加") {
+        commands.openMagnetSheet(prefill: commands.clipboardMagnet())
+      }
+      .keyboardShortcut("v", modifiers: [.command, .shift])
+    }
+
+    CommandMenu("転送") {
+      Button("開始・再開") {
+        guard let job = selectedJob else { return }
+        if job.phase == .configure {
+          commands.requestConfigureSelected()
+        } else {
+          queue.start(job.id)
+        }
+      }
+      .keyboardShortcut("r", modifiers: .command)
+      .disabled(selectedJob?.canStart != true || selectedJob.map { queue.isRunning($0.id) } == true)
+
+      Button("一時停止") {
+        if let id = selectedJob?.id { queue.pause(id) }
+      }
+      .keyboardShortcut(".", modifiers: .command)
+      .disabled(selectedJob?.canPause != true)
+
+      Divider()
+
+      Button("ファイルと保存先を選ぶ…") {
+        commands.requestConfigureSelected()
+      }
+      .disabled(
+        selectedJob == nil || selectedJob?.magnet != nil || selectedJob?.published == true
+          || selectedJob.map { queue.isRunning($0.id) } == true
+      )
+
+      Button("帯域上限を設定…") {
+        commands.requestBandwidthSelected()
+      }
+      .disabled(selectedJob == nil || selectedJob?.published == true)
+
+      Button("Finderで表示") {
+        if let id = selectedJob?.id { queue.revealInFinder(id) }
+      }
+      .keyboardShortcut("r", modifiers: [.command, .shift])
+      .disabled(selectedJob?.bookmark == nil)
+
+      Button("再ハッシュ") {
+        if let id = selectedJob?.id { queue.rehash(id) }
+      }
+      .keyboardShortcut("r", modifiers: [.command, .option])
+      .disabled(
+        selectedJob == nil || selectedJob?.bookmark == nil
+          || selectedJob.map { queue.isRunning($0.id) } == true
+      )
+
+      Button("優先する") {
+        if let id = selectedJob?.id { queue.prioritize(id) }
+      }
+      .keyboardShortcut(.upArrow, modifiers: .command)
+      .disabled(selectedJob == nil)
+
+      Divider()
+
+      Button("すべて一時停止") {
+        queue.pauseAll()
+      }
+      .disabled(!queue.canPauseAny)
+
+      Button("すべて再開") {
+        queue.resumeAll()
+      }
+      .disabled(!queue.canResumeAny)
+
+      Divider()
+
+      Button("削除…") {
+        commands.requestDeleteSelected()
+      }
+      .keyboardShortcut(.delete, modifiers: .command)
+      .disabled(selectedJob == nil || selectedJob.map { queue.isRunning($0.id) } == true)
+    }
+
+    CommandGroup(after: .sidebar) {
+      Button(commands.showInspector ? "詳細を隠す" : "詳細を表示") {
+        commands.toggleInspector()
+      }
+      .keyboardShortcut("i", modifiers: .command)
+
+      Button("転送を検索") {
+        commands.focusSearch()
+      }
+      .keyboardShortcut("f", modifiers: .command)
+
+      Divider()
+
+      Button("文字を大きく") {
+        fontScale = UIFontScale.clamp(fontScale + UIFontScale.step)
+      }
+      .keyboardShortcut("+", modifiers: .command)
+      .disabled(UIFontScale.clamp(fontScale) >= UIFontScale.max)
+
+      Button("文字を小さく") {
+        fontScale = UIFontScale.clamp(fontScale - UIFontScale.step)
+      }
+      .keyboardShortcut("-", modifiers: .command)
+      .disabled(UIFontScale.clamp(fontScale) <= UIFontScale.min)
+
+      Button("文字サイズを標準に戻す") {
+        fontScale = 1.0
+      }
+      .keyboardShortcut("0", modifiers: .command)
+      .disabled(UIFontScale.clamp(fontScale) == 1.0)
+    }
   }
 }

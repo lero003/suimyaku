@@ -19,6 +19,8 @@
 	</array>
 	<key>CFBundleExecutable</key>
 	<string>Suimyaku</string>
+	<key>CFBundleIconFile</key>
+	<string>Suimyaku</string>
 	<key>CFBundleIdentifier</key>
 	<string>dev.suimyaku.app</string>
 	<key>CFBundleName</key>
