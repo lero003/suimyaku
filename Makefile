@@ -68,13 +68,13 @@ $(WORKER): $(GO_SRC) worker/go.mod worker/go.sum
 	mkdir -p "$(@D)"
 	cd worker && "$(GO)" build -trimpath -tags "$(GO_TAGS)" -o "$(abspath $@)" ./cmd/suimyaku-worker
 
-$(LAUNCHER): worker/launcher/main.swift
+$(LAUNCHER): worker/launcher/main.swift Makefile
 	mkdir -p "$(@D)"
-	xcrun swiftc -target $$(uname -m)-apple-macos14.0 "$<" -o "$@"
+	xcrun swiftc -target $$(uname -m)-apple-macos26.0 "$<" -o "$@"
 
 $(MAIN): Makefile $(SWIFT_HEADER) $(SWIFT)
 	mkdir -p "$(@D)"
-	xcrun swiftc -swift-version 6 -import-objc-header "$(SWIFT_HEADER)" -target $$(uname -m)-apple-macos14.0 $(SWIFT_FLAGS) -parse-as-library $(SWIFT) -o "$@"
+	xcrun swiftc -swift-version 6 -import-objc-header "$(SWIFT_HEADER)" -target $$(uname -m)-apple-macos26.0 $(SWIFT_FLAGS) -parse-as-library $(SWIFT) -o "$@"
 
 test:
 	cd worker && "$(GO)" test -tags nowebtorrent ./...
@@ -119,7 +119,7 @@ $(CHECK_BIN): Makefile $(SWIFT_HEADER) .build/signed $(CHECK_TESTS) $(CHECK_SRC)
 	plutil -remove CFBundleURLTypes "$(CHECK_APP)/Contents/Info.plist"
 	plutil -remove CFBundleDocumentTypes "$(CHECK_APP)/Contents/Info.plist"
 	# Exercise worker teardown with the same optimization as the distributed app.
-	xcrun swiftc -O -swift-version 6 -import-objc-header "$(SWIFT_HEADER)" -target $$(uname -m)-apple-macos14.0 -parse-as-library $(CHECK_SRC) $(CHECK_TESTS) -o "$@"
+	xcrun swiftc -O -swift-version 6 -import-objc-header "$(SWIFT_HEADER)" -target $$(uname -m)-apple-macos26.0 -parse-as-library $(CHECK_SRC) $(CHECK_TESTS) -o "$@"
 	codesign --force --sign - --options runtime --entitlements app/Config/DebugMain.entitlements "$(CHECK_APP)"
 
 .PHONY: volume-checks
@@ -147,8 +147,8 @@ fd-checks:
 	sed 's/SuimyakuStaging/SuimyakuFDChecks/g' app/Config/DebugMain.entitlements > "$(FD_DIR)/Main.entitlements"
 	sed 's/SuimyakuStaging/SuimyakuFDChecks/g' app/Config/DebugWorker.entitlements > "$(FD_DIR)/Worker.entitlements"
 	/usr/libexec/PlistBuddy -c 'Delete :com.apple.security.network.client' -c 'Delete :com.apple.security.network.server' "$(FD_DIR)/Worker.entitlements"
-	xcrun swiftc -swift-version 6 -D FD_CHECKS -import-objc-header "$(SWIFT_HEADER)" -target $$(uname -m)-apple-macos14.0 -parse-as-library $(CHECK_SRC) $(CHECK_TESTS) -o "$(FD_APP)/Contents/MacOS/TransferChecks"
-	xcrun swiftc -target $$(uname -m)-apple-macos14.0 worker/launcher/main.swift -o "$(FD_HELPER)/Contents/MacOS/WorkerLauncher"
+	xcrun swiftc -swift-version 6 -D FD_CHECKS -import-objc-header "$(SWIFT_HEADER)" -target $$(uname -m)-apple-macos26.0 -parse-as-library $(CHECK_SRC) $(CHECK_TESTS) -o "$(FD_APP)/Contents/MacOS/TransferChecks"
+	xcrun swiftc -target $$(uname -m)-apple-macos26.0 worker/launcher/main.swift -o "$(FD_HELPER)/Contents/MacOS/WorkerLauncher"
 	"$(GO)" -C worker build -trimpath -tags suimyaku_probe -o "$(abspath $(FD_WORKER))" ./fdprobe
 	codesign --force --sign - --options runtime --entitlements app/Config/Inherit.entitlements "$(FD_WORKER)"
 	codesign --force --sign - --options runtime --entitlements "$(FD_DIR)/Worker.entitlements" "$(FD_HELPER)"

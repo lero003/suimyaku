@@ -67,6 +67,19 @@ codesign --force --sign "$identity" --timestamp --options runtime --entitlements
 codesign --force --sign "$identity" --timestamp --options runtime --entitlements "$work/Main.entitlements" "$app"
 codesign --verify --deep --strict -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$app"
 
+# Check the final entitlements, not the intermediate ad-hoc build.
+for bundle in "$app" "$helper"; do
+    [[ $(plutil -extract LSMinimumSystemVersion raw "$bundle/Contents/Info.plist") == 26.0 ]] || fail "Unexpected deployment target."
+    codesign -d --entitlements - --xml "$bundle" 2>/dev/null | python3 -c '
+import plistlib, sys
+e = plistlib.loads(sys.stdin.buffer.read())
+if (e.get("com.apple.security.app-sandbox") is not True
+        or e.get("com.apple.security.application-groups") != [sys.argv[1]]
+        or any("temporary-exception" in key for key in e)):
+    sys.exit("Unexpected distribution sandbox entitlements")
+' "$team.suimyaku"
+done
+
 notarize() {
     local result="$work/$2-submission.json"
     xcrun notarytool submit "$1" "${auth[@]}" --wait --output-format json > "$result"

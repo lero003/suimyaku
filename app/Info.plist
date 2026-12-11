@@ -45,7 +45,7 @@
 	<key>LSFileQuarantineEnabled</key>
 	<true/>
 	<key>LSMinimumSystemVersion</key>
-	<string>14.0</string>
+	<string>26.0</string>
 	<key>UTImportedTypeDeclarations</key>
 	<array>
 		<dict>
