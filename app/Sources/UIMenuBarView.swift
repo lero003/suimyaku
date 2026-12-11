@@ -113,6 +113,7 @@ struct MenuBarPopoverView: View {
           .controlSize(.small)
 
           Button {
+            bringMainWindow()
             commands.openMagnetSheet()
           } label: {
             Label("Magnet", systemImage: "link")
@@ -167,12 +168,16 @@ struct MenuBarPopoverView: View {
 
   private func menuRow(_ job: TransferJob) -> some View {
     let m = queue.metrics[job.id]
-    let progress: Double =
-      job.phase == .complete
-      ? 1
-      : (job.phase == .verifying
-        ? (m?.verification ?? 0)
-        : (job.total > 0 ? Double(min(job.completed, job.total)) / Double(job.total) : 0))
+    let progress: Double
+    if job.phase == .complete {
+      progress = 1
+    } else if job.phase == .verifying {
+      progress = UIFormat.exportFraction(job, m)
+    } else if job.phase == .checking && job.stagingCleared == true {
+      progress = m?.verification ?? 0
+    } else {
+      progress = job.total > 0 ? Double(min(job.completed, job.total)) / Double(job.total) : 0
+    }
     return VStack(alignment: .leading, spacing: 4) {
       HStack(spacing: 6) {
         Text(job.title)

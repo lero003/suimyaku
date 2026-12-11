@@ -23,7 +23,7 @@ struct TransferRowView: View {
     case .complete:
       return 1
     case .verifying:
-      return metrics?.verification ?? 0
+      return UIFormat.exportFraction(job, metrics)
     case .checking:
       if job.stagingCleared == true { return metrics?.verification ?? 0 }
       return job.total > 0 ? Double(min(job.completed, job.total)) / Double(job.total) : 0
@@ -39,6 +39,8 @@ struct TransferRowView: View {
   }
 
   private var leftSummary: String {
+    if job.waitingForVolume == true { return "元のドライブの再接続を待っています。" }
+    if let reason = UIFormat.waitingReason(job, metrics) { return reason }
     switch job.phase {
     case .configure:
       return job.total > 0
@@ -52,7 +54,7 @@ struct TransferRowView: View {
       if job.stagingCleared == true { parts.append("Staging整理済") }
       return parts.joined(separator: " · ")
     case .verifying:
-      return "Staging原本のpiece検証と保存先への書き出し中…"
+      return metrics?.exportStage?.rawValue ?? "独立検証の準備中"
     case .cleanup:
       return "保存完了 · Stagingの受信データを削除しています…"
     case .checking:

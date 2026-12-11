@@ -40,7 +40,9 @@ enum EntryPoint {
 @MainActor private final class AppDelegate: NSObject, NSApplicationDelegate {
   let queue = TransferQueue()
   let commands = AppCommandsState()
+  private lazy var notifications = TransferNotifications(queue: queue, commands: commands)
   func applicationWillFinishLaunching(_ notification: Notification) {
+    notifications.register()
     if let icon = appIconImage() { NSApp.applicationIconImage = icon }
   }
   func applicationDidFinishLaunching(_ notification: Notification) {
@@ -49,6 +51,15 @@ enum EntryPoint {
   }
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
     false
+  }
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    guard queue.hasWorkers else { return .terminateNow }
+    let alert = NSAlert()
+    alert.messageText = "処理中の転送があります。Suimyakuを終了しますか？"
+    alert.informativeText = "終了すると現在の処理を中断します。受信済みのデータは再開用に保持します。"
+    alert.addButton(withTitle: "転送を続ける")
+    alert.addButton(withTitle: "終了").hasDestructiveAction = true
+    return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
   }
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
     if !flag {
@@ -120,11 +131,13 @@ private struct SuimyakuCommands: Commands {
       .keyboardShortcut("o", modifiers: .command)
 
       Button("Magnetリンクを追加…") {
+        commands.openMainWindow?()
         commands.openMagnetSheet()
       }
       .keyboardShortcut("u", modifiers: .command)
 
       Button("クリップボードからMagnetを追加") {
+        commands.openMainWindow?()
         commands.openMagnetSheet(prefill: commands.clipboardMagnet())
       }
       .keyboardShortcut("v", modifiers: [.command, .shift])
@@ -174,7 +187,7 @@ private struct SuimyakuCommands: Commands {
       }
       .keyboardShortcut("r", modifiers: [.command, .option])
       .disabled(
-        selectedJob == nil || selectedJob?.bookmark == nil
+        selectedJob == nil || selectedJob?.bookmark == nil || selectedJob?.magnet != nil || selectedJob?.phase == .configure
           || selectedJob.map { queue.isRunning($0.id) } == true
       )
 

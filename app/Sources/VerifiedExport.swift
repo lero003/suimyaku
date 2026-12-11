@@ -23,14 +23,18 @@ enum VerifiedExport {
   static func available(_ url: URL) throws -> Int64 {
     var fs = statfs()
     guard statfs(url.path, &fs) == 0 else { throw OperationFailure("export.statfs") }
-    return Int64(clamping: UInt64(fs.f_bavail) * UInt64(fs.f_bsize))
+    let (bytes, overflow) = UInt64(fs.f_bavail).multipliedReportingOverflow(by: UInt64(fs.f_bsize))
+    return overflow ? Int64.max : Int64(clamping: bytes)
   }
 
   static func run(
     metadata m: TorrentMetadata, selected: Set<Int>, staging: URL,
     privateRoot: URL, destination: URL, id: UUID = UUID(), legacyPublished: Bool = false,
-    check: BlockingIO.Check = { try Task.checkCancellation() }, progress: @Sendable (Double) -> Void
+    outputName: String? = nil, expectedDestination: FileIdentity? = nil,
+    check: BlockingIO.Check = { try Task.checkCancellation() }, progress: @Sendable (ExportProgress) -> Void
   ) throws {
+    let name = outputName ?? m.name
+    guard TorrentMetadata.isValidComponent(name) else { throw TransferError("保存名に使用できない文字があります。") }
     let files = m.files.filter { selected.contains($0.id) && !$0.padding }
     guard !files.isEmpty, Set(files.map(\.id)) == selected else {
       throw TransferError("保存するファイルを選択してください。")
@@ -40,19 +44,24 @@ enum VerifiedExport {
     guard dest >= 0 else { throw OperationFailure("export.open-destination") }
     defer { close(dest) }
     let identity = try FileIdentity(fd: dest)
+    if let expectedDestination, !expectedDestination.matches(identity) { throw DestinationUnavailable() }
+    progress(.init(stage: .snapshot, fraction: 0))
     let receiptURL = ExportReceipt.location(privateRoot, id)
     var legacyReceipt: ExportReceipt?
     var verifiedTemporary: ExportReceipt?
     if let previous = try ExportReceipt.read(receiptURL, allowInvalid: !legacyPublished) {
       if previous.hash == m.hash, previous.destination.matches(identity) {
-        if previous.selected == selected, let expected = previous.final,
-          try expected.matches(FileIdentity.at(dest, m.name))
+        if (previous.outputName ?? m.name) == name, previous.selected == selected, let expected = previous.final,
+          try expected.matches(FileIdentity.at(dest, name))
         {
-          try previous.verifyOutput(m, parent: dest, check: check, progress: progress)
-          guard try expected.matches(FileIdentity.at(dest, m.name)) else {
+          try previous.verifyOutput(m, parent: dest, check: check) {
+            progress(.init(stage: .readingBack, fraction: $0 * 0.98))
+          }
+          guard try expected.matches(FileIdentity.at(dest, name)) else {
             throw TransferError("検証中に保存先の項目が変更されました。")
           }
           try previous.cleanTemporary(parent: dest)
+          progress(.init(stage: .publishing, fraction: 1))
           return
         }
         // If the process stopped just before rename, this temporary output
@@ -66,9 +75,9 @@ enum VerifiedExport {
       if legacyPublished {
         // An old receipt cannot identify a remounted volume. The bookmarked
         // output is eligible for migration only after validating both copies.
-        guard previous.hash == m.hash, previous.selected == selected,
+        guard previous.hash == m.hash, previous.selected == selected, (previous.outputName ?? m.name) == name,
           previous.destination.isLegacyRemountCandidate(identity), let expected = previous.final,
-          try expected.isLegacyRemountCandidate(FileIdentity.at(dest, m.name))
+          try expected.isLegacyRemountCandidate(FileIdentity.at(dest, name))
         else {
           throw TransferError("保存した項目と検証記録が一致しません。保存先を確認してください。")
         }
@@ -79,14 +88,14 @@ enum VerifiedExport {
       // Preserve the previous receipt on a collision, including a dangling link.
       // RENAME_EXCL also enforces this if a name appears during the copy.
       var item = stat()
-      if fstatat(dest, m.name, &item, AT_SYMLINK_NOFOLLOW) == 0 {
+      if fstatat(dest, name, &item, AT_SYMLINK_NOFOLLOW) == 0 {
         throw nameConflict(at: "export.check-name")
       }
       guard errno == ENOENT else { throw OperationFailure("export.check-name") }
       if verifiedTemporary == nil { try requireSpace(available(destination), bytes: needed) }
     }
     var receipt = ExportReceipt(
-      token: UUID(), hash: m.hash, selected: selected, destination: identity)
+      token: UUID(), hash: m.hash, selected: selected, destination: identity, outputName: outputName)
     // Selected files can start or end midway through a v1 piece. Snapshot
     // the adjoining data too, and verify whole pieces before publishing.
     var pieces = IndexSet()
@@ -109,7 +118,8 @@ enum VerifiedExport {
     guard snapshots >= 0 else { throw OperationFailure("snapshot.open-snapshots") }
     defer { close(snapshots) }
 
-    for f in m.files where !f.padding && f.length > 0 {
+    var nextSnapshotUpdate = ContinuousClock.now + .milliseconds(200)
+    for (position, f) in m.files.enumerated() where !f.padding && f.length > 0 {
       let range = Int(f.offset / m.pieceLength)...Int((f.offset + f.length - 1) / m.pieceLength)
       guard pieces.intersects(integersIn: range) else { continue }
       try check()
@@ -125,8 +135,15 @@ enum VerifiedExport {
       guard fclonefileat(fd, snapshots, String(f.id), 0) == 0 else {
         throw OperationFailure("snapshot.clone")
       }
+      let now = ContinuousClock.now
+      if now >= nextSnapshotUpdate {
+        progress(.init(stage: .snapshot, fraction: 0.05 * Double(position + 1) / Double(m.files.count)))
+        nextSnapshotUpdate = now + .milliseconds(200)
+      }
     }
 
+    progress(.init(stage: .verifying, fraction: 0.05))
+    var nextPieceUpdate = ContinuousClock.now + .milliseconds(200)
     var cached: FileHandle?
     var cachedID: Int?
     var cursor: Int64 = 0
@@ -167,7 +184,7 @@ enum VerifiedExport {
             let n = Int(min(1 << 20, count))
             try check()
             let bytes =
-              try OperationFailure.performing("snapshot.read") { try cached?.read(upToCount: n) }
+              try cached?.verificationChunk(upToCount: n, step: "snapshot.read")
               ?? (f.padding ? Data(count: n) : Data())
             guard bytes.count == n else { throw missing }
             digest.update(data: bytes)
@@ -182,8 +199,10 @@ enum VerifiedExport {
           throw missing
         }
         verified += 1
-        if verified == pieces.count || verified % 32 == 0 {
-          progress(Double(verified) / Double(pieces.count))
+        let now = ContinuousClock.now
+        if verified == pieces.count || now >= nextPieceUpdate {
+          progress(.init(stage: .verifying, fraction: 0.05 + 0.27 * Double(verified) / Double(pieces.count)))
+          nextPieceUpdate = now + .milliseconds(200)
         }
       }
     }
@@ -201,7 +220,7 @@ enum VerifiedExport {
         receipt.digests[file.id] = try ExportReceipt.digest(
           handle, step: "snapshot.read", check: check)
       }
-      guard let final = try FileIdentity.at(dest, m.name) else {
+      guard let final = try FileIdentity.at(dest, name) else {
         throw OperationFailure("verify.lookup-final", ENOENT)
       }
       if let legacyReceipt {
@@ -211,12 +230,15 @@ enum VerifiedExport {
           throw TransferError("受信データまたは保存先の項目が、保存時の検証記録と一致しません。")
         }
       }
-      try receipt.verifyOutput(m, parent: dest, check: check)
-      guard try final.matches(FileIdentity.at(dest, m.name)) else {
+      try receipt.verifyOutput(m, parent: dest, check: check) {
+        progress(.init(stage: .readingBack, fraction: 0.32 + $0 * 0.66))
+      }
+      guard try final.matches(FileIdentity.at(dest, name)) else {
         throw TransferError("検証中に保存先の項目が変更されました。")
       }
       receipt.final = final
       try OperationFailure.performing("export.save-receipt") { try receipt.save(receiptURL) }
+      progress(.init(stage: .publishing, fraction: 1))
       return
     }
     if let verifiedTemporary {
@@ -240,6 +262,10 @@ enum VerifiedExport {
     receipt.temporary = try FileIdentity(fd: base)
     try OperationFailure.performing("export.save-receipt") { try receipt.save(receiptURL) }
     var untilSpaceCheck: Int64 = 0
+    var ioUnits = 0.0
+    func report(_ stage: ExportStage) {
+      progress(.init(stage: stage, fraction: 0.32 + 0.66 * ioUnits / max(1, 2 * Double(needed))))
+    }
     for f in files {
       try check()
       var parent = dup(base)
@@ -252,20 +278,20 @@ enum VerifiedExport {
         guard child >= 0 else { throw OperationFailure("export.open-directory") }
         close(parent)
         parent = child
-        if created { try quarantine(child) }
+        if created { try autoreleasepool { try quarantine(child) } }
       }
       let leaf = f.components.last!
       let output = openat(parent, leaf, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
       guard output >= 0 else { throw OperationFailure("export.create-file") }
       let writer = FileHandle(fileDescriptor: output, closeOnDealloc: true)
       var sourceHash = SHA256()
+      report(.writing)
       if f.length > 0 {
         let reader = try OperationFailure.performing("snapshot.open-file") {
           try FileHandle(forReadingFrom: snapshot.appendingPathComponent(String(f.id)))
         }
         defer { try? reader.close() }
-        while let bytes = try OperationFailure.performing(
-          "snapshot.read", { try reader.read(upToCount: 1 << 20) }), !bytes.isEmpty
+        while let bytes = try reader.verificationChunk(upToCount: 1 << 20, step: "snapshot.read"), !bytes.isEmpty
         {
           try check()
           if untilSpaceCheck < bytes.count {
@@ -276,34 +302,41 @@ enum VerifiedExport {
           untilSpaceCheck -= Int64(bytes.count)
           sourceHash.update(data: bytes)
           try OperationFailure.performing("export.write") { try writer.write(contentsOf: bytes) }
+          ioUnits += Double(bytes.count)
+          report(.writing)
         }
       }
+      report(.synchronizing)
       try OperationFailure.performing("export.sync") { try writer.synchronize() }
       try OperationFailure.performing("export.seek") { try writer.seek(toOffset: 0) }
       var destHash = SHA256()
-      while let bytes = try OperationFailure.performing(
-        "export.readback", { try writer.read(upToCount: 1 << 20) }), !bytes.isEmpty
+      report(.readingBack)
+      while let bytes = try writer.verificationChunk(upToCount: 1 << 20, step: "export.readback"), !bytes.isEmpty
       {
         try check()
         destHash.update(data: bytes)
+        ioUnits += Double(bytes.count)
+        report(.readingBack)
       }
       let digest = sourceHash.finalize()
       guard digest == destHash.finalize() else { throw TransferError("書き出し後のSHA-256が一致しません。") }
       receipt.digests[f.id] = hex(digest)
-      try quarantine(output)
+      try autoreleasepool { try quarantine(output) }
       try OperationFailure.performing("export.close") { try writer.close() }
     }
     try check()
     guard let final = try FileIdentity.at(base, m.name) else {
       throw OperationFailure("export.lookup-final", ENOENT)
     }
+    progress(.init(stage: .publishing, fraction: 0.99))
     receipt.final = final
     try OperationFailure.performing("export.save-receipt") { try receipt.save(receiptURL) }
     try check()
-    guard renameatx_np(base, m.name, dest, m.name, UInt32(RENAME_EXCL)) == 0 else {
+    guard renameatx_np(base, m.name, dest, name, UInt32(RENAME_EXCL)) == 0 else {
       if errno == EEXIST { throw nameConflict(at: "export.publish") }
       throw OperationFailure("export.publish")
     }
+    progress(.init(stage: .publishing, fraction: 1))
   }
 
   private static func nameConflict(at step: String) -> TransferError {

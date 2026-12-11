@@ -26,6 +26,11 @@ struct TransferJob: Identifiable, Codable, Sendable {
   var offlineCheck: Bool?
   var bookmark: Data?
   var destinationName: String?
+  var outputName: String?
+  var destinationIdentity: FileIdentity?
+  var destinationMount: String?
+  var waitingForVolume: Bool?
+  var stagingSize: Int64?
   var selected: Set<Int> = []
   var total: Int64 = 0
   var phase: JobPhase = .configure
@@ -73,6 +78,8 @@ struct TransferMetrics {
   var verification = 0.0
   var peerAddresses: [String] = []
   var trackerHost: String?
+  var trackerState: String?
+  var exportStage: ExportStage?
 }
 private struct PendingRemoval: Codable {
   let id: UUID
@@ -82,6 +89,7 @@ private struct Journal: Codable {
   let jobs: [TransferJob]
   let settings: QueueSettings
   let pendingRemovals: [PendingRemoval]?
+  let active: [ActiveTransfer]?
 }
 
 @Observable @MainActor
@@ -93,8 +101,8 @@ final class TransferQueue {
   private(set) var usageRevision = 0
   var hasWorkers: Bool { !running.isEmpty }
   var activeWorkerCount: Int { running.count }
-  var totalDownRate: Int64 { metrics.values.reduce(0) { $0 + $1.down } }
-  var totalUpRate: Int64 { metrics.values.reduce(0) { $0 + $1.up } }
+  var totalDownRate: Int64 { metrics.values.reduce(0) { $0 + min(Int64.max - $0, $1.down) } }
+  var totalUpRate: Int64 { metrics.values.reduce(0) { $0 + min(Int64.max - $0, $1.up) } }
   var canPauseAny: Bool { jobs.contains { $0.canPause } }
   var canResumeAny: Bool { jobs.contains { $0.canResume } }
   private var running: [UUID: Task<Void, Never>] = [:]
@@ -102,7 +110,11 @@ final class TransferQueue {
   @ObservationIgnored private var assertions: [UUID: NSObjectProtocol] = [:]
   @ObservationIgnored private var lastTick:
     [UUID: (time: SuspendingClock.Instant, down: Int64, up: Int64)] = [:]
-  @ObservationIgnored private var loaded = false
+  @ObservationIgnored private(set) var loaded = false
+  @ObservationIgnored var onEvent: ((UUID, TransferEvent) -> Void)?
+  @ObservationIgnored private var capacityRevision = 0
+  @ObservationIgnored private var volumeMonitor: VolumeMonitor?
+  @ObservationIgnored private var finderTask: Task<Void, Never>?
   @ObservationIgnored private var lastSave = SuspendingClock.now
   @ObservationIgnored private var journalLock: FileHandle?
   @ObservationIgnored private var pendingRemovals: [PendingRemoval] = []
@@ -124,6 +136,8 @@ final class TransferQueue {
       guard fd >= 0 else { throw OperationFailure("queue.open-lock") }
       let lock = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
       guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw OperationFailure("queue.lock") }
+      if ownsSharedStaging { try StagingDirectory.migrate(in: TransferSession.shared) }
+      var interrupted = 0
       let url = root.appendingPathComponent("queue.json")
       if FileManager.default.fileExists(atPath: url.path) {
         let state = try JSONDecoder().decode(Journal.self, from: Data(contentsOf: url))
@@ -132,10 +146,16 @@ final class TransferQueue {
         let liveIDs = Set(jobs.map(\.id))
         pendingRemovals = (state.pendingRemovals ?? []).filter { !liveIDs.contains($0.id) }
         for i in jobs.indices {
+          let id = jobs[i].id
+          if jobs[i].interruptIfActive(state.active?.first { $0.id == id }) {
+            interrupted += 1
+            continue
+          }
           if jobs[i].published {
+            if jobs[i].phase == .failed { continue }
             // Older journals may have stopped seeding with the original still present.
             if jobs[i].stagingCleared != true {
-              jobs[i].phase = .queued
+              jobs[i].phase = jobs[i].waitingForVolume == true ? .paused : .queued
             } else if jobs[i].phase == .checking {
               jobs[i].phase = .complete
             }
@@ -160,80 +180,143 @@ final class TransferQueue {
       }
       journalLock = lock
       loaded = true
+      if interrupted > 0 {
+        notice = "前回の終了時に処理中だったジョブを\(interrupted)件停止しました。各ジョブの「診断」で最後の工程を確認できます。"
+        save()
+      }
       recoverRemovals()
+      volumeMonitor = VolumeMonitor { [weak self] url, mounted in
+        if mounted { self?.resumeMountedJobs() } else { self?.pauseForUnmount(url) }
+      }
+      resumeMountedJobs()
       schedule()
+    } catch ProbeError.staging {
+      notice = "旧版の一時ファイルを整理できません。Stagingのアクセス権を確認してから再起動してください。"
     } catch { notice = "キューを開けません。保存済みのデータを確認してください。" }
   }
-  private func persist() throws {
+  private func persist(cleanExit: Bool = false) throws {
     guard loaded else { throw TransferError("キューが使用できません。") }
     let journal = Journal(
       jobs: jobs, settings: settings,
-      pendingRemovals: pendingRemovals.isEmpty ? nil : pendingRemovals)
+      pendingRemovals: pendingRemovals.isEmpty ? nil : pendingRemovals,
+      active: cleanExit || running.isEmpty ? nil : running.keys.map {
+        ActiveTransfer(id: $0, metrics: metrics[$0])
+      })
     try JSONEncoder().encode(journal).write(
       to: root.appendingPathComponent("queue.json"), options: .atomic)
   }
-  func checkpoint() { if loaded { save() } }
+  func checkpoint() {
+    guard loaded else { return }
+    do { try persist(cleanExit: true) } catch { notice = "キューの保存に失敗しました。" }
+  }
   private func save() { do { try persist() } catch { notice = "キューの保存に失敗しました。" } }
   private func index(_ id: UUID) -> Int? { jobs.firstIndex { $0.id == id } }
   func job(_ id: UUID?) -> TransferJob? { jobs.first { $0.id == id } }
   func inputURL(_ id: UUID) -> URL { root.appendingPathComponent(id.uuidString + ".torrent") }
-  func metadata(_ id: UUID) throws -> TorrentMetadata {
-    try TorrentMetadata(readBoundedFile(inputURL(id), limit: TorrentMetadata.maxBytes))
+  func metadata(_ id: UUID) async throws -> TorrentMetadata {
+    guard let expected = job(id)?.hash else { throw TransferError("ジョブが見つかりません。") }
+    let url = inputURL(id)
+    let metadata = try await BlockingIO.run { check in
+      let bytes = try readBoundedFile(url, limit: TorrentMetadata.maxBytes)
+      try check()
+      return try TorrentMetadata(bytes, check: check)
+    }
+    try Task.checkCancellation()
+    guard job(id)?.hash == metadata.hash, expected == metadata.hash else {
+      throw TransferError("保存されたメタデータが一致しません。")
+    }
+    return metadata
   }
   func isRunning(_ id: UUID) -> Bool { running[id] != nil }
+  // Only the primary app has an authoritative queue for this account's Staging.
+  private var ownsSharedStaging: Bool { Bundle.main.bundleIdentifier == "dev.suimyaku.app" }
+  var canCleanStaging: Bool { loaded && ownsSharedStaging && !hasWorkers }
+  func discardStaging(_ item: StagingDirectory.Usage) async throws {
+    guard canCleanStaging, job(item.id) == nil else { throw ProbeError.staging }
+    let protected = Set(jobs.map(\.id))
+    try await BlockingIO.run { _ in
+      try StagingDirectory.discard(item, in: TransferSession.shared, protected: protected)
+    }
+    usageRevision += 1
+  }
   func importTorrent(_ url: URL) async throws -> UUID {
     let access = url.startAccessingSecurityScopedResource()
     defer { if access { url.stopAccessingSecurityScopedResource() } }
-    let (raw, m) = try await BlockingIO.run { _ in
+    guard loaded else { throw TransferError("キューが使用できません。") }
+    let temp = root.appendingPathComponent("verify-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: temp) }
+    let (m, selection) = try await BlockingIO.run { check in
       let raw = try readBoundedFile(url, limit: TorrentMetadata.maxBytes)
-      return (raw, try TorrentMetadata(raw))
+      let parsed = try TorrentMetadata(raw, check: check)
+      let selection = Set(parsed.files.lazy.filter { !$0.padding }.map(\.id))
+      try check()
+      try raw.write(to: temp, options: .withoutOverwriting)
+      return (parsed, selection)
     }
+    try Task.checkCancellation()
     if let i = jobs.firstIndex(where: { $0.hash == m.hash }) {
       let id = jobs[i].id
       if jobs[i].magnet != nil {
-        try raw.write(to: inputURL(id), options: .atomic)
-        running[id]?.cancel()
+        guard rename(temp.path, inputURL(id).path) == 0 else { throw OperationFailure("metadata.save") }
+        let previous = jobs[i]
         jobs[i].magnet = nil
         jobs[i].phase = .configure
         jobs[i].title = m.name
-        jobs[i].selected = Set(m.files.filter { !$0.padding }.map(\.id))
+        jobs[i].selected = selection
         jobs[i].total = m.size
         jobs[i].message = nil
-        try persist()
+        do { try persist() } catch { jobs[i] = previous; throw error }
+        running[id]?.cancel()
       }
       return id
     }
     let job = TransferJob(
-      hash: m.hash, title: m.name, selected: Set(m.files.filter { !$0.padding }.map(\.id)),
+      hash: m.hash, title: m.name, selected: selection,
       total: m.size)
-    try raw.write(to: inputURL(job.id), options: .withoutOverwriting)
+    guard renamex_np(temp.path, inputURL(job.id).path, UInt32(RENAME_EXCL)) == 0 else {
+      throw OperationFailure("metadata.save")
+    }
     do { try add(job) } catch {
       try? FileManager.default.removeItem(at: inputURL(job.id))
       throw error
     }
     return job.id
   }
-  func importMagnet(_ raw: String, publicDiscovery: Bool = false) throws -> UUID {
+  func importMagnet(
+    _ raw: String, publicDiscovery: Bool = false, folder: URL? = nil,
+    expectedDestination: FileIdentity? = nil
+  ) throws -> UUID {
     let magnet = try MagnetInput(raw)
-    if let i = jobs.firstIndex(where: { $0.hash == magnet.hash }) {
-      let id = jobs[i].id
-      if jobs[i].magnet != nil {
-        jobs[i].magnet = raw
-        jobs[i].publicMagnet = publicDiscovery
-        jobs[i].phase = .queued
-        jobs[i].message = nil
-        running[id]?.cancel()
-        try persist()
-        schedule()
-      }
-      return id
+    let existing = jobs.firstIndex { $0.hash == magnet.hash }
+    if let existing, jobs[existing].magnet == nil { return jobs[existing].id }
+    var item = existing.map { jobs[$0] } ?? TransferJob(hash: magnet.hash, title: magnet.name)
+    if let folder {
+      let access = folder.startAccessingSecurityScopedResource()
+      defer { if access { folder.stopAccessingSecurityScopedResource() } }
+      try Self.validateDestination(folder)
+      let identity = try DestinationVolume.identity(folder)
+      if let expectedDestination, !expectedDestination.matches(identity) { throw DestinationUnavailable() }
+      item.bookmark = try folder.bookmarkData(
+        options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
+      item.destinationName = folder.lastPathComponent
+      item.destinationIdentity = identity
+      item.destinationMount = try folder.resourceValues(forKeys: [.volumeURLKey]).volume?.standardizedFileURL.path
     }
-    let job = TransferJob(
-      hash: magnet.hash, title: magnet.name, magnet: raw, publicMagnet: publicDiscovery,
-      phase: .queued)
-    try add(job)
+    item.magnet = raw
+    item.publicMagnet = publicDiscovery
+    item.phase = .queued
+    item.message = nil
+    item.waitingForVolume = nil
+    if let existing {
+      let previous = jobs[existing]
+      jobs[existing] = item
+      do { try persist() } catch { jobs[existing] = previous; throw error }
+      running[item.id]?.cancel()
+    } else {
+      try add(item)
+    }
     schedule()
-    return job.id
+    return item.id
   }
   private func add(_ job: TransferJob) throws {
     jobs.append(job)
@@ -242,42 +325,130 @@ final class TransferQueue {
       throw error
     }
   }
+  private struct CapacityPlan: Sendable {
+    let forecast: CapacityForecast
+    let size: SelectionSize
+    let destination: FileIdentity
+    let mount: String?
+  }
+
+  func capacityForecast(id: UUID, metadata: TorrentMetadata, selection: Set<Int>, folder: URL)
+    async throws -> CapacityForecast
+  {
+    try await capacityPlan(id: id, metadata: metadata, selected: selection, folder: folder).forecast
+  }
+
+  private func capacityPlan(id: UUID, metadata: TorrentMetadata, selected: Set<Int>, folder: URL)
+    async throws -> CapacityPlan
+  {
+    guard let item = job(id), item.hash == metadata.hash else { throw TransferError("ジョブが一致しません。") }
+    let others = jobs.filter {
+      $0.id != id && !$0.published && $0.bookmark != nil && $0.magnet == nil && $0.phase != .configure
+    }
+    let privateRoot = root
+    return try await BlockingIO.run { check in
+      let access = folder.startAccessingSecurityScopedResource()
+      defer { if access { folder.stopAccessingSecurityScopedResource() } }
+      try Self.validateDestination(folder)
+      let target = try DestinationVolume.identity(folder)
+      let stage = try TransferSession.shared
+      try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700])
+      let stageVolume = try DestinationVolume.identity(stage)
+      let sameVolume = stageVolume.sameVolume(as: target)
+      let size = try SelectionSize(metadata: metadata, selected: selected)
+      let already = item.selected == selected ? min(size.staging, max(0, item.completed)) : 0
+      var stageReserved: Int64 = 0
+      var destReserved: Int64 = 0
+      for other in others {
+        try check()
+        let estimated: Int64
+        if let bytes = other.stagingSize {
+          estimated = bytes
+        } else {
+          // v0.1 journals did not record the bytes in the boundary pieces.
+          let path = privateRoot.appendingPathComponent(other.id.uuidString + ".torrent")
+          if let data = try? readBoundedFile(path, limit: TorrentMetadata.maxBytes),
+             let meta = try? TorrentMetadata(data, check: check), meta.hash == other.hash,
+             let old = try? SelectionSize(metadata: meta, selected: other.selected) {
+            estimated = old.staging
+          } else {
+            estimated = other.total
+          }
+        }
+        let remaining = other.readyToExport == true ? 0 : max(0, estimated - max(0, other.completed))
+        stageReserved = CapacityForecast.add(stageReserved, remaining)
+        var volume = other.destinationIdentity
+        if volume == nil, let bookmark = other.bookmark,
+           let (url, _) = try? DestinationVolume.resolve(bookmark, expected: nil) {
+          let access = url.startAccessingSecurityScopedResource()
+          defer { if access { url.stopAccessingSecurityScopedResource() } }
+          volume = try? DestinationVolume.identity(url)
+        }
+        if let volume, volume.sameVolume(as: stageVolume) {
+          stageReserved = CapacityForecast.add(stageReserved, other.total)
+        } else if let volume, volume.sameVolume(as: target) {
+          destReserved = CapacityForecast.add(destReserved, other.total)
+        }
+      }
+      try check()
+      let forecast = try CapacityForecast.estimate(
+        stagingFree: VerifiedExport.available(stage), outputFree: VerifiedExport.available(folder),
+        sameVolume: sameVolume, receiving: item.selected == selected && item.readyToExport == true ? 0 : size.staging - already,
+        writing: size.output, stagingReservations: stageReserved, outputReservations: destReserved)
+      let mount = try folder.resourceValues(forKeys: [.volumeURLKey]).volume?.standardizedFileURL.path
+      return CapacityPlan(forecast: forecast, size: size, destination: target, mount: mount)
+    }
+  }
+
   func configure(
-    _ id: UUID, metadata: TorrentMetadata, selection: Set<Int>, folder: URL, up: Int, down: Int
-  ) throws {
-    guard let i = index(id), running[id] == nil, !jobs[i].published, !selection.isEmpty else {
-      throw TransferError("ファイルを選択してください。")
-    }
-    guard metadata.hash == jobs[i].hash,
-      selection.isSubset(of: Set(metadata.files.filter { !$0.padding }.map(\.id)))
-    else {
-      throw TransferError("ファイルの選択内容がメタデータと一致しません。")
-    }
+    _ id: UUID, metadata: TorrentMetadata, selection: Set<Int>, folder: URL, up: Int, down: Int,
+    outputName: String? = nil, expectedDestination: FileIdentity? = nil
+  ) async throws {
+    let name = outputName ?? metadata.name
+    guard TorrentMetadata.isValidComponent(name) else { throw TransferError("保存名に使用できない文字または長さです。") }
     let access = folder.startAccessingSecurityScopedResource()
     defer { if access { folder.stopAccessingSecurityScopedResource() } }
-    let total = metadata.files.filter { selection.contains($0.id) && !$0.padding }.reduce(Int64(0))
-    { $0 + $1.length }
-    try Self.validateDestination(folder)
-    try VerifiedExport.requireSpace(VerifiedExport.available(folder), bytes: total)
-    let shared = try TransferSession.shared
-    try FileManager.default.createDirectory(
-      at: shared, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-    let previousBytes = jobs[i].selected == selection ? jobs[i].completed : 0
-    try VerifiedExport.requireSpace(
-      VerifiedExport.available(shared), bytes: max(0, total - previousBytes), volume: "Staging")
-    guard !FileManager.default.fileExists(atPath: folder.appendingPathComponent(metadata.name).path)
-    else {
-      throw TransferError("保存先に同名の項目があります。別のフォルダを選んでください。")
+    var plan: CapacityPlan
+    var revision: Int
+    repeat {
+      revision = capacityRevision
+      plan = try await capacityPlan(id: id, metadata: metadata, selected: selection, folder: folder)
+      try Task.checkCancellation()
+    } while revision != capacityRevision
+    // A resolved Magnet can be configured while its metadata-only worker is exiting.
+    // The scheduler still waits for that worker before starting payload transfer.
+    guard let i = index(id), !jobs[i].published, jobs[i].magnet == nil,
+      running[id] == nil || jobs[i].phase == .configure else {
+      throw TransferError("転送の停止を待ってから保存先を設定してください。")
     }
+    if let expectedDestination, !expectedDestination.matches(plan.destination) { throw DestinationUnavailable() }
+    try plan.forecast.requireSpace()
+    let fd = open(folder.path, O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)
+    guard fd >= 0 else { throw OperationFailure("destination.open") }
+    defer { close(fd) }
+    guard try plan.destination.matches(FileIdentity(fd: fd)) else { throw DestinationUnavailable() }
+    var entry = stat()
+    if fstatat(fd, name, &entry, AT_SYMLINK_NOFOLLOW) == 0 {
+      throw TransferError("保存先に同名の項目があります。別の名前またはフォルダを選んでください。")
+    }
+    guard errno == ENOENT else { throw OperationFailure("destination.check-name") }
     let bookmark = try folder.bookmarkData(
       options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
     let previous = jobs[i]
     jobs[i].bookmark = bookmark
     jobs[i].destinationName = folder.lastPathComponent
-    if jobs[i].selected != selection { jobs[i].readyToExport = nil }
-    jobs[i].completed = previousBytes
+    jobs[i].destinationIdentity = plan.destination
+    jobs[i].destinationMount = plan.mount
+    jobs[i].waitingForVolume = nil
+    jobs[i].outputName = name == metadata.name ? nil : name
+    if jobs[i].selected != selection {
+      jobs[i].readyToExport = nil
+      jobs[i].completed = 0
+    }
     jobs[i].selected = selection
-    jobs[i].total = total
+    jobs[i].total = plan.size.output
+    jobs[i].stagingSize = plan.size.staging
     jobs[i].upLimit = up
     jobs[i].downLimit = down
     jobs[i].phase = .queued
@@ -287,17 +458,20 @@ final class TransferQueue {
       jobs[i] = previous
       throw error
     }
+    capacityRevision += 1
     schedule()
   }
   func start(_ id: UUID) {
-    guard let i = index(id), running[id] == nil, jobs[i].canStart else { return }
+    guard let i = index(id), running[id] == nil, jobs[i].canStart, jobs[i].phase != .configure else { return }
+    jobs[i].waitingForVolume = nil
     jobs[i].phase = jobs[i].bookmark != nil || jobs[i].magnet != nil ? .queued : .configure
     jobs[i].message = nil
     save()
     schedule()
   }
   func rehash(_ id: UUID) {
-    guard let i = index(id), running[id] == nil, jobs[i].bookmark != nil else { return }
+    guard let i = index(id), running[id] == nil, jobs[i].bookmark != nil, jobs[i].magnet == nil,
+      jobs[i].phase != .configure else { return }
     guard running.count < settings.slots else {
       notice = "転送枠が空いてから再ハッシュしてください。"
       return
@@ -337,47 +511,76 @@ final class TransferQueue {
       // A cancelled worker may still be exiting. schedule() starts its replacement after teardown.
       jobs[i].phase = .queued
       jobs[i].offlineCheck = nil
+      jobs[i].waitingForVolume = nil
       jobs[i].message = nil
     }
     save()
     schedule()
   }
   func revealInFinder(_ id: UUID) {
+    finderTask?.cancel()
     guard let job = job(id), let bookmark = job.bookmark else {
       notice = "保存先が設定されていません。"
       return
     }
-    var stale = false
-    let dest: URL
-    do {
-      dest = try URL(
-        resolvingBookmarkData: bookmark, options: [.withSecurityScope, .withoutUI], relativeTo: nil,
-        bookmarkDataIsStale: &stale)
-    } catch {
-      notice = "保存先を開けません（\((error as NSError).code)）。ドライブの接続を確認してください。"
-      return
-    }
-    guard dest.startAccessingSecurityScopedResource() else {
-      notice = "保存先フォルダへのアクセス権を復元できません。"
-      return
-    }
-    defer { dest.stopAccessingSecurityScopedResource() }
-    if stale, let i = index(id),
-      let refreshed = try? dest.bookmarkData(
-        options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
-    {
-      jobs[i].bookmark = refreshed
-      save()
-    }
-    if job.published, let m = try? metadata(id) {
-      let target = dest.appendingPathComponent(m.name)
-      if FileManager.default.fileExists(atPath: target.path) {
-        NSWorkspace.shared.activateFileViewerSelecting([target])
-        return
+    finderTask = Task {
+      do {
+        let (dest, stale) = try await BlockingIO.run { _ in
+          try DestinationVolume.resolve(bookmark, expected: job.destinationIdentity)
+        }
+        guard !Task.isCancelled, self.job(id)?.bookmark == bookmark else { return }
+        guard dest.startAccessingSecurityScopedResource() else { throw DestinationUnavailable() }
+        defer { dest.stopAccessingSecurityScopedResource() }
+        if stale, let i = index(id), let refreshed = try? dest.bookmarkData(
+          options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil) {
+          jobs[i].bookmark = refreshed
+          save()
+        }
+        let name = job.outputName ?? job.title
+        if job.published, TorrentMetadata.isValidComponent(name) {
+          let target = dest.appendingPathComponent(name)
+          if FileManager.default.fileExists(atPath: target.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([target])
+            return
+          }
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([dest])
+      } catch {
+        if !Task.isCancelled, self.job(id)?.bookmark == bookmark { notice = error.localizedDescription }
       }
     }
-    NSWorkspace.shared.activateFileViewerSelecting([dest])
   }
+  private func pauseForUnmount(_ mount: URL) {
+    let path = mount.standardizedFileURL.path
+    var changed = false
+    for i in jobs.indices where jobs[i].destinationMount == path && !jobs[i].published
+      && jobs[i].magnet == nil && jobs[i].canPause && jobs[i].offlineCheck != true {
+      pauseJob(at: i)
+      jobs[i].waitingForVolume = true
+      jobs[i].message = DestinationUnavailable().localizedDescription
+      onEvent?(jobs[i].id, .failed)
+      changed = true
+    }
+    if changed { save() }
+  }
+
+  private func resumeMountedJobs() {
+    for item in jobs where item.waitingForVolume == true {
+      guard let bookmark = item.bookmark else { continue }
+      Task {
+        guard (try? await BlockingIO.run({ _ in
+          try DestinationVolume.resolve(bookmark, expected: item.destinationIdentity)
+        })) != nil, let i = index(item.id), jobs[i].bookmark == bookmark,
+        jobs[i].waitingForVolume == true else { return }
+        jobs[i].waitingForVolume = nil
+        jobs[i].message = nil
+        jobs[i].phase = .queued
+        save()
+        schedule()
+      }
+    }
+  }
+
   func prioritize(_ id: UUID) {
     guard let i = index(id) else { return }
     jobs.insert(jobs.remove(at: i), at: 0)
@@ -503,19 +706,34 @@ final class TransferQueue {
     usageRevision += 1
     updateAssertion(job.id)
     do {
+      try persist()
       let input = inputURL(job.id)
-      let (raw, m, names) = try await BlockingIO.run { _ -> (Data?, TorrentMetadata?, [String]) in
+      let (raw, m, names) = try await BlockingIO.run { check -> (Data?, TorrentMetadata?, [String]) in
         guard job.magnet == nil else { return (nil, nil, []) }
         let data = try readBoundedFile(input, limit: TorrentMetadata.maxBytes)
-        let metadata = try TorrentMetadata(data)
+        let metadata = try TorrentMetadata(data, check: check)
         guard metadata.hash == job.hash else { throw TransferError("保存したメタデータが一致しません。") }
-        return (
-          data, metadata,
-          metadata.files.filter { job.selected.contains($0.id) && !$0.padding }.map(\.storageName)
-        )
+        var names: [String] = []
+        names.reserveCapacity(job.selected.count)
+        for f in metadata.files {
+          if f.id.isMultiple(of: 128) { try check() }
+          if !f.padding && job.selected.contains(f.id) { names.append(f.storageName) }
+        }
+        return (data, metadata, names)
       }
       try Task.checkCancellation()
-      guard let i = index(job.id) else { return }
+      if job.magnet == nil, let bookmark = job.bookmark, !checkOnly || job.published {
+        let (identity, mount) = try await BlockingIO.run { _ in
+          let (folder, _) = try DestinationVolume.resolve(bookmark, expected: job.destinationIdentity)
+          guard folder.startAccessingSecurityScopedResource() else { throw DestinationUnavailable() }
+          defer { folder.stopAccessingSecurityScopedResource() }
+          return try (DestinationVolume.identity(folder), folder.resourceValues(forKeys: [.volumeURLKey]).volume?.standardizedFileURL.path)
+        }
+        try Task.checkCancellation()
+        guard let i = index(job.id) else { return }
+        jobs[i].destinationIdentity = identity
+        jobs[i].destinationMount = mount
+      }
       if job.published || (job.readyToExport == true && !checkOnly), let m {
         try await finish(job, metadata: m, checkOnly: checkOnly)
         return
@@ -537,6 +755,7 @@ final class TransferQueue {
         downBPS: settings.bytesPerSecond(jobKiB: job.downLimit, globalKiB: settings.downKiB),
         upBPS: settings.bytesPerSecond(jobKiB: job.upLimit, globalKiB: settings.upKiB),
         listenPort: port, discovery: settings.discovery, publicMagnet: job.publicMagnet ?? false)
+      guard let i = index(job.id) else { return }
       jobs[i].phase = checkOnly ? .checking : (m == nil ? .metadata : .downloading)
       save()
       try await TransferSession.receive(id: job.id, input: raw, plan: plan, rehash: checkOnly) {
@@ -551,6 +770,14 @@ final class TransferQueue {
       }
     } catch {
       guard let i = index(job.id) else { return }
+      if (!Task.isCancelled || jobs[i].phase == .cleanup), jobs[i].stagingCleared != true, jobs[i].offlineCheck != true,
+        error is DestinationUnavailable || Self.isLostVolume(error) {
+        jobs[i].phase = .paused
+        jobs[i].waitingForVolume = true
+        jobs[i].message = DestinationUnavailable().localizedDescription
+        onEvent?(job.id, .failed)
+        return
+      }
       let recheckStaging = VerifiedExport.requiresStagingRecheck(error)
       if recheckStaging, !jobs[i].published {
         jobs[i].readyToExport = nil
@@ -558,7 +785,10 @@ final class TransferQueue {
       }
       if !Task.isCancelled || jobs[i].phase == .cleanup {
         let detail: String
-        if recheckStaging || error is OperationFailure {
+        if let failure = error as? OperationFailure, failure.step.hasPrefix("ipc.") {
+          let cause = failure.code == ETIMEDOUT ? "ワーカーの応答がありません。" : "ワーカーとの通信に失敗しました。"
+          detail = cause + "もう一度再開してください。" + failure.localizedDescription
+        } else if recheckStaging || error is OperationFailure {
           detail = error.localizedDescription
         } else if let transfer = error as? TransferError {
           detail = transfer.message
@@ -572,12 +802,19 @@ final class TransferQueue {
           detail = "処理に失敗しました（" + domain + " " + String(ns.code) + "）。"
         }
         // Never store URLs, tracker query strings, peer addresses or NSError.userInfo.
-        let record = Date().ISO8601Format() + " " + jobs[i].phase.rawValue + " " + detail
-        jobs[i].diagnostics = Array(((jobs[i].diagnostics ?? []) + [record]).suffix(16))
-        jobs[i].message = detail
-        jobs[i].phase = .failed
+        jobs[i].recordFailure(detail, active: ActiveTransfer(id: job.id, metrics: metrics[job.id]))
+        save()
+        onEvent?(job.id, .failed)
       }
     }
+  }
+
+  nonisolated private static func isLostVolume(_ error: Error) -> Bool {
+    guard let cause = error as? OperationFailure, cause.domain == "errno",
+      cause.step.hasPrefix("export.") || cause.step.hasPrefix("destination.")
+    else { return false }
+    if [ENXIO, ENODEV, ESTALE].contains(Int32(cause.code)) { return true }
+    return ["destination.open", "export.open-destination"].contains(cause.step) && cause.code == Int(ENOENT)
   }
 
   nonisolated private static func removeIfPresent(_ url: URL) throws {
@@ -586,7 +823,7 @@ final class TransferQueue {
     {}
   }
 
-  private static func validateDestination(_ folder: URL) throws {
+  nonisolated private static func validateDestination(_ folder: URL) throws {
     let shared = try TransferSession.shared.resolvingSymlinksInPath().standardizedFileURL.path + "/"
     let path = folder.resolvingSymlinksInPath().standardizedFileURL.path + "/"
     guard !path.hasPrefix(shared) else { throw TransferError("保存先にはStagingの外のフォルダを選んでください。") }
@@ -599,16 +836,8 @@ final class TransferQueue {
     guard let i = index(job.id), let bookmark = job.bookmark else {
       throw TransferError("保存先を選択してください。")
     }
-    var stale = false
-    let dest: URL
-    do {
-      dest = try URL(
-        resolvingBookmarkData: bookmark, options: [.withSecurityScope, .withoutUI], relativeTo: nil,
-        bookmarkDataIsStale: &stale)
-    } catch {
-      throw TransferError(
-        "保存先のブックマークを復元できません（" + String((error as NSError).code) + "）。保存先の接続を確認してください。")
-    }
+    let expectedDestination = jobs[i].destinationIdentity
+    let (dest, stale) = try DestinationVolume.resolve(bookmark, expected: expectedDestination)
     guard dest.startAccessingSecurityScopedResource() else {
       throw TransferError("保存先のブックマークにアクセスできません。保存先の権限を確認してください。")
     }
@@ -624,12 +853,14 @@ final class TransferQueue {
       guard checkOnly else { return }
       try await withVerificationProgress(for: job.id, phase: .checking) { check, progress in
         guard let receipt = try ExportReceipt.read(ExportReceipt.location(root, job.id)),
-          receipt.selected == job.selected
+          receipt.selected == job.selected, (receipt.outputName ?? metadata.name) == (job.outputName ?? metadata.name)
         else { throw TransferError("保存時の検証記録がありません。") }
         let fd = open(dest.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw OperationFailure("verify.open-destination") }
         defer { close(fd) }
-        try receipt.verifyOutput(metadata, parent: fd, check: check, progress: progress)
+        try receipt.verifyOutput(metadata, parent: fd, check: check) { fraction in
+          progress(.init(stage: .readingBack, fraction: fraction))
+        }
       }
       try Task.checkCancellation()
       if let current = index(job.id) {
@@ -643,7 +874,8 @@ final class TransferQueue {
     try await withVerificationProgress(for: job.id, phase: .verifying) { check, progress in
       try VerifiedExport.run(
         metadata: metadata, selected: job.selected, staging: stage, privateRoot: root,
-        destination: dest, id: job.id, legacyPublished: job.published, check: check,
+        destination: dest, id: job.id, legacyPublished: job.published, outputName: job.outputName,
+        expectedDestination: expectedDestination, check: check,
         progress: progress)
     }
     // Once rename has committed, finish this transaction even if pause races it.
@@ -651,7 +883,18 @@ final class TransferQueue {
     jobs[current].published = true
     jobs[current].completed = job.total
     jobs[current].phase = .cleanup
+    jobs[current].waitingForVolume = nil
     try persist()
+    // If a volume vanished across publication, retain Staging until the receipt is checked on remount.
+    let parent = open(dest.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    guard parent >= 0 else { throw OperationFailure("destination.open") }
+    defer { close(parent) }
+    guard let receipt = try ExportReceipt.read(ExportReceipt.location(root, job.id)), let saved = receipt.final
+    else { throw TransferError("保存記録を確認できないため、受信データを保持します。") }
+    guard try receipt.destination.matches(FileIdentity(fd: parent)) else { throw DestinationUnavailable() }
+    guard try saved.matches(FileIdentity.at(parent, job.outputName ?? metadata.name)) else {
+      throw TransferError("確定した項目が変わったため、受信データを保持します。")
+    }
     try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
       DispatchQueue.global(qos: .utility).async {
         done.resume(with: Result { try Self.removeIfPresent(stage) })
@@ -660,16 +903,18 @@ final class TransferQueue {
     if let current = index(job.id) {
       jobs[current].stagingCleared = true
       jobs[current].phase = .complete
+      jobs[current].waitingForVolume = nil
       jobs[current].message = nil
       try persist()
+      onEvent?(job.id, .saved)
     }
   }
 
   private func withVerificationProgress(
     for id: UUID, phase: JobPhase,
-    _ operation: @escaping @Sendable (BlockingIO.Check, @Sendable (Double) -> Void) throws -> Void
+    _ operation: @escaping @Sendable (BlockingIO.Check, @Sendable (ExportProgress) -> Void) throws -> Void
   ) async throws {
-    let (updates, sender) = AsyncStream<Double>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    let (updates, sender) = AsyncStream<ExportProgress>.makeStream(bufferingPolicy: .bufferingNewest(1))
     try await withThrowingTaskGroup(of: Void.self) { group in
       group.addTask {
         defer { sender.finish() }
@@ -677,8 +922,21 @@ final class TransferQueue {
           try operation(check) { fraction in sender.yield(fraction) }
         }
       }
-      for await fraction in updates where job(id)?.phase == phase {
-        metrics[id, default: TransferMetrics()].verification = fraction
+      var lastPaint: SuspendingClock.Instant?
+      var lastCheckpoint: SuspendingClock.Instant?
+      var seen: Set<ExportStage> = []
+      for await progress in updates where job(id)?.phase == phase {
+        let now = SuspendingClock.now
+        let first = seen.insert(progress.stage).inserted
+        // Multi-file jobs can alternate copy, sync and readback thousands of times per second.
+        guard first || progress.fraction >= 1 || lastPaint.map({ $0.duration(to: now) >= .milliseconds(100) }) != false
+        else { continue }
+        lastPaint = now
+        metrics[id] = TransferMetrics(verification: progress.fraction, exportStage: progress.stage)
+        if first || lastCheckpoint.map({ $0.duration(to: now) >= .seconds(10) }) != false {
+          lastCheckpoint = now
+          save()
+        }
       }
       try await group.waitForAll()
     }
@@ -690,21 +948,32 @@ final class TransferQueue {
     try Task.checkCancellation()
     guard let i = index(job.id) else { return false }
     if status.result == "resolved" {
-      let bytes = try StagingDirectory(shared: TransferSession.shared, id: job.id).resolved()
-      let parsed = try TorrentMetadata(bytes)
-      guard parsed.hash == job.hash else { throw TransferError("MagnetのInfoHashと一致しません。") }
-      try bytes.write(to: inputURL(job.id), options: .atomic)
+      guard let bytes = status.resolved else { throw ProbeError.reading }
+      let temp = root.appendingPathComponent("verify-" + UUID().uuidString)
+      defer { try? FileManager.default.removeItem(at: temp) }
+      let (parsed, selection) = try await BlockingIO.run { check in
+        let m = try TorrentMetadata(bytes, check: check)
+        guard m.hash == job.hash else { throw TransferError("MagnetのInfoHashと一致しません。") }
+        try check()
+        try bytes.write(to: temp, options: .withoutOverwriting)
+        return (m, Set(m.files.lazy.filter { !$0.padding }.map(\.id)))
+      }
+      try Task.checkCancellation()
+      guard let i = index(job.id), jobs[i].magnet == job.magnet else { return false }
+      guard rename(temp.path, inputURL(job.id).path) == 0 else { throw OperationFailure("metadata.save") }
       jobs[i].title = parsed.name
       jobs[i].magnet = nil
       jobs[i].phase = .configure
-      jobs[i].selected = Set(parsed.files.filter { !$0.padding }.map(\.id))
+      jobs[i].selected = selection
       jobs[i].total = parsed.size
+      try persist()
+      onEvent?(job.id, .metadataReady)
       return false
     }
     if status.result == "retryTracker" {
       jobs[i].message = "次の指定トラッカーに接続します。"
       lastTick.removeValue(forKey: job.id)
-      metrics.removeValue(forKey: job.id)
+      metrics[job.id] = TransferMetrics(trackerState: "retrying")
       return true
     }
     jobs[i].message = nil
@@ -735,7 +1004,7 @@ final class TransferQueue {
     }
     metrics[job.id] = TransferMetrics(
       down: rate(down), up: rate(up), peers: status.Peers,
-      peerAddresses: status.PeerAddresses ?? [], trackerHost: status.TrackerHost)
+      peerAddresses: status.PeerAddresses ?? [], trackerHost: status.TrackerHost, trackerState: status.TrackerState)
     lastTick[job.id] = (now, status.Downloaded, status.Uploaded)
     jobs[i].completed = status.Completed
     jobs[i].downloaded = min(Int64.max / 2, jobs[i].downloaded + down)

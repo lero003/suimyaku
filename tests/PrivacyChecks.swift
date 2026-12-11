@@ -1,0 +1,149 @@
+import Darwin
+import Foundation
+
+extension TransferChecks {
+  static func checkResolvedFrames() async throws {
+    let id = UUID().uuidString.lowercased()
+    let content = Data(repeating: 10, count: 1800)
+    for count in [content.count, content.count + 1, 0, TorrentMetadata.maxBytes + 1] {
+      var pair: [Int32] = [-1, -1]
+      guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else {
+        throw OperationFailure("test.socketpair")
+      }
+      let socket = ProbeSocket(connection: pair[0])
+      let worker = FileHandle(fileDescriptor: pair[1], closeOnDealloc: true)
+      defer { try? worker.close() }
+      let header: [String: Any] = [
+        "version": 1, "jobID": id, "result": "resolved", "Completed": 0, "Uploaded": 0,
+        "Downloaded": 0, "Peers": 0, "torrentBytes": count,
+      ]
+      // A single read may include the end of the control header and part of the binary reply.
+      try worker.write(contentsOf: JSONSerialization.data(withJSONObject: header) + Data([10]) + content)
+      _ = shutdown(worker.fileDescriptor, SHUT_WR)
+      do {
+        let (_, body) = try await socket.exchange("status", sending: []) { (status: WorkerStatus) in
+          try status.expectedBytes(job: id, magnet: true)
+        }
+        try require(count == content.count && body == content, "broken resolved IPC body")
+      } catch ProbeError.reply where count == 0 || count > TorrentMetadata.maxBytes {
+      } catch let failure as OperationFailure where count == content.count + 1
+          && failure.step == "ipc.read-body" {
+      }
+    }
+  }
+
+  @MainActor static func checkStagingPrivacy() async throws {
+    try await checkResolvedFrames()
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try fm.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? fm.removeItem(at: root) }
+    let token = "fixture-private-key"
+    let peer = "192.0.2.120"
+    let tracker = "invalid://\(peer)/Users/fixture/announce?passkey=\(token)"
+    let secret = Data(tracker.utf8)
+    let shared = root.appendingPathComponent("Staging")
+    let id = UUID()
+    let job = shared.appendingPathComponent(id.uuidString.lowercased())
+    let payload = job.appendingPathComponent("payload")
+    let file = payload.appendingPathComponent(String(repeating: "a", count: 64))
+    try fm.createDirectory(at: payload, withIntermediateDirectories: true)
+    try Data("keep".utf8).write(to: file)
+    let sentinel = root.appendingPathComponent("input.torrent")
+    try secret.write(to: sentinel)
+    try fm.createSymbolicLink(at: shared.appendingPathComponent(UUID().uuidString.lowercased()),
+                              withDestinationURL: root)
+    try fm.createSymbolicLink(at: job.appendingPathComponent("input.torrent"),
+                              withDestinationURL: sentinel)
+    for name in ["plan.json", "resolved.torrent", ".input-" + UUID().uuidString] {
+      try secret.write(to: job.appendingPathComponent(name))
+    }
+    for _ in 0..<2 { try StagingDirectory.migrate(in: shared) }
+    try require(try fm.contentsOfDirectory(atPath: job.path) == ["payload"], "legacy secrets retained")
+    try require(try Data(contentsOf: sentinel) == secret, "followed legacy link")
+    let inventory = try StagingDirectory.usage(in: shared, check: {})
+    guard let row = inventory.first, inventory.count == 1, row.id == id, row.recognized,
+      row.files == 1, row.bytes > 0 else { throw TransferError("staging inventory") }
+    try expectError("deleted a queued job") {
+      try StagingDirectory.discard(row, in: shared, protected: [id])
+    }
+    let unexpected = payload.appendingPathComponent("unexpected")
+    try fm.createSymbolicLink(at: unexpected, withDestinationURL: sentinel)
+    try expectError("discarded changed contents") {
+      try StagingDirectory.discard(row, in: shared, protected: [])
+    }
+    try fm.removeItem(at: unexpected)
+    try require(try Data(contentsOf: file) == Data("keep".utf8), "original payload changed")
+    try StagingDirectory.discard(row, in: shared, protected: [])
+    try require(!fm.fileExists(atPath: job.path) && fm.fileExists(atPath: sentinel.path),
+                "discard touched another job")
+
+    // An unsupported tracker scheme prevents all network requests. The signed
+    // helper must still receive and parse the private input on both attempts.
+    let journal = root.appendingPathComponent("private")
+    var queue: TransferQueue! = TransferQueue(root: journal)
+    queue.load()
+    let torrent = Self.encoded("sample", [("example.txt", Data("ok".utf8))])
+    let hash = try TorrentMetadata(torrent).hash
+    let encoded = tracker.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
+    let magnet = "magnet:?xt=urn:btih:" + hash + "&tr=" + encoded
+    let key = try queue.importMagnet(magnet, folder: root)
+    let stage = try TransferSession.shared.appendingPathComponent(key.uuidString.lowercased())
+    defer { try? fm.removeItem(at: stage) }
+    for attempt in 1...2 {
+      if attempt == 2 { queue.start(key) }
+      try await wait(queue, id: key) { $0.phase == .failed && !queue.isRunning(key) }
+      try require(try fm.contentsOfDirectory(atPath: stage.path).isEmpty, "magnet left a file")
+      queue = nil
+      queue = TransferQueue(root: journal)
+      queue.load()
+      guard let saved = queue.job(key), saved.magnet == magnet, saved.diagnostics?.count == attempt,
+        saved.bookmark != nil, saved.destinationIdentity != nil,
+        saved.diagnosticText.contains("トラッカー") else { throw TransferError("private retry journal") }
+      let displayed = saved.diagnosticText + (saved.message ?? "")
+      for value in [token, peer, "/Users/", "passkey", "invalid://", "magnet:"] {
+        try require(!displayed.contains(value), "private diagnostic content")
+      }
+    }
+    try TransferSession.checkMetadataWait(.seconds(179), status: "metadata")
+    try TransferSession.checkMetadataWait(.seconds(181), status: "resolved")
+    try expectError("unbounded metadata wait") {
+      try TransferSession.checkMetadataWait(.seconds(180), status: "metadata")
+    }
+    let replacement = root.appendingPathComponent("sample.torrent")
+    try torrent.write(to: replacement)
+    try require(try await queue.importTorrent(replacement) == key, "duplicate Magnet fallback")
+    queue.start(key)
+    queue.rehash(key)
+    try require(
+      queue.job(key)?.phase == .configure && queue.job(key)?.magnet == nil &&
+        queue.job(key)?.bookmark != nil && !queue.isRunning(key),
+      "Magnet lost the chosen folder or bypassed selection")
+
+    // A journal snapshot taken before process death must not start a verification crash loop.
+    let journalFile = journal.appendingPathComponent("queue.json")
+    queue = nil
+    var state = try JSONSerialization.jsonObject(with: Data(contentsOf: journalFile)) as! [String: Any]
+    var jobs = state["jobs"] as! [[String: Any]]
+    jobs[0]["phase"] = JobPhase.verifying.rawValue
+    jobs[0]["readyToExport"] = true
+    state["jobs"] = jobs
+    state["active"] = [["id": key.uuidString, "stage": ExportStage.readingBack.rawValue, "percent": 76]]
+    try JSONSerialization.data(withJSONObject: state).write(to: journalFile, options: .atomic)
+    for _ in 0..<2 {
+      queue = TransferQueue(root: journal)
+      queue.load()
+      guard let saved = queue.job(key), saved.phase == .failed, !queue.hasWorkers,
+        saved.readyToExport == true, saved.diagnostics?.count == 3,
+        saved.diagnosticText.contains("session.interrupted"),
+        saved.diagnosticText.contains("読み戻し 76%"), !saved.diagnosticText.contains(root.path)
+      else { throw TransferError("verification crash loop or missing diagnostics") }
+      queue = nil
+    }
+    queue = TransferQueue(root: journal)
+    queue.load()
+    try queue.remove(key, staging: true)
+    print("OK: Magnet folder, timeout, same-hash fallback and interrupted verification diagnostics")
+    print("OK: legacy migration, protected Staging cleanup and private Magnet diagnostics after retry/restart")
+  }
+}

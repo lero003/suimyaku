@@ -151,32 +151,58 @@ final class ProbeSocket: Sendable {
   #endif
 
   func exchange<Q: Encodable, R: Decodable & Sendable>(_ request: Q) async throws -> R {
+    let (reply, _): (R, Data) = try await exchange(request, sending: []) { _ in 0 }
+    return reply
+  }
+
+  /// Control frames stay small. Optional binary bodies immediately follow the
+  /// newline and share the same cancellation checks and absolute deadline.
+  func exchange<Q: Encodable, R: Decodable & Sendable>(
+    _ request: Q, sending payload: [Data],
+    replyBytes: @escaping @Sendable (R) throws -> Int
+  ) async throws -> (R, Data) {
     let frame = try JSONEncoder().encode(request) + Data([10])
     guard frame.count <= 4096 else { throw ProbeError.request }
     return try await BlockingIO.run { [self] check in
       let end = ContinuousClock.now + .seconds(35)
-      var offset = 0
-      while offset < frame.count {
-        try Self.wait(connection, events: Int16(POLLOUT), until: end, check: check)
-        let n = frame.withUnsafeBytes {
-          send(connection, $0.baseAddress!.advanced(by: offset), frame.count - offset, 0)
+      for part in [frame] + payload {
+        var offset = 0
+        while offset < part.count {
+          try Self.wait(connection, events: Int16(POLLOUT), until: end, check: check)
+          let n = part.withUnsafeBytes {
+            send(connection, $0.baseAddress!.advanced(by: offset), part.count - offset, 0)
+          }
+          if n < 0 && (errno == EINTR || errno == EAGAIN) { continue }
+          guard n > 0 else { throw OperationFailure("ipc.send", n == 0 ? EPIPE : errno) }
+          offset += n
         }
-        if n < 0 && (errno == EINTR || errno == EAGAIN) { continue }
-        guard n > 0 else { throw OperationFailure("ipc.send", n == 0 ? EPIPE : errno) }
-        offset += n
       }
-      var reply = Data()
+      var header = Data()
       var buf = [UInt8](repeating: 0, count: 1024)
-      while reply.count < 4096 {
+      while header.count < 4096 {
         try Self.wait(connection, events: Int16(POLLIN), until: end, check: check)
-        let n = read(connection, &buf, min(buf.count, 4096 - reply.count))
+        let n = read(connection, &buf, min(buf.count, 4096 - header.count))
         if n < 0 && (errno == EINTR || errno == EAGAIN) { continue }
         guard n > 0 else { throw OperationFailure("ipc.read", n == 0 ? ECONNRESET : errno) }
-        reply.append(contentsOf: buf.prefix(n))
-        if let end = reply.firstIndex(of: 10) {
-          guard end == reply.count - 1 else { throw ProbeError.reply }
-          return try JSONDecoder().decode(R.self, from: reply[..<end])
+        header.append(contentsOf: buf.prefix(n))
+        guard let newline = header.firstIndex(of: 10) else { continue }
+        let reply = try JSONDecoder().decode(R.self, from: header[..<newline])
+        let count = try replyBytes(reply)
+        let tail = header[(newline + 1)...]
+        guard count >= tail.count, count <= TorrentMetadata.maxBytes else { throw ProbeError.reply }
+        var body = Data(count: count)
+        body.replaceSubrange(0..<tail.count, with: tail)
+        var offset = tail.count
+        while offset < count {
+          try Self.wait(connection, events: Int16(POLLIN), until: end, check: check)
+          let n = body.withUnsafeMutableBytes {
+            read(connection, $0.baseAddress!.advanced(by: offset), count - offset)
+          }
+          if n < 0 && (errno == EINTR || errno == EAGAIN) { continue }
+          guard n > 0 else { throw OperationFailure("ipc.read-body", n == 0 ? ECONNRESET : errno) }
+          offset += n
         }
+        return (reply, body)
       }
       throw ProbeError.reply
     }

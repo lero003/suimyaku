@@ -96,6 +96,13 @@ func (p *destinationPolicy) dial(ctx context.Context, network, address string) (
 	if err != nil {
 		return nil, err
 	}
+	d := net.Dialer{Timeout: 3 * time.Second}
+	return p.dialResolved(ctx, network, port, ips, d.DialContext)
+}
+
+func (p *destinationPolicy) dialResolved(ctx context.Context, network, port string, ips []netip.Addr,
+	dial func(context.Context, string, string) (net.Conn, error),
+) (net.Conn, error) {
 	var last error = deniedAddress
 	for _, ip := range ips {
 		if !p.allowed(ip) {
@@ -103,8 +110,7 @@ func (p *destinationPolicy) dial(ctx context.Context, network, address string) (
 		}
 	}
 	for _, ip := range ips {
-		d := net.Dialer{Timeout: 3 * time.Second}
-		c, err := d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		c, err := dial(ctx, network, net.JoinHostPort(ip.String(), port))
 		if err == nil {
 			return c, nil
 		}

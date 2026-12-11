@@ -5,6 +5,7 @@ struct TransferInspectorView: View {
   let queue: TransferQueue
   let job: TransferJob?
   let metadata: TorrentMetadata?
+  let files: [TorrentFile]
   let metadataError: String?
   @Binding var tab: InspectorTab
   @Binding var comparingHash: String
@@ -101,7 +102,10 @@ struct TransferInspectorView: View {
   @ViewBuilder
   private func overviewTab(for job: TransferJob) -> some View {
     InspectorCard(title: "保護・保存フェーズ") {
-      SecurityPipelineView(job: job)
+      SecurityPipelineView(job: job, exportStage: queue.metrics[job.id]?.exportStage)
+      if job.phase == .verifying, let stage = queue.metrics[job.id]?.exportStage {
+        infoRow("現在の工程", stage.rawValue)
+      }
       if job.published {
         Divider()
         HStack(alignment: .top, spacing: 6) {
@@ -122,6 +126,7 @@ struct TransferInspectorView: View {
       infoRow("受信合計", UIFormat.bytes(job.downloaded))
       infoRow("送信合計", UIFormat.bytes(job.uploaded))
       infoRow("保存先", job.destinationName ?? "未選択")
+      if let name = job.outputName { infoRow("保存名", name) }
       if !job.published {
         let down = job.downLimit == 0 ? "全体設定" : "\(job.downLimit) KiB/s"
         let up = job.upLimit == 0 ? "全体設定" : "\(job.upLimit) KiB/s"
@@ -137,7 +142,8 @@ struct TransferInspectorView: View {
             .uiFont(.caption)
         }
       }
-      if job.phase == .configure || (job.phase == .failed && job.magnet == nil && !job.published) {
+      if job.phase == .configure || ((job.phase == .failed || job.waitingForVolume == true)
+          && job.magnet == nil && !job.published) {
         Divider()
         Button {
           onConfigure(job)
@@ -207,39 +213,39 @@ struct TransferInspectorView: View {
   @ViewBuilder
   private func filesTab(for job: TransferJob) -> some View {
     if let m = metadata, m.hash == job.hash {
-      let realFiles = m.files.filter { !$0.padding }
-      let selectedFiles = realFiles.filter { job.selected.contains($0.id) }
-      InspectorCard(title: "選択ファイル (\(selectedFiles.count) / \(realFiles.count))") {
-        ForEach(realFiles) { file in
-          let chosen = job.selected.contains(file.id)
-          HStack(spacing: 8) {
-            Image(systemName: chosen ? "checkmark.circle.fill" : "circle")
-              .uiFont(.caption)
-              .foregroundStyle(chosen ? SuimyakuTheme.stream : .secondary.opacity(0.45))
-            Image(systemName: UIFormat.fileSymbol(for: file.path))
-              .uiFont(.caption)
-              .foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 1) {
-              Text(file.components.last ?? file.path)
-                .uiFont(.caption, weight: chosen ? .medium : .regular)
-                .lineLimit(1)
-                .truncationMode(.middle)
-              if file.components.count > 1 {
-                Text(file.components.dropLast().joined(separator: "/"))
-                  .uiFont(.caption2)
-                  .foregroundStyle(.tertiary)
+      InspectorCard(title: "選択ファイル (\(job.selected.count) / \(files.count))") {
+        LazyVStack(alignment: .leading, spacing: 7) {
+          ForEach(files) { file in
+            let chosen = job.selected.contains(file.id)
+            HStack(spacing: 8) {
+              Image(systemName: chosen ? "checkmark.circle.fill" : "circle")
+                .uiFont(.caption)
+                .foregroundStyle(chosen ? SuimyakuTheme.stream : .secondary.opacity(0.45))
+              Image(systemName: UIFormat.fileSymbol(for: file.path))
+                .uiFont(.caption)
+                .foregroundStyle(.secondary)
+              VStack(alignment: .leading, spacing: 1) {
+                Text(file.components.last ?? file.path)
+                  .uiFont(.caption, weight: chosen ? .medium : .regular)
                   .lineLimit(1)
-                  .truncationMode(.head)
+                  .truncationMode(.middle)
+                if file.components.count > 1 {
+                  Text(file.components.dropLast().joined(separator: "/"))
+                    .uiFont(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.head)
+                }
               }
+              Spacer(minLength: 4)
+              Text(UIFormat.bytes(file.length))
+                .uiFont(.caption2, monospacedDigit: true)
+                .foregroundStyle(.secondary)
             }
-            Spacer(minLength: 4)
-            Text(UIFormat.bytes(file.length))
-              .uiFont(.caption2, monospacedDigit: true)
-              .foregroundStyle(.secondary)
-          }
-          .opacity(chosen ? 1 : 0.5)
-          if file.id != realFiles.last?.id {
-            Divider()
+            .opacity(chosen ? 1 : 0.5)
+            .overlay(alignment: .bottom) {
+              if file.id != files.last?.id { Divider().offset(y: 3) }
+            }
           }
         }
       }
@@ -349,7 +355,7 @@ struct TransferInspectorView: View {
           Spacer()
           CopyFeedbackButton(
             title: "すべてコピー",
-            value: history.joined(separator: "\n"),
+            value: job.diagnosticText,
             compact: true
           )
         }

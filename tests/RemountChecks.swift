@@ -23,9 +23,17 @@ struct RemountChecks {
     try TransferChecks.require(stat(volume.path, &st) == 0, "missing mounted test volume")
 
     func export(_ id: UUID, _ dest: URL, source: URL, check: BlockingIO.Check = {}) throws {
+      let identityURL = state.appendingPathComponent(id.uuidString + ".folder")
+      let expected: FileIdentity
+      if phase == "--prepare-remount" {
+        expected = try DestinationVolume.identity(dest)
+        try JSONEncoder().encode(expected).write(to: identityURL, options: .atomic)
+      } else {
+        expected = try JSONDecoder().decode(FileIdentity.self, from: Data(contentsOf: identityURL))
+      }
       try VerifiedExport.run(
         metadata: metadata, selected: [0], staging: source, privateRoot: state,
-        destination: dest, id: id, check: check
+        destination: dest, id: id, outputName: "Saved Set", expectedDestination: expected, check: check
       ) { _ in }
     }
     switch phase {
@@ -60,6 +68,14 @@ struct RemountChecks {
       guard let receipt = try ExportReceipt.read(pendingReceipt) else {
         throw TransferError("missing receipt")
       }
+      let substitute = state.appendingPathComponent("committed")
+      try fm.createDirectory(at: substitute, withIntermediateDirectories: false)
+      do {
+        try export(committed, substitute, source: staging)
+        throw TransferError("accepted a same-named folder on a different volume")
+      } catch is DestinationUnavailable {}
+      try TransferChecks.require(try fm.contentsOfDirectory(atPath: substitute.path).isEmpty,
+        "wrote into substitute volume")
       let oldTemp = pendingFolder.appendingPathComponent(receipt.tempName)
       try TransferChecks.require(
         fm.fileExists(atPath: oldTemp.path), "missing pre-rename temporary directory")
@@ -77,7 +93,7 @@ struct RemountChecks {
       try export(pending, pendingFolder, source: staging)
       for folder in [completeFolder, pendingFolder] {
         try TransferChecks.require(
-          try Data(contentsOf: folder.appendingPathComponent("Set/file.bin")) == bytes,
+          try Data(contentsOf: folder.appendingPathComponent("Saved Set/file.bin")) == bytes,
           "incorrect recovered content")
       }
       try TransferChecks.require(

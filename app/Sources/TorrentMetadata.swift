@@ -8,8 +8,16 @@ struct TransferError: LocalizedError {
   var errorDescription: String? { message }
 }
 
+private let hexAlphabet = Array("0123456789abcdef".utf8)
+
 func hex<D: Sequence>(_ bytes: D) -> String where D.Element == UInt8 {
-  bytes.map { String(format: "%02x", $0) }.joined()
+  var result = [UInt8]()
+  result.reserveCapacity(bytes.underestimatedCount * 2)
+  for byte in bytes {
+    result.append(hexAlphabet[Int(byte >> 4)])
+    result.append(hexAlphabet[Int(byte & 15)])
+  }
+  return String(decoding: result, as: UTF8.self)
 }
 
 struct TorrentFile: Identifiable, Sendable {
@@ -39,7 +47,8 @@ private struct BDecoder {
   var nodes = 0
   let invalid = TransferError("Torrentの構造またはサイズが不正です。")
 
-  mutating func value(depth: Int = 0) throws -> BValue {
+  mutating func value(depth: Int = 0, check: BlockingIO.Check) throws -> BValue {
+    if nodes.isMultiple(of: 512) { try check() }
     nodes += 1
     guard nodes <= 1_000_000, depth <= 64, offset < data.count else { throw invalid }
     let start = offset
@@ -60,7 +69,7 @@ private struct BDecoder {
     var list: [BValue] = []
     var fields: [Data: BValue] = [:]
     while offset < data.count, data[offset] != 101 {
-      let item = try value(depth: depth + 1)
+      let item = try value(depth: depth + 1, check: check)
       if tag == 108 {
         list.append(item)
         continue
@@ -68,7 +77,7 @@ private struct BDecoder {
       guard let bytes = item.bytes, bytes.count <= 4096 else { throw invalid }
       let key = data.subdata(in: bytes)
       guard fields[key] == nil else { throw invalid }
-      fields[key] = try value(depth: depth + 1)
+      fields[key] = try value(depth: depth + 1, check: check)
     }
     guard offset < data.count else { throw invalid }
     offset += 1
@@ -93,6 +102,16 @@ private struct BDecoder {
 
 struct TorrentMetadata: Sendable {
   static let maxBytes = 32 * 1024 * 1024
+  // Filesystem separators remain separators even when a combining mark
+  // joins one to the same Swift Character.
+  static func isValidComponent(_ s: String) -> Bool {
+    !s.isEmpty && s != "." && s != ".." && s.utf8.count <= 255 &&
+      !s.unicodeScalars.contains {
+        $0 == "/" || $0 == "\\" || $0 == ":" ||
+          CharacterSet.controlCharacters.contains($0) || $0.properties.isBidiControl
+      }
+  }
+
   let name: String
   let hash: String
   let pieceLength: Int64
@@ -105,12 +124,12 @@ struct TorrentMetadata: Sendable {
   let trackers: [[String]]
   let rawInfo: Data
 
-  init(_ input: Data) throws {
+  init(_ input: Data, check: BlockingIO.Check = {}) throws {
     guard input.count <= Self.maxBytes else {throw TransferError("メタデータが32 MiBを超えています。")}
     let data = input.startIndex == 0 ? input : Data(input)
     let invalid = TransferError("対応するv1またはhybridのTorrentではありません。")
     var decoder = BDecoder(data: data)
-    let root = try decoder.value()
+    let root = try decoder.value(check: check)
     guard decoder.offset == data.count, let info = root["info"],
       let piece = info["piece length"]?.integer, piece > 0, piece <= 64 * 1024 * 1024,
       let pieces = info["pieces"]?.bytes
@@ -119,12 +138,9 @@ struct TorrentMetadata: Sendable {
       node?.bytes.flatMap { String(data: data[$0], encoding: .utf8) }
     }
     func component(_ node: BValue?) throws -> String {
-      guard let s = string(node), !s.isEmpty, s != ".", s != "..", s.utf8.count <= 255,
-        !s.contains("/"), !s.contains("\\"), !s.contains(":"),
-        !s.unicodeScalars.contains(where: {
-          CharacterSet.controlCharacters.contains($0) || $0.properties.isBidiControl
-        })
-      else { throw TransferError("保存できない名前が含まれています。") }
+      guard let s = string(node), Self.isValidComponent(s) else {
+        throw TransferError("保存できない名前が含まれています。")
+      }
       return s
     }
     let name = try component(info["name.utf-8"] ?? info["name"])
@@ -144,11 +160,16 @@ struct TorrentMetadata: Sendable {
     var offset: Int64 = 0
     var files: [TorrentFile] = []
     for (i, entry) in entries.enumerated() {
+      if i.isMultiple(of: 128) { try check() }
       guard let n = entry["length"]?.integer, n >= 0, n <= Int64.max - offset else { throw invalid }
-      let attr = string(entry["attr"]) ?? ""
-      guard !attr.contains("l"), !attr.contains("x"), entry["symlink path"] == nil else {
-        throw invalid
+      var padding = false
+      if let attributes = entry["attr"] {
+        // BEP 47 attributes are single ASCII bytes, including in Go.
+        guard let attr = string(attributes), attr.unicodeScalars.allSatisfy(\.isASCII),
+          !attr.contains("l"), !attr.contains("x") else { throw invalid }
+        padding = attr.contains("p")
       }
+      guard entry["symlink path"] == nil else { throw invalid }
       var parts = [name]
       if isMulti {
         guard let list = (entry["path.utf-8"] ?? entry["path"])?.list,
@@ -156,7 +177,7 @@ struct TorrentMetadata: Sendable {
         else { throw invalid }
         parts += try list.map(component)
       }
-      if !attr.contains("p") {
+      if !padding {
         var index = 0
         for (position, part) in parts.enumerated() {
           let leaf = position == parts.count - 1
@@ -177,7 +198,7 @@ struct TorrentMetadata: Sendable {
       }
       files.append(
         TorrentFile(
-          id: i, components: parts, offset: offset, length: n, padding: attr.contains("p")))
+          id: i, components: parts, offset: offset, length: n, padding: padding))
       offset += n
     }
     guard offset > 0, (offset - 1) / piece + 1 == Int64(pieces.count / 20), pieces.count % 20 == 0,
@@ -191,6 +212,7 @@ struct TorrentMetadata: Sendable {
     guard tiers.count <= 256,
       tiers.allSatisfy({ $0.count <= 256 && $0.allSatisfy { $0.utf8.count <= 8192 } })
     else { throw invalid }
+    try check()
     self.name = name
     self.pieceLength = piece
     self.files = files

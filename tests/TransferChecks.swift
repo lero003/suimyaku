@@ -56,6 +56,7 @@ import Foundation
     try fm.createDirectory(at: root, withIntermediateDirectories: false)
     defer { try? fm.removeItem(at: root) }
     try checkReceipt(root)
+    try await checkMagnetDestination(root)
     let members = [
       ("first.txt", Data("aa".utf8)), ("middle.txt", Data("bbbb".utf8)),
       ("last.txt", Data("ccc".utf8)),
@@ -133,7 +134,7 @@ import Foundation
         "test needs two volumes")
       if ProcessInfo.processInfo.environment["SUIMYAKU_EXPECT_LOW_SPACE"] == "1" {
         do {
-          try queue.configure(id, metadata: m, selection: [1], folder: output, up: 0, down: 0)
+          try await queue.configure(id, metadata: m, selection: [1], folder: output, up: 0, down: 0)
         } catch let failure as TransferError {
           try require(
             failure.message.contains("容量不足") && failure.message.contains("2147483648")
@@ -178,8 +179,8 @@ import Foundation
     try fm.createDirectory(at: hybridPayload, withIntermediateDirectories: true)
     try hybridContent.write(
       to: hybridPayload.appendingPathComponent(hybridMeta.files[0].storageName))
-    try queue.configure(id, metadata: m, selection: [1], folder: output, up: 0, down: 0)
-    try queue.configure(next, metadata: hybridMeta, selection: [0], folder: output, up: 0, down: 0)
+    try await queue.configure(id, metadata: m, selection: [1], folder: output, up: 0, down: 0)
+    try await queue.configure(next, metadata: hybridMeta, selection: [0], folder: output, up: 0, down: 0)
     queue.prioritize(next)
     try require(
       queue.jobs.first?.id == next && !queue.isRunning(next) && queue.job(next)?.phase == .queued,
@@ -210,11 +211,11 @@ import Foundation
     queue.rehash(id)
     try await wait(queue, id: id) { $0.phase == .paused && !queue.isRunning(id) }
     try require(queue.job(id)?.completed == 4, "rehash after verification settled")
-    try queue.configure(id, metadata: m, selection: [0], folder: output, up: 0, down: 0)
+    try await queue.configure(id, metadata: m, selection: [0], folder: output, up: 0, down: 0)
     try require(queue.job(id)?.completed == 0, "stale bytes after reselection")
     queue.pause(id)
     try await wait(queue, id: id) { _ in !queue.isRunning(id) }
-    try queue.configure(id, metadata: m, selection: [1], folder: output, up: 0, down: 0)
+    try await queue.configure(id, metadata: m, selection: [1], folder: output, up: 0, down: 0)
     let published = output.appendingPathComponent("Bundle")
     try Data("existing".utf8).write(to: published, options: .withoutOverwriting)
     try await wait(queue, id: id) { $0.phase == .failed && !queue.isRunning(id) }
@@ -423,6 +424,10 @@ import Foundation
     umask(0o077)
     do {
       let args = CommandLine.arguments
+      if args.count == 2, args[1] == "--fd-probe" {
+        try await checkFileDescriptors()
+        return
+      }
       if args.count == 4 {
         try RemountChecks(
           state: URL(fileURLWithPath: args[2]), volume: URL(fileURLWithPath: args[3])
@@ -430,6 +435,8 @@ import Foundation
         return
       }
       try require(args.count == 1, "unexpected test arguments")
+      try MetadataChecks.run()
+      try await checkStagingPrivacy()
       try await checkBulkQueueControls()
       try await checkWorkerStartup()
       try await checkSocketCancellation()

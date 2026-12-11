@@ -43,7 +43,7 @@ enum SuimyakuTheme {
     case .metadata: return "メタデータ取得"
     case .downloading: return "Staging受信"
     case .verifying:
-      let pct = Int(((metrics?.verification ?? 0) * 100).rounded())
+      let pct = Int(UIFormat.exportFraction(job, metrics) * 100)
       return pct > 0 && pct < 100 ? "検証・保存 \(pct)%" : "検証・保存中"
     case .cleanup: return "原本整理中"
     case .checking:
@@ -53,7 +53,7 @@ enum SuimyakuTheme {
       }
       return "再ハッシュ中"
     case .seeding: return "シード中"
-    case .paused: return "一時停止"
+    case .paused: return job.waitingForVolume == true ? "ドライブ待ち" : "一時停止"
     case .complete: return "保存完了"
     case .failed: return "停止"
     }
@@ -61,6 +61,20 @@ enum SuimyakuTheme {
 }
 
 enum UIFormat {
+  static func exportFraction(_ job: TransferJob, _ metrics: TransferMetrics?) -> Double {
+    min(metrics?.verification ?? 0, job.published ? 1 : 0.999)
+  }
+
+  static func waitingReason(_ job: TransferJob, _ metrics: TransferMetrics?) -> String? {
+    guard [.downloading, .metadata].contains(job.phase), let metrics, metrics.down == 0 else { return nil }
+    if metrics.peers > 0 { return "ピアに接続済みです。データの到着を待っています。" }
+    switch metrics.trackerState {
+    case "waiting": return "トラッカーに問い合わせています。応答をお待ちください。"
+    case "retrying": return "トラッカーに再接続しています。自動で再試行します。"
+    default: return "接続中のピアはありません。ピアが見つかるまで待機します。"
+    }
+  }
+
   static func bytes(_ value: Int64) -> String {
     value == 0 ? "0 B" : ByteCountFormatter.string(fromByteCount: value, countStyle: .file)
   }
@@ -263,6 +277,7 @@ extension View {
 @Observable @MainActor
 final class AppCommandsState {
   var selectedJobID: UUID?
+  var notificationJobID: UUID?
   var showInspector = false
   var inspectorTab: InspectorTab = .overview
   var showTorrentPicker = false
@@ -280,10 +295,9 @@ final class AppCommandsState {
     showTorrentPicker = true
   }
 
-  func openMagnetSheet(prefill: String? = nil) {
-    openMainWindow?()
+  func openMagnetSheet(prefill: String? = nil, publicDiscovery: Bool = false) {
     magnetInput = prefill ?? ""
-    publicMagnet = false
+    publicMagnet = publicDiscovery
     showMagnetSheet = true
   }
 
@@ -403,6 +417,7 @@ struct CopyFeedbackButton: View {
 
 struct SecurityPipelineView: View {
   let job: TransferJob
+  let exportStage: ExportStage?
 
   private struct Stage: Identifiable {
     let id: Int
@@ -422,7 +437,11 @@ struct SecurityPipelineView: View {
     switch job.phase {
     case .complete: return 4
     case .cleanup: return 3
-    case .verifying: return job.published ? 2 : 1
+    case .verifying:
+      switch exportStage {
+      case .writing, .synchronizing, .readingBack, .publishing: return 2
+      case .snapshot, .verifying, nil: return 1
+      }
     case .seeding: return 2
     case .metadata, .configure: return nil
     case .downloading, .queued, .paused, .checking, .failed:

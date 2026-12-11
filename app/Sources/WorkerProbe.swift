@@ -3,6 +3,51 @@ import CryptoKit
 import Darwin
 import Foundation
 
+// Keep the LaunchServices instance until shutdown. Numeric process IDs are
+// used only to authenticate the peer, never to signal or terminate a process.
+@MainActor
+private final class WorkerInstance {
+  private let application: NSRunningApplication
+  nonisolated let pid: pid_t
+  nonisolated let socket: ProbeSocket
+
+  init(helper: URL, listener: ProbeSocket.Listener) async throws {
+    let config = NSWorkspace.OpenConfiguration()
+    config.activates = false
+    config.createsNewApplicationInstance = true
+    config.addsToRecentItems = false
+    config.promptsUserIfNeeded = false
+    try Task.checkCancellation()
+    let worker = try await NSWorkspace.shared.openApplication(at: helper, configuration: config)
+    let id = worker.processIdentifier
+    guard id > 1, id != getpid(), let bundleID = Bundle(url: helper)?.bundleIdentifier,
+      bundleID != Bundle.main.bundleIdentifier, worker.bundleIdentifier == bundleID
+    else { throw ProbeError.launch }
+    application = worker
+    pid = id
+    do {
+      socket = try await listener.acceptWorker(pid: id)
+    } catch {
+      _ = await Task { await Self.waitForExit(worker) }.value
+      throw error
+    }
+  }
+
+  func close() async throws {
+    _ = shutdown(socket.connection, SHUT_RDWR)
+    let exited = await Task { await Self.waitForExit(application) }.value
+    guard exited else { throw ProbeError.shutdown }
+  }
+
+  private static func waitForExit(_ application: NSRunningApplication) async -> Bool {
+    let deadline = ContinuousClock.now + .seconds(6)
+    while !application.isTerminated && ContinuousClock.now < deadline {
+      try? await Task.sleep(for: .milliseconds(30))
+    }
+    return application.isTerminated
+  }
+}
+
 struct WorkerProbe {
   #if SUIMYAKU_PROBE
     static func run(
@@ -50,50 +95,22 @@ struct WorkerProbe {
   static func withWorker(shared: URL, operation: (ProbeSocket, pid_t) async throws -> Void)
     async throws
   {
-    let (pid, connection): (pid_t, Result<ProbeSocket, Error>) = try await ProbeSocket.withListener(
-      in: shared
-    ) { listener in
-      let config = NSWorkspace.OpenConfiguration()
-      config.activates = false
-      config.createsNewApplicationInstance = true
-      config.addsToRecentItems = false
-      config.promptsUserIfNeeded = false
+    // Return a single owner across the async listener boundary. A tuple of
+    // (pid, Result<socket, Error>) lost its first element in optimized builds.
+    let worker = try await ProbeSocket.withListener(in: shared) { listener in
       let helper = Bundle.main.bundleURL.appendingPathComponent(
         "Contents/Helpers/SuimyakuWorker.app")
-      try Task.checkCancellation()
-      let worker = try await NSWorkspace.shared.openApplication(at: helper, configuration: config)
-      let pid = worker.processIdentifier
-      guard pid > 1 else { throw ProbeError.launch }
-      do { return (pid, .success(try await listener.acceptWorker(pid: pid))) } catch {
-        return (pid, .failure(error))
-      }
+      return try await WorkerInstance(helper: helper, listener: listener)
     }
     let result: Result<Void, Error>
-    var connected = false
     do {
-      let socket = try connection.get()
-      connected = true
-      defer { _ = shutdown(socket.connection, SHUT_RDWR) }
       try Task.checkCancellation()
-      try await operation(socket, pid)
+      try await operation(worker.socket, worker.pid)
       result = .success(())
     } catch { result = .failure(error) }
-    // EOF cancels the engine and gives its tracker time to send stopped.
-    // Teardown also runs to completion when the enclosing task is cancelled.
-    let exited: Bool = await withCheckedContinuation { continuation in
-      DispatchQueue.global(qos: .utility).async { [connected] in
-        func gone() -> Bool { kill(pid, 0) < 0 && errno == ESRCH }
-        func wait(_ seconds: Double) -> Bool {
-          let end = ContinuousClock.now + .seconds(seconds)
-          while !gone(), ContinuousClock.now < end { usleep(20_000) }
-          return gone()
-        }
-        if !connected || !wait(4) { _ = kill(pid, SIGTERM) }
-        if !wait(1) { _ = kill(pid, SIGKILL) }
-        continuation.resume(returning: wait(1))
-      }
-    }
-    guard exited else { throw ProbeError.shutdown }
+    // IPC EOF cancels the engine. The worker owns its shutdown deadline.
+    // Wait even when this transfer has been cancelled, before reusing its slot.
+    try await worker.close()
     try result.get()
   }
 

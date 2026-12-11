@@ -3,10 +3,12 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -145,7 +147,8 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 		_, _ = w.Write(body)
 	}))
 	defer second.Close()
-	mi.AnnounceList = [][]string{{first.URL, second.URL}}
+	privateURL := second.URL + "/announce?passkey=suimyaku-test-secret"
+	mi.AnnounceList = [][]string{{first.URL, privateURL}}
 	for _, magnet := range []bool{false, true} {
 		name := "torrent"
 		if magnet {
@@ -160,24 +163,21 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 			}
 			plan := downloadPlan{Hash: mi.HashInfoBytes().HexString(), Discovery: true, Selected: []string{keyedPath(requestedPath)}}
 			if magnet {
-				plan.Magnet = "magnet:?xt=urn:btih:" + plan.Hash + "&tr=" + url.QueryEscape(first.URL) + "&tr=" + url.QueryEscape(second.URL)
-			} else if err := os.WriteFile(filepath.Join(job, "input.torrent"), encoded.Bytes(), 0600); err != nil {
-				t.Fatal(err)
+				plan.Magnet = "magnet:?xt=urn:btih:" + plan.Hash + "&tr=" + url.QueryEscape(first.URL) + "&tr=" + url.QueryEscape(privateURL)
+				encoded.Reset()
 			}
 			planBytes, err := json.Marshal(plan)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(job, "plan.json"), planBytes, 0600); err != nil {
-				t.Fatal(err)
-			}
+			input := transferInput{planBytes, encoded.Bytes()}
 			server, controller := net.Pipe()
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			ops := make(chan request)
 			exited := make(chan error, 1)
 			go func() {
 				defer server.Close()
-				exited <- runTransfer(ctx, "job", job, ops, server, false, fixtureNetwork{})
+				exited <- runTransfer(ctx, "job", job, ops, server, false, fixtureNetwork{}, input)
 			}()
 			defer func() {
 				cancel()
@@ -195,13 +195,18 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 				}
 			}()
 			_ = controller.SetReadDeadline(time.Now().Add(20 * time.Second))
-			decoder := json.NewDecoder(controller)
+			reader := bufio.NewReaderSize(controller, maxFrame)
 			rotated := false
 			delayedFinalPoll := false
 			for {
 				var s jobStatus
-				if err := decoder.Decode(&s); err != nil {
+				line, err := reader.ReadSlice('\n')
+				if err != nil || json.Unmarshal(line, &s) != nil {
 					t.Fatal("worker status", err)
+				}
+				files, err := os.ReadDir(job)
+				if err != nil || len(files) != 1 || files[0].Name() != "payload" {
+					t.Fatal("unexpected staging files", files, err)
 				}
 				switch s.Result {
 				case "retryTracker":
@@ -216,8 +221,15 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 					}
 					return
 				case "resolved":
-					resolved, err := metainfo.LoadFromFile(filepath.Join(job, "resolved.torrent"))
-					if !magnet || !rotated || err != nil || !bytes.Equal(resolved.InfoBytes, raw) {
+					if s.TorrentBytes < 1 || s.TorrentBytes > maxTorrent {
+						t.Fatal("missing IPC payload")
+					}
+					body := make([]byte, s.TorrentBytes)
+					if _, err := io.ReadFull(reader, body); err != nil {
+						t.Fatal(err)
+					}
+					resolved, err := metainfo.Load(bytes.NewReader(body))
+					if !magnet || !rotated || err != nil || !bytes.Equal(resolved.InfoBytes, raw) || !bytes.Contains(body, []byte(privateURL)) {
 						t.Fatal("incorrect metadata", err)
 					}
 					files, err := os.ReadDir(filepath.Join(job, "payload"))
@@ -254,6 +266,74 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 				case ops <- request{JobID: "job", Op: "status"}:
 				case <-ctx.Done():
 					t.Fatal(ctx.Err())
+				}
+			}
+		})
+	}
+	if !hybrid {
+		t.Run("unwritable-payload", func(t *testing.T) {
+			// Preserve a directory occupying the selected file. The engine
+			// must report a write error instead of polling "receiving" forever.
+			job := t.TempDir()
+			name := keyedPath(requestedPath)
+			blocked := filepath.Join(job, "payload", name)
+			tracker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// The initial file layout must be valid when storage opens.
+				// Introduce the error before returning the seed address.
+				if r.URL.Query().Get("event") == "started" {
+					if err := os.Mkdir(blocked, 0700); err != nil {
+						t.Error(err)
+					}
+				}
+				body, _ := bencode.Marshal(map[string]any{"interval": 60, "peers": string(peer)})
+				_, _ = w.Write(body)
+			}))
+			defer tracker.Close()
+			withTracker := mi
+			withTracker.AnnounceList = [][]string{{tracker.URL}}
+			var encoded bytes.Buffer
+			if err := withTracker.Write(&encoded); err != nil {
+				t.Fatal(err)
+			}
+			plan, err := json.Marshal(downloadPlan{Hash: mi.HashInfoBytes().HexString(), Selected: []string{name}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			server, controller := net.Pipe()
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			ops := make(chan request)
+			exited := make(chan error, 1)
+			go func() {
+				defer server.Close()
+				exited <- runTransfer(ctx, "job", job, ops, server, false, fixtureNetwork{}, transferInput{plan, encoded.Bytes()})
+			}()
+			defer func() { cancel(); controller.Close(); <-exited }()
+			_ = controller.SetReadDeadline(time.Now().Add(10 * time.Second))
+			reader := json.NewDecoder(controller)
+			for {
+				var status jobStatus
+				if err := reader.Decode(&status); err != nil {
+					t.Fatal(err)
+				}
+				if status.Result == "writeFailed" {
+					st, err := os.Stat(blocked)
+					if err != nil || !st.IsDir() {
+						t.Fatal("existing directory changed")
+					}
+					return
+				}
+				if status.Result != "checking" && status.Result != "receiving" {
+					t.Fatal(status.Result)
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				case <-time.After(50 * time.Millisecond):
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				case ops <- request{JobID: "job", Op: "status"}:
 				}
 			}
 		})

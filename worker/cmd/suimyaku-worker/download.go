@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	g "github.com/anacrolix/generics"
@@ -42,24 +43,10 @@ type jobStatus struct {
 	Peers                           int
 	PeerAddresses                   []string
 	TrackerHost                     string
+	TrackerState                    string `json:"TrackerState,omitempty"`
+	TorrentBytes                    int    `json:"torrentBytes,omitempty"`
 }
 
-func loadBounded(path string, limit int64) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() || st.Size() > limit {
-		return nil, errProtocol
-	}
-	data, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil || int64(len(data)) != st.Size() {
-		return nil, errProtocol
-	}
-	return data, nil
-}
 func keyedPath(s string) string { sum := sha256.Sum256([]byte(s)); return hex.EncodeToString(sum[:]) }
 func safeTrackers(tiers [][]string) [][]string {
 	var good [][]string
@@ -67,7 +54,7 @@ func safeTrackers(tiers [][]string) [][]string {
 		var urls []string
 		for _, raw := range tier {
 			u, e := url.Parse(raw)
-			if e == nil && u.Hostname() != "" && (u.Scheme == "https" || u.Scheme == "http" || u.Scheme == "udp") {
+			if e == nil && u.Hostname() != "" && len(u.Hostname()) <= 253 && (u.Scheme == "https" || u.Scheme == "http" || u.Scheme == "udp") {
 				urls = append(urls, raw)
 			}
 		}
@@ -118,17 +105,17 @@ func limiter(bytesPerSecond int) *rate.Limiter {
 	}
 	return rate.NewLimiter(rate.Limit(bytesPerSecond), 128*1024)
 }
-func downloadSession(ctx context.Context, id, job string, ops <-chan request, conn net.Conn, checkOnly bool) error {
+func downloadSession(ctx context.Context, id, job string, ops <-chan request, conn net.Conn, checkOnly bool, input transferInput) error {
 	policy, err := newPolicy()
 	if err != nil {
 		return err
 	}
-	return runTransfer(ctx, id, job, ops, conn, checkOnly, policy)
+	return runTransfer(ctx, id, job, ops, conn, checkOnly, policy, input)
 }
 
-func runTransfer(ctx context.Context, id, job string, ops <-chan request, conn net.Conn, checkOnly bool, policy transferNetwork) error {
+func runTransfer(ctx context.Context, id, job string, ops <-chan request, conn net.Conn, checkOnly bool, policy transferNetwork, input transferInput) error {
 	for attempt := 0; ; attempt++ {
-		err := downloadAttempt(ctx, id, job, ops, conn, attempt, checkOnly, policy)
+		err := downloadAttempt(ctx, id, job, ops, conn, attempt, checkOnly, policy, input)
 		if !errors.Is(err, errRotateTracker) {
 			return err
 		}
@@ -140,19 +127,30 @@ func runTransfer(ctx context.Context, id, job string, ops <-chan request, conn n
 	}
 }
 
-func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, conn net.Conn, attempt int, checkOnly bool, policy transferNetwork) error {
+func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, conn net.Conn, attempt int, checkOnly bool, policy transferNetwork, input transferInput) error {
+	var peers *privatePeers
 	status := jobStatus{Version: 1, JobID: id, Result: "receiving"}
 	send := func() error {
+		status.TrackerState = ""
+		if peers != nil {
+			switch peers.tracking.Load() {
+			case trackerWaiting:
+				status.TrackerState = "waiting"
+			case trackerRetrying:
+				status.TrackerState = "retrying"
+			}
+		}
 		conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		return json.NewEncoder(conn).Encode(status)
+		line, err := json.Marshal(status)
+		if err != nil || len(line) >= maxFrame {
+			return errProtocol
+		}
+		_, err = conn.Write(append(line, '\n'))
+		return err
 	}
 	failed := func(reason string) error { status.Result = reason; return send() }
-	data, err := loadBounded(filepath.Join(job, "plan.json"), 4<<20)
-	if err != nil {
-		return failed("invalid")
-	}
 	var plan downloadPlan
-	if json.Unmarshal(data, &plan) != nil || len(plan.Selected) > 50_000 || len(plan.Hash) != 40 || len(plan.Magnet) > 16384 {
+	if json.Unmarshal(input.plan, &plan) != nil || (plan.Magnet == "") != (len(input.torrent) > 0) || len(plan.Selected) > 50_000 || len(plan.Hash) != 40 || len(plan.Magnet) > 16384 {
 		return failed("invalid")
 	}
 	var spec torrent.TorrentSpec
@@ -167,11 +165,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		spec.Trackers = safeTrackers(m.Trackers)
 		spec.DeferStorageOpen = true
 	} else {
-		raw, err := loadBounded(filepath.Join(job, "input.torrent"), 32<<20)
-		if err != nil {
-			return failed("invalid")
-		}
-		mi, err := metainfo.Load(bytes.NewReader(raw))
+		mi, err := metainfo.Load(bytes.NewReader(input.torrent))
 		if err != nil {
 			return failed("invalid")
 		}
@@ -276,6 +270,8 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		spec.DisallowDataDownload = true
 		spec.DisallowDataUpload = true
 		spec.IgnoreUnverifiedPieceCompletion = true
+		// The explicit, cancellable VerifyDataContext below is the only scan.
+		spec.DisableInitialPieceCheck = true
 	}
 	if plan.ListenPort != 0 && (plan.ListenPort < 1024 || plan.ListenPort > 65535) {
 		return failed("invalid")
@@ -308,7 +304,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		return failed("network")
 	}
 	defer cl.Close()
-	peers := &privatePeers{policy: policy}
+	peers = &privatePeers{policy: policy}
 	if restricted {
 		cl.AddDialer(peers)
 	}
@@ -329,6 +325,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	if metadataOnly {
 		status.Result = "metadata"
 		for {
+			status.Peers = t.Stats().ActivePeers
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -338,20 +335,17 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 				var output bytes.Buffer
 				mi := t.Metainfo()
 				mi.AnnounceList = allTrackers
-				if err := mi.Write(&output); err != nil || output.Len() > 32<<20 {
+				if err := mi.Write(&output); err != nil || output.Len() > maxTorrent {
 					return failed("invalid")
 				}
-				f, err := os.OpenFile(filepath.Join(job, "resolved.torrent"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-				if err != nil {
-					return failed("storage")
-				}
-				_, err = f.Write(output.Bytes())
-				closeErr := f.Close()
-				if err != nil || closeErr != nil {
-					return failed("storage")
-				}
 				status.Result = "resolved"
-				return send()
+				status.TorrentBytes = output.Len()
+				if err := send(); err != nil {
+					return err
+				}
+				conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+				_, err := output.WriteTo(conn)
+				return err
 			default:
 			}
 			if err := send(); err != nil {
@@ -370,16 +364,21 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	for _, f := range t.Files() {
 		if selected[keyedPath(f.Path())] {
 			files = append(files, f)
-			if !checkOnly {
-				f.Download()
-			}
 		}
 	}
 	if len(files) == 0 || len(files) != len(selected) {
 		return failed("invalid")
 	}
 	spaceStopped := false
+	var writeFailed atomic.Bool
 	if !checkOnly {
+		// The library's default handler silently disables downloading. Surface
+		// that condition on the next status poll without logging file paths.
+		t.SetOnWriteChunkError(func(error) {
+			if !writeFailed.Swap(true) {
+				t.DisallowDataDownload()
+			}
+		})
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		spaceTick = ticker.C
@@ -391,6 +390,26 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 			}
 		}
 		stopForSpace()
+		if !spaceStopped {
+			// Files are in torrent order. Merge shared boundary pieces before
+			// setting priorities, especially for large collections of tiny files.
+			begin, end := 0, 0
+			for _, f := range files {
+				if f.Length() == 0 {
+					continue
+				}
+				if start := f.BeginPieceIndex(); start > end {
+					if end > begin {
+						t.DownloadPieces(begin, end)
+					}
+					begin = start
+				}
+				end = max(end, f.EndPieceIndex())
+			}
+			if end > begin {
+				t.DownloadPieces(begin, end)
+			}
+		}
 	}
 	var verified chan error
 	if checkOnly {
@@ -400,6 +419,9 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	for {
 		if spaceStopped {
 			return failed("space")
+		}
+		if writeFailed.Load() {
+			return failed("writeFailed")
 		}
 		stats := t.Stats()
 		status.Peers = stats.ActivePeers
@@ -423,7 +445,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 				done = false
 			}
 		}
-		if done {
+		if done && !checkOnly {
 			for _, f := range files {
 				for _, p := range f.State() {
 					if !p.Complete {

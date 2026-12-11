@@ -114,9 +114,43 @@ $(CHECK_BIN): Makefile $(SWIFT_HEADER) .build/signed $(CHECK_TESTS) $(CHECK_SRC)
 	plutil -replace CFBundleIdentifier -string dev.suimyaku.checks "$(CHECK_APP)/Contents/Info.plist"
 	plutil -remove CFBundleURLTypes "$(CHECK_APP)/Contents/Info.plist"
 	plutil -remove CFBundleDocumentTypes "$(CHECK_APP)/Contents/Info.plist"
-	xcrun swiftc -swift-version 6 -import-objc-header "$(SWIFT_HEADER)" -target $$(uname -m)-apple-macos14.0 -parse-as-library $(CHECK_SRC) $(CHECK_TESTS) -o "$@"
+	# Exercise worker teardown with the same optimization as the distributed app.
+	xcrun swiftc -O -swift-version 6 -import-objc-header "$(SWIFT_HEADER)" -target $$(uname -m)-apple-macos14.0 -parse-as-library $(CHECK_SRC) $(CHECK_TESTS) -o "$@"
 	codesign --force --sign - --options runtime --entitlements app/Config/Main.entitlements "$(CHECK_APP)"
 
 .PHONY: volume-checks
 volume-checks: transfer-checks
 	scripts/check-volumes.sh "$(CHECK_BIN)"
+
+# Standalone sandbox experiment. Do not rebuild/register the user's app or
+# touch the normal staging root. Reuse the test bundle when already present.
+FD_DIR := .build/fdprobe
+FD_APP := $(FD_DIR)/FDChecks.app
+FD_HELPER := $(FD_APP)/Contents/Helpers/SuimyakuWorker.app
+FD_WORKER := $(FD_HELPER)/Contents/Helpers/suimyaku-worker
+.PHONY: fd-checks
+fd-checks:
+	mkdir -p "$(FD_DIR)"
+ifneq ($(wildcard $(CHECK_APP)),)
+	ditto "$(CHECK_APP)" "$(FD_APP)"
+endif
+	mkdir -p "$(FD_APP)/Contents/MacOS" "$(FD_HELPER)/Contents/MacOS" "$(FD_HELPER)/Contents/Helpers"
+	cp app/Info.plist "$(FD_APP)/Contents/Info.plist"
+	plutil -replace CFBundleIdentifier -string dev.suimyaku.fdchecks "$(FD_APP)/Contents/Info.plist"
+	plutil -replace CFBundleExecutable -string TransferChecks "$(FD_APP)/Contents/Info.plist"
+	plutil -remove CFBundleURLTypes "$(FD_APP)/Contents/Info.plist"
+	plutil -remove CFBundleDocumentTypes "$(FD_APP)/Contents/Info.plist"
+	plutil -remove UTImportedTypeDeclarations "$(FD_APP)/Contents/Info.plist"
+	cp app/Config/WorkerInfo.plist "$(FD_HELPER)/Contents/Info.plist"
+	plutil -replace CFBundleIdentifier -string dev.suimyaku.fdchecks.worker "$(FD_HELPER)/Contents/Info.plist"
+	sed 's/SuimyakuStaging/SuimyakuFDChecks/g' app/Config/Main.entitlements > "$(FD_DIR)/Main.entitlements"
+	sed 's/SuimyakuStaging/SuimyakuFDChecks/g' app/Config/Worker.entitlements > "$(FD_DIR)/Worker.entitlements"
+	/usr/libexec/PlistBuddy -c 'Delete :com.apple.security.temporary-exception.files.home-relative-path.read-write' -c 'Delete :com.apple.security.network.client' -c 'Delete :com.apple.security.network.server' "$(FD_DIR)/Worker.entitlements"
+	xcrun swiftc -swift-version 6 -D FD_CHECKS -import-objc-header tests/FDProbe.h -target $$(uname -m)-apple-macos14.0 -parse-as-library $(CHECK_SRC) $(CHECK_TESTS) -o "$(FD_APP)/Contents/MacOS/TransferChecks"
+	xcrun swiftc -target $$(uname -m)-apple-macos14.0 worker/launcher/main.swift -o "$(FD_HELPER)/Contents/MacOS/WorkerLauncher"
+	"$(GO)" -C worker build -trimpath -tags suimyaku_probe -o "$(abspath $(FD_WORKER))" ./fdprobe
+	codesign --force --sign - --options runtime --entitlements app/Config/Inherit.entitlements "$(FD_WORKER)"
+	codesign --force --sign - --options runtime --entitlements "$(FD_DIR)/Worker.entitlements" "$(FD_HELPER)"
+	codesign --force --sign - --options runtime --entitlements "$(FD_DIR)/Main.entitlements" "$(FD_APP)"
+	codesign --verify --deep --strict "$(FD_APP)"
+	"$(FD_APP)/Contents/MacOS/TransferChecks" --fd-probe

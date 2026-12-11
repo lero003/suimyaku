@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anacrolix/torrent"
@@ -15,12 +17,19 @@ import (
 
 var errRotateTracker = errors.New("private tracker announce failed")
 
+const (
+	trackerIdle int32 = iota
+	trackerWaiting
+	trackerRetrying
+)
+
 // Each private tracker gets a separate client, peer cache and allow-list.
 // Every outbound BitTorrent dial, including extension-initiated ones, goes here.
 type privatePeers struct {
-	policy transferNetwork
-	mu     sync.RWMutex
-	peers  map[netip.AddrPort]bool
+	policy   transferNetwork
+	mu       sync.RWMutex
+	peers    map[netip.AddrPort]bool
+	tracking atomic.Int32
 }
 
 func (p *privatePeers) DialerNetwork() string { return "tcp" }
@@ -78,8 +87,24 @@ func retryPrivateAnnounce(ctx context.Context, started, hasNext bool, announce f
 	}
 }
 
+func privateTrackerRedirect(req *http.Request, via []*http.Request) error {
+	// The library checks the original scheme. Also protect HTTP -> HTTPS
+	// upgrades from being downgraded later in the same redirect chain.
+	if len(via) == 0 || (via[len(via)-1].URL.Scheme == "https" && req.URL.Scheme != "https") {
+		return deniedAddress
+	}
+	return trackerHTTP.DefaultCheckRedirect(req, via)
+}
+
+func newPrivateTracker(raw string, policy transferNetwork) (tracker.Client, error) {
+	return tracker.NewClient(raw, tracker.NewClientOpts{
+		Http:         trackerHTTP.NewClientOpts{DialContext: policy.dial, CheckRedirect: privateTrackerRedirect},
+		ListenPacket: policy.listen,
+	})
+}
+
 func announcePrivate(ctx context.Context, raw string, cl *torrent.Client, t *torrent.Torrent, p *privatePeers, hasNext bool) error {
-	c, err := tracker.NewClient(raw, tracker.NewClientOpts{Http: trackerHTTP.NewClientOpts{DialContext: p.policy.dial}, ListenPacket: p.policy.listen})
+	c, err := newPrivateTracker(raw, p.policy)
 	if err != nil {
 		return err
 	}
@@ -122,8 +147,15 @@ func announcePrivate(ctx context.Context, raw string, cl *torrent.Client, t *tor
 		_, _ = announce(context.Background(), 2*time.Second)
 	}()
 	for {
+		p.tracking.Store(trackerWaiting)
 		response, err := retryPrivateAnnounce(ctx, started, hasNext, func() (tracker.AnnounceResponse, error) {
-			return announce(ctx, 15*time.Second)
+			response, err := announce(ctx, 15*time.Second)
+			if err != nil {
+				p.tracking.Store(trackerRetrying)
+			} else {
+				p.tracking.Store(trackerIdle)
+			}
+			return response, err
 		})
 		if err != nil {
 			return err

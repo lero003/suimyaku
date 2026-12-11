@@ -4,6 +4,48 @@ import Foundation
 import os
 
 extension TransferChecks {
+  @MainActor static func checkMagnetDestination(_ root: URL) async throws {
+    let fm = FileManager.default
+    let folder = root.appendingPathComponent("magnet-output")
+    let journal = root.appendingPathComponent("magnet-journal")
+    try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+    let raw = encoded("magnet-test", [("a.txt", Data("test".utf8))])
+    let metadata = try TorrentMetadata(raw)
+    let magnet = "magnet:?xt=urn:btih:" + metadata.hash
+    let identity = try DestinationVolume.identity(folder)
+    var queue: TransferQueue! = TransferQueue(root: journal)
+    queue.load()
+    let id = try queue.importMagnet(magnet, folder: folder, expectedDestination: identity)
+    // Pause before the first suspension so this fixture never contacts a tracker.
+    queue.pause(id)
+    try await wait(queue, id: id) { _ in !queue.isRunning(id) }
+    try require(queue.job(id)?.destinationIdentity?.matches(identity) == true,
+      "Magnet lost its chosen destination")
+    queue.rehash(id)
+    try require(!queue.isRunning(id), "started a rehash before metadata was available")
+    try expectError("ignored a substituted Magnet destination") {
+      _ = try queue.importMagnet(magnet, folder: root, expectedDestination: identity)
+    }
+    let torrent = root.appendingPathComponent("magnet-replacement.torrent")
+    try raw.write(to: torrent)
+    try require(try await queue.importTorrent(torrent) == id, "failed to resolve existing job")
+    queue.start(id)
+    queue.rehash(id)
+    try require(queue.job(id)?.phase == .configure && !queue.isRunning(id),
+      "folder bookmark allowed transfer before user file selection")
+    queue = nil
+    queue = TransferQueue(root: journal)
+    queue.load()
+    _ = try queue.importMagnet(magnet, folder: root)
+    try require(queue.job(id)?.bookmark != nil && queue.job(id)?.destinationIdentity?.matches(identity) == true,
+      "duplicate Magnet replaced a resolved job destination")
+    for _ in 0..<8 {
+      queue.metrics[UUID()] = TransferMetrics(down: Int64.max / 2, up: Int64.max / 2)
+    }
+    try require(queue.totalDownRate == Int64.max && queue.totalUpRate == Int64.max,
+      "aggregate rate overflow")
+  }
+
   static func checkReceipt(_ root: URL) throws {
     let fm = FileManager.default
     let folder = root.appendingPathComponent("receipt-checks")
@@ -18,6 +60,82 @@ extension TransferChecks {
     raw += Data("ee".utf8)
     let metadata = try TorrentMetadata(raw)
     try bytes.write(to: payload.appendingPathComponent(metadata.files[0].storageName))
+    let checks = OSAllocatedUnfairLock(initialState: 0)
+    let wide = encoded("many", (0..<1_024).map { (String($0), Data([1])) })
+    do {
+      _ = try TorrentMetadata(wide) {
+        let count = checks.withLock { $0 += 1; return $0 }
+        if count == 2 { throw CancellationError() }
+      }
+      throw TransferError("large metadata parse ignored cancellation")
+    } catch is CancellationError {}
+    let sizes = try SelectionSize(metadata: TorrentMetadata(encoded("Group", [
+      ("a", Data(count: 2)), ("b", Data(count: 4)), ("c", Data(count: 3))
+    ])), selected: [1])
+    try require(sizes.output == 4 && sizes.staging == 8, "adjacent piece bytes missing from forecast")
+    let combined = CapacityForecast.estimate(stagingFree: VerifiedExport.reserve + 22,
+      outputFree: VerifiedExport.reserve + 22, sameVolume: true, receiving: 8, writing: 4,
+      stagingReservations: 6, outputReservations: 5)
+    try require(combined.volumes.count == 1 && combined.volumes[0].shortfall == 1,
+      "same-volume peak and reservations")
+    let separate = CapacityForecast.estimate(stagingFree: VerifiedExport.reserve + 14,
+      outputFree: VerifiedExport.reserve + 7, sameVolume: false, receiving: 8, writing: 4,
+      stagingReservations: 6, outputReservations: 5)
+    try require(separate.volumes.map(\.shortfall) == [0, 2], "per-volume shortfalls")
+
+    let cancelID = UUID()
+    let cancel = OSAllocatedUnfairLock(initialState: false)
+    do {
+      try VerifiedExport.run(metadata: metadata, selected: [0], staging: staging, privateRoot: folder,
+        destination: destination, id: cancelID, outputName: "interrupted.bin",
+        check: {
+          if cancel.withLock({ $0 }) { throw CancellationError() }
+        }) { update in
+          if update.stage == .writing && update.fraction > 0.32 { cancel.withLock { $0 = true } }
+        }
+      throw TransferError("export ignored cancellation during writing")
+    } catch is CancellationError {}
+    try require(try fm.contentsOfDirectory(atPath: destination.path).isEmpty
+      && fm.fileExists(atPath: payload.appendingPathComponent(metadata.files[0].storageName).path),
+      "interrupted export published output or discarded source")
+    try VerifiedExport.run(metadata: metadata, selected: [0], staging: staging, privateRoot: folder,
+      destination: destination, id: cancelID, outputName: "interrupted.bin") { _ in }
+    try require(try Data(contentsOf: destination.appendingPathComponent("interrupted.bin")) == bytes,
+      "explicit export retry failed")
+
+    let alternate = "renamed.bin"
+    let aliasID = UUID()
+    let progress = OSAllocatedUnfairLock(initialState: [ExportProgress]())
+    try VerifiedExport.run(metadata: metadata, selected: [0], staging: staging, privateRoot: folder,
+      destination: destination, id: aliasID, outputName: alternate) { update in
+      progress.withLock { $0.append(update) }
+    }
+    let updates = progress.withLock { $0 }
+    try require(updates.map(\.fraction) == updates.map(\.fraction).sorted()
+      && updates.last?.fraction == 1 && updates.dropLast().allSatisfy { $0.fraction < 1 }
+      && Set(updates.map(\.stage)) == [.snapshot, .verifying, .writing, .synchronizing, .readingBack, .publishing],
+      "export stages or premature completion")
+    guard let alias = try ExportReceipt.read(ExportReceipt.location(folder, aliasID)) else {
+      throw TransferError("missing alternate-name receipt")
+    }
+    try require(alias.outputName == alternate, "alternate name not recorded")
+    let wrongFolder = folder.appendingPathComponent("other-volume-or-directory")
+    try fm.createDirectory(at: wrongFolder, withIntermediateDirectories: false)
+    let expected = try DestinationVolume.identity(destination)
+    try expectError("accepted a substituted destination directory") {
+      try VerifiedExport.run(metadata: metadata, selected: [0], staging: staging, privateRoot: folder,
+        destination: wrongFolder, outputName: alternate, expectedDestination: expected) { _ in }
+    }
+    try require(try fm.contentsOfDirectory(atPath: wrongFolder.path).isEmpty, "wrote into a replacement")
+    try expectError("overwrote an existing alias") {
+      try VerifiedExport.run(metadata: metadata, selected: [0], staging: staging, privateRoot: folder,
+        destination: destination, outputName: alternate) { _ in }
+    }
+    try VerifiedExport.run(metadata: metadata, selected: [0], staging: wrongFolder, privateRoot: folder,
+      destination: destination, id: aliasID, outputName: alternate) { _ in }
+    try require(try Data(contentsOf: destination.appendingPathComponent(alternate)) == bytes,
+      "alternate name failed recovery")
+
     let id = UUID()
     try VerifiedExport.run(
       metadata: metadata, selected: [0], staging: staging, privateRoot: folder,
@@ -29,6 +147,7 @@ extension TransferChecks {
     let directory = open(destination.path, O_DIRECTORY | O_RDONLY | O_NOFOLLOW)
     guard directory >= 0 else { throw OperationFailure("test.open") }
     defer { close(directory) }
+    try alias.verifyOutput(metadata, parent: directory, check: {})
     let current = try FileIdentity(fd: directory)
     var legacy =
       try JSONSerialization.jsonObject(with: JSONEncoder().encode(receipt.destination))

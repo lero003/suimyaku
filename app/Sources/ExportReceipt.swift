@@ -2,7 +2,17 @@ import CryptoKit
 import Darwin
 import Foundation
 
-struct FileIdentity: Codable {
+extension FileHandle {
+  /// Verification can take hours on a utility queue. Drain Foundation's temporary
+  /// read objects per chunk rather than at the end of the whole export.
+  func verificationChunk(upToCount bytes: Int, step: String) throws -> Data? {
+    try autoreleasepool {
+      try OperationFailure.performing(step) { try read(upToCount: bytes) }
+    }
+  }
+}
+
+struct FileIdentity: Codable, Sendable {
   // device is retained to read receipts written before volume IDs were recorded.
   private let device: dev_t
   private let volumeUUID: UUID?
@@ -50,6 +60,10 @@ struct FileIdentity: Codable {
 
   func matches(_ current: Self?) -> Bool {
     guard let current, sameNode(as: current) else { return false }
+    return sameVolume(as: current)
+  }
+
+  func sameVolume(as current: Self) -> Bool {
     if let volumeUUID { return volumeUUID == current.volumeUUID }
     if let filesystemID { return filesystemID == current.filesystemID }
     return device == current.device
@@ -85,6 +99,7 @@ struct ExportReceipt: Codable {
   let hash: String
   let selected: Set<Int>
   let destination: FileIdentity
+  var outputName: String?
   var temporary: FileIdentity?
   var final: FileIdentity?
   var digests: [Int: String] = [:]
@@ -123,7 +138,7 @@ struct ExportReceipt: Codable {
     var digest = SHA256()
     while true {
       try check()
-      guard let data = try OperationFailure.performing(step, { try file.read(upToCount: 1 << 20) }),
+      guard let data = try file.verificationChunk(upToCount: 1 << 20, step: step),
         !data.isEmpty
       else { break }
       try onRead(data.count)
@@ -142,6 +157,11 @@ struct ExportReceipt: Codable {
     else {
       throw TransferError("保存記録が一致しません。")
     }
+    let name = outputName ?? metadata.name
+    let current = try FileIdentity(fd: parent)
+    guard TorrentMetadata.isValidComponent(name),
+      destination.matches(current) || destination.isLegacyRemountCandidate(current)
+    else { throw TransferError("保存時と同じ保存先を接続してください。") }
     let mismatch = TransferError("保存済みファイルの内容が検証記録と一致しません。")
     let total = files.reduce(Int64(0)) { $0 + $1.length }
     var verifiedBytes: Int64 = 0
@@ -153,13 +173,14 @@ struct ExportReceipt: Codable {
       var fd = dup(parent)
       guard fd >= 0 else { throw OperationFailure("verify.open-directory") }
       defer { close(fd) }
-      for part in file.components.dropLast() {
+      let parts = [name] + file.components.dropFirst()
+      for part in parts.dropLast() {
         let child = openat(fd, part, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard child >= 0 else { throw OperationFailure("verify.open-directory") }
         close(fd)
         fd = child
       }
-      let leaf = openat(fd, file.components.last!, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+      let leaf = openat(fd, parts.last!, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
       guard leaf >= 0 else { throw OperationFailure("verify.open-file") }
       let reader = FileHandle(fileDescriptor: leaf, closeOnDealloc: true)
       var st = stat()

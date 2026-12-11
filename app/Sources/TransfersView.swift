@@ -2,29 +2,27 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-private struct SetupTarget: Identifiable {
-  let id: UUID
-  let metadata: TorrentMetadata
-}
-
 struct TransfersView: View {
   @Bindable var queue: TransferQueue
   @Bindable var commands: AppCommandsState
 
   @Environment(\.openWindow) private var openWindow
+  @Environment(\.controlActiveState) private var windowState
   @Environment(\.uiFontScale) private var fontScale
   @State private var filter: TransferFilter = .all
   @State private var searchText = ""
   @FocusState private var searchFocused: Bool
-  @State private var setup: SetupTarget?
+  @State private var setup: TransferJob?
   @State private var bandwidth: TransferJob?
   @State private var deletionTarget: TransferJob?
   @State private var comparingHash = ""
   @State private var stagingBytes: Int64 = 0
   @State private var detailMetadata: TorrentMetadata?
+  @State private var detailFiles: [TorrentFile] = []
   @State private var metadataError: String?
   @State private var dropTargeted = false
   @State private var mainViewVisible = false
+  @State private var pendingMagnetSetup: UUID?
 
   private var selectedJob: TransferJob? {
     queue.job(commands.selectedJobID)
@@ -42,10 +40,48 @@ struct TransfersView: View {
   }
 
   var body: some View {
+    commandControls
+      .onChange(of: readyMagnetSetup) { _, id in
+        guard let id, let job = queue.job(id) else { return }
+        pendingMagnetSetup = nil
+        configure(job)
+      }
+      .onChange(of: commands.selectedJobID) { _, id in
+        if let id, queue.job(id)?.magnet != nil {
+          pendingMagnetSetup = id
+        } else if pendingMagnetSetup != id {
+          pendingMagnetSetup = nil
+        }
+      }
+  }
+
+  private var readyMagnetSetup: UUID? {
+    guard mainViewVisible, windowState == .key, !searchFocused, setup == nil, bandwidth == nil,
+      deletionTarget == nil, !commands.showMagnetSheet, !commands.showTorrentPicker, queue.notice == nil,
+      let id = pendingMagnetSetup, commands.selectedJobID == id, queue.job(id)?.phase == .configure,
+      !queue.isRunning(id) else { return nil }
+    return id
+  }
+
+  private var commandControls: some View {
     transferDialogs
+      .onChange(of: commands.notificationJobID, initial: true) {
+        guard let id = commands.notificationJobID else { return }
+        commands.notificationJobID = nil
+        if queue.job(id) != nil {
+          selectImported(id)
+          commands.openInspector(tab: .overview)
+        } else {
+          queue.notice = "この転送はすでに一覧から削除されています。"
+        }
+      }
       .onChange(of: filteredJobs.map(\.id)) { _, visibleIDs in
         if let id = commands.selectedJobID, !visibleIDs.contains(id) {
-          commands.selectedJobID = nil
+          if pendingMagnetSetup == id, queue.job(id)?.phase == .configure, !searchFocused {
+            selectImported(id)
+          } else {
+            commands.selectedJobID = nil
+          }
         }
       }
       .onChange(of: commands.requestFocusSearchCount) {
@@ -95,6 +131,7 @@ struct TransfersView: View {
     .onAppear { mainViewVisible = true }
     .onDisappear {
       mainViewVisible = false
+      pendingMagnetSetup = nil
       commands.selectedJobID = nil
       deletionTarget = nil
     }
@@ -107,6 +144,7 @@ struct TransfersView: View {
           queue: queue,
           job: selectedJob,
           metadata: detailMetadata,
+          files: detailFiles,
           metadataError: metadataError,
           tab: $commands.inspectorTab,
           comparingHash: $comparingHash,
@@ -123,20 +161,17 @@ struct TransfersView: View {
 
   private func loadInspectorMetadata() async {
     detailMetadata = nil
+    detailFiles = []
     metadataError = nil
     comparingHash = ""
     guard commands.showInspector, let id = commands.selectedJobID, queue.job(id)?.magnet == nil
     else { return }
-    let url = queue.inputURL(id)
     do {
-      let parsed = try await BlockingIO.run { check in
-        let data = try readBoundedFile(url, limit: TorrentMetadata.maxBytes)
-        try check()
-        return try TorrentMetadata(data)
-      }
+      let parsed = try await queue.metadata(id)
       guard !Task.isCancelled else { return }
       if parsed.hash == selectedJob?.hash {
         detailMetadata = parsed
+        detailFiles = parsed.files.filter { !$0.padding }
       } else {
         metadataError = "保存されたメタデータのInfoHashが一致しません。"
       }
@@ -179,16 +214,13 @@ struct TransfersView: View {
       .sheet(item: $bandwidth) { job in
         JobBandwidthSheet(queue: queue, job: job)
       }
-      .sheet(item: $setup) { item in
-        if let job = queue.job(item.id) {
-          FileSelectionSheet(queue: queue, job: job, metadata: item.metadata)
-        }
+      .sheet(item: $setup) { job in
+        FileSetupLoader(queue: queue, job: job)
+          .id(job.id)
       }
       .sheet(isPresented: $commands.showMagnetSheet) {
-        MagnetSheet(magnet: $commands.magnetInput, publicDiscovery: $commands.publicMagnet) {
-          raw, isPublic in
-          addMagnet(raw, publicDiscovery: isPublic)
-        }
+        MagnetSheet(queue: queue, magnet: $commands.magnetInput, publicDiscovery: $commands.publicMagnet,
+          onSubmit: addMagnet)
       }
   }
 
@@ -406,7 +438,18 @@ struct TransfersView: View {
 
   @ViewBuilder
   private func selectedBanner(for row: TransferJob) -> some View {
-    if row.phase == .failed, let reason = row.message {
+    if row.waitingForVolume == true {
+      HStack(spacing: 10) {
+        Label("保存先のドライブを再接続してください。元のドライブを確認して再試行します。", systemImage: "externaldrive.badge.exclamationmark")
+          .uiFont(.caption)
+        Spacer()
+        if !row.published && !queue.isRunning(row.id) {
+          Button("保存先を選び直す…") { editTransfer(row) }.controlSize(.small)
+        }
+      }
+      .padding(.horizontal, 14).padding(.vertical, 8)
+      .background(Color.orange.opacity(0.08))
+    } else if row.phase == .failed, let reason = row.message {
       HStack(spacing: 10) {
         Image(systemName: "exclamationmark.triangle.fill")
           .foregroundStyle(.red)
@@ -418,9 +461,12 @@ struct TransfersView: View {
         if row.canStart && !queue.isRunning(row.id) {
           Button("再試行") { queue.start(row.id) }
             .controlSize(.small)
+        } else if row.stagingCleared == true && !queue.isRunning(row.id) {
+          Button("再ハッシュ") { queue.rehash(row.id) }
+            .controlSize(.small)
         }
-        if row.magnet == nil && !row.published && !queue.isRunning(row.id) {
-          Button("保存先を選び直す…") { configure(row) }
+        if !row.published && !queue.isRunning(row.id) {
+          Button(row.magnet == nil ? "保存先を選び直す…" : "Magnetの設定…") { editTransfer(row) }
             .controlSize(.small)
         }
         if !(row.diagnostics ?? []).isEmpty {
@@ -431,6 +477,28 @@ struct TransfersView: View {
       .padding(.horizontal, 14)
       .padding(.vertical, 8)
       .background(Color.red.opacity(0.08))
+    } else if row.magnet != nil {
+      HStack(spacing: 10) {
+        Image(systemName: "doc.text.magnifyingglass").foregroundStyle(SuimyakuTheme.stream)
+        VStack(alignment: .leading, spacing: 2) {
+          Text(row.phase == .paused ? "メタデータ取得を一時停止中" :
+            (row.phase == .queued ? "メタデータ取得の順番待ち" : "メタデータを取得中"))
+            .uiFont(.caption, weight: .medium)
+          Text(UIFormat.waitingReason(row, queue.metrics[row.id]) ??
+            (row.phase == .metadata ? "3分間メタデータを取得できなければ停止し、再試行できます。" : "取得後にファイルを選んで受信を開始します。"))
+            .uiFont(.caption).foregroundStyle(.secondary)
+        }
+        Spacer()
+        if row.phase == .paused && !queue.isRunning(row.id) {
+          Button("再開") {
+            pendingMagnetSetup = row.id
+            queue.start(row.id)
+          }.controlSize(.small)
+        }
+        Button("Magnetの設定…") { editTransfer(row) }.controlSize(.small)
+      }
+      .padding(.horizontal, 14).padding(.vertical, 8)
+      .background(SuimyakuTheme.stream.opacity(0.07))
     } else if row.phase == .configure {
       HStack(spacing: 10) {
         Image(systemName: "checklist")
@@ -448,13 +516,15 @@ struct TransfersView: View {
       .padding(.vertical, 8)
       .background(SuimyakuTheme.stream.opacity(0.08))
     } else if row.phase == .verifying || (row.phase == .checking && row.stagingCleared == true) {
-      let progress = queue.metrics[row.id]?.verification ?? 0
+      let metrics = queue.metrics[row.id]
+      let progress = row.phase == .verifying
+        ? UIFormat.exportFraction(row, metrics) : (metrics?.verification ?? 0)
       HStack(spacing: 12) {
         Image(systemName: "checkmark.shield.fill")
           .foregroundStyle(SuimyakuTheme.verify)
         VStack(alignment: .leading, spacing: 3) {
           HStack {
-            Text(row.phase == .verifying ? "piece検証と保存先への書き出し中" : "保存済みファイルのSHA-256照合中")
+            Text(row.phase == .verifying ? (metrics?.exportStage?.rawValue ?? "独立検証の準備中") : "保存済みファイルのSHA-256照合中")
               .uiFont(.caption, weight: .medium)
             Spacer()
             Text(UIFormat.percent(progress))
@@ -471,7 +541,7 @@ struct TransfersView: View {
       .padding(.horizontal, 14)
       .padding(.vertical, 8)
       .background(SuimyakuTheme.verify.opacity(0.07))
-    } else if let info = row.message, !info.isEmpty, row.phase != .complete {
+    } else if let info = row.message ?? UIFormat.waitingReason(row, queue.metrics[row.id]), !info.isEmpty, row.phase != .complete {
       HStack(spacing: 8) {
         Image(systemName: "info.circle")
           .foregroundStyle(.secondary)
@@ -515,20 +585,7 @@ struct TransfersView: View {
         Text("·").foregroundStyle(.tertiary)
       }
 
-      HStack(spacing: 4) {
-        if stagingBytes == 0 {
-          Image(systemName: "checkmark.circle")
-            .foregroundStyle(.green)
-          Text("Staging 整理済")
-            .foregroundStyle(.secondary)
-        } else {
-          Image(systemName: "tray.full")
-            .foregroundStyle(.secondary)
-          Text("Staging \(UIFormat.bytes(stagingBytes))")
-            .foregroundStyle(.secondary)
-            .monospacedDigit()
-        }
-      }
+      StagingButton(queue: queue, bytes: $stagingBytes)
     }
     .uiFont(.caption)
     .padding(.horizontal, 14)
@@ -653,7 +710,7 @@ struct TransfersView: View {
     Button("優先する") { queue.prioritize(row.id) }
 
     Button("再ハッシュ") { queue.rehash(row.id) }
-      .disabled(queue.isRunning(row.id) || row.bookmark == nil)
+      .disabled(queue.isRunning(row.id) || row.bookmark == nil || row.magnet != nil || row.phase == .configure)
 
     Divider()
 
@@ -715,16 +772,26 @@ struct TransfersView: View {
     }
   }
 
-  private func addMagnet(_ raw: String, publicDiscovery: Bool) {
-    do {
-      selectImported(try queue.importMagnet(raw, publicDiscovery: publicDiscovery))
-    } catch {
-      queue.notice = error.localizedDescription
+  private func editTransfer(_ job: TransferJob) {
+    if let raw = job.magnet {
+      commands.openMagnetSheet(prefill: raw, publicDiscovery: job.publicMagnet == true)
+    } else {
+      configure(job)
+    }
+  }
+
+  private func addMagnet(_ raw: String, _ publicDiscovery: Bool, _ folder: URL?, _ identity: FileIdentity?) throws {
+    let id = try queue.importMagnet(raw, publicDiscovery: publicDiscovery, folder: folder, expectedDestination: identity)
+    selectImported(id)
+    if let job = queue.job(id), job.magnet != nil || job.phase == .configure {
+      pendingMagnetSetup = id
+      if job.magnet != nil && folder != nil { RememberedFolder.rememberLast(job) }
     }
   }
 
   private func openURLs(_ urls: [URL]) {
     if let magnetURL = urls.first(where: { $0.scheme?.lowercased() == "magnet" }) {
+      if !mainViewVisible { commands.openMainWindow?() }
       commands.openMagnetSheet(prefill: magnetURL.absoluteString)
     }
     let fileURLs = urls.filter(\.isFileURL)
@@ -746,11 +813,7 @@ struct TransfersView: View {
   }
 
   private func configure(_ job: TransferJob) {
-    do {
-      setup = SetupTarget(id: job.id, metadata: try queue.metadata(job.id))
-    } catch {
-      queue.notice = error.localizedDescription
-    }
+    setup = job
   }
 
   private func selectImported(_ id: UUID) {

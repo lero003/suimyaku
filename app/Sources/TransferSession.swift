@@ -17,10 +17,34 @@ struct WorkerStatus: Decodable, Sendable {
   let Completed, Uploaded, Downloaded: Int64
   let Peers: Int
   let PeerAddresses: [String]?
-  let TrackerHost: String?
+  let TrackerHost, TrackerState: String?
+  let torrentBytes: Int?
+  var resolved: Data?
+
+  enum CodingKeys: String, CodingKey {
+    case version, jobID, result, Completed, Uploaded, Downloaded, Peers
+    case PeerAddresses, TrackerHost, TrackerState, torrentBytes
+  }
+
+  func expectedBytes(job: String, magnet: Bool) throws -> Int {
+    guard version == 1, jobID == job else { throw ProbeError.reply }
+    if result == "resolved" {
+      guard magnet, let torrentBytes, (1...TorrentMetadata.maxBytes).contains(torrentBytes)
+      else { throw ProbeError.reply }
+      return torrentBytes
+    }
+    guard torrentBytes == nil else { throw ProbeError.reply }
+    return 0
+  }
 }
 
 enum TransferSession {
+  static func checkMetadataWait(_ elapsed: Duration, status: String) throws {
+    guard elapsed >= .seconds(180), status == "metadata" || status == "retryTracker" else { return }
+    throw TransferError(
+      "3分間でメタデータを取得できませんでした。ピアの状況やトラッカーを確認して再開するか、同じTorrentファイルを追加してください。（magnet.timeout）")
+  }
+
   static var shared: URL {
     get throws {
       guard let user = getpwuid(getuid()) else { throw ProbeError.setup }
@@ -35,32 +59,49 @@ enum TransferSession {
     struct Command: Encodable {
       let version = 1
       let op, jobID: String
+      let planBytes, torrentBytes: Int
     }
     let shared = try shared
     let key = id.uuidString.lowercased()
 
     try FileManager.default.createDirectory(
       at: shared, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-    let directory = try StagingDirectory(shared: shared, id: id)
-    if let input { try directory.replace("input.torrent", data: input) }
-    if !plan.magnet.isEmpty, unlinkat(directory.fd, "resolved.torrent", 0) != 0 && errno != ENOENT {
-      throw ProbeError.staging
-    }
-    try directory.replace("plan.json", data: try JSONEncoder().encode(plan))
+    let magnet = !plan.magnet.isEmpty
+    let encoded = try JSONEncoder().encode(plan)
+    guard encoded.count <= 4 * 1024 * 1024, magnet == (input == nil),
+      input.map({ (1...TorrentMetadata.maxBytes).contains($0.count) }) ?? !rehash
+    else { throw ProbeError.request }
+    try StagingDirectory(shared: shared, id: id).removeLegacyInputs()
     try await WorkerProbe.withWorker(shared: shared) { socket, _ in
+      let started = SuspendingClock.now
       var op = rehash ? "rehash" : "download"
       while true {
         try Task.checkCancellation()
-        let reply: WorkerStatus = try await socket.exchange(Command(op: op, jobID: key))
-        guard reply.version == 1, reply.jobID == key else { throw ProbeError.reply }
+        let initial = op != "status"
+        let command = Command(
+          op: op, jobID: key, planBytes: initial ? encoded.count : 0,
+          torrentBytes: initial ? (input?.count ?? 0) : 0)
+        let (status, body) = try await socket.exchange(
+          command, sending: initial ? [encoded, input ?? Data()] : []
+        ) { (response: WorkerStatus) in
+          try response.expectedBytes(job: key, magnet: magnet)
+        }
+        var reply = status
+        if !body.isEmpty { reply.resolved = body }
+        if magnet {
+          try checkMetadataWait(started.duration(to: .now), status: reply.result)
+        }
         switch reply.result {
         case "resolved", "ready", "receiving", "metadata", "checking", "checked", "retryTracker":
           if try await !update(reply) { return }
         case "space": throw TransferError("Stagingの空き容量が2 GiB未満です。")
         case "trackerFailed": throw TransferError("指定トラッカーに接続できません。時間をおいて再開してください。")
-        case "noTracker": throw TransferError("使用できるトラッカーがありません。")
+        case "noTracker":
+          throw TransferError("使用できるトラッカーがありません。トラッカー付きのリンクか同じTorrentファイルを追加してください。")
         case "invalid": throw TransferError("ワーカーがメタデータを受理できませんでした。")
-        case "storage": throw TransferError("Stagingに書き込めません。")
+        case "writeFailed":
+          throw TransferError("受信データの書き込みに失敗しました。空き容量とアクセス権を確認して再開してください。（staging.write）")
+        case "storage": throw TransferError("Stagingの読み書きに失敗しました。空き容量とアクセス権を確認してください。（staging.io）")
         default: throw TransferError("ワーカーの接続に失敗しました。")
         }
         op = "status"

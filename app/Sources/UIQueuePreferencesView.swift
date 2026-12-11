@@ -116,6 +116,7 @@ struct QueuePreferencesView: View {
       }
 
       Section("動作・常駐") {
+        NotificationPreference()
         Toggle("メニューバーに常駐してライブ速度を表示", isOn: $showMenuBar)
         Text("ウィンドウを閉じてもメニューバーに残ります。アプリを終了（⌘Q）すると一緒に終了します。")
           .uiFont(.caption)
@@ -133,6 +134,8 @@ struct QueuePreferencesView: View {
           )
         )
       }
+
+      DestinationPreferences()
 
       Section("同時転送") {
         Stepper(
@@ -244,7 +247,7 @@ struct QueuePreferencesView: View {
 
   private var updatesTab: some View {
     let info = Bundle.main.infoDictionary
-    let appVersion = (info?["CFBundleShortVersionString"] as? String) ?? "0.1.0"
+    let appVersion = (info?["CFBundleShortVersionString"] as? String) ?? "開発版"
     let goVersion = (info?["SuimyakuGoVersion"] as? String) ?? "不明"
     let rawDeps = (info?["SuimyakuGoDependencies"] as? [String]) ?? []
     let deps: [(name: String, version: String)] = rawDeps.compactMap { entry in
