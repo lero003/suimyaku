@@ -41,6 +41,7 @@ struct QueuePreferencesView: View {
   @State private var fixedPort = false
   @State private var port = "51413"
   @State private var discovery = true
+  @State private var connectionLoad = ConnectionLoad.standard
   @State private var proxyEnabled = false
   @State private var proxyPort = "1080"
   @State private var proxyCheckState: ProxyCheckState = .idle
@@ -100,6 +101,7 @@ struct QueuePreferencesView: View {
     draft.daily = dailyDraft
     if !proxyEnabled { draft.discovery = discovery }
     draft.peerEncryption = peerEncryption
+    draft.connectionLoad = connectionLoad
     draft.socks5Enabled = proxyEnabled
     draft.socks5Port = socksPort
     return draft
@@ -259,8 +261,16 @@ struct QueuePreferencesView: View {
   private var networkTab: some View {
     VStack(spacing: 0) {
       Form {
+        Section("通信負荷") {
+          Picker("接続とファイルの負荷", selection: $connectionLoad) {
+            ForEach(ConnectionLoad.allCases, id: \.self) { Text($0.title).tag($0) }
+          }.pickerStyle(.segmented)
+          Text("次回の転送開始から適用します。低は接続数とファイルの同時保持数を抑え、高は通常のPublic Torrentで同時に試す接続を16から25に増やします。帯域上限は変わりません。")
+            .uiFont(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+
         Section("全体の帯域上限（0は無制限）") {
-          Text("通信中のジョブで分け合い、個別上限で余った分はほかのジョブに割り当てます。")
+          Text("通信中のジョブで分け合い、使われていない帯域をほかのジョブに一時的に割り当てます。")
             .uiFont(.caption)
             .foregroundStyle(.secondary)
           TextField("下り上限 (KiB/s)", text: $down)
@@ -516,6 +526,7 @@ struct QueuePreferencesView: View {
     proxyPort = String(s.socks5Port)
     discovery = s.discovery
     peerEncryption = s.peerEncryption
+    connectionLoad = s.connectionLoad
   }
 
   private func runProxyCheck(port: UInt16) {

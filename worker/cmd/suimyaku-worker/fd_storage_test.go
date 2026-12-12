@@ -217,7 +217,7 @@ func TestPaddingAndBusyDescriptor(t *testing.T) {
 	if _, err := first.ReadAt(out[:], 0); err != nil || string(out[:]) != "te\x00\x00" {
 		t.Fatal("padding did not read as zero", out, err)
 	}
-	busy, err := s.acquire(0, false)
+	busy, err := s.acquire(0, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +227,7 @@ func TestPaddingAndBusyDescriptor(t *testing.T) {
 	if _, err := busy.file.Stat(); err != nil {
 		t.Fatal("busy FD closed on eviction", err)
 	}
-	s.release(busy)
+	s.release(busy, nil)
 	if _, err := busy.file.Stat(); !errors.Is(err, os.ErrClosed) {
 		t.Fatal("retired FD leaked", err)
 	}
@@ -270,7 +270,7 @@ func TestDescriptorFramesAndCancel(t *testing.T) {
 	}
 	defer store.Close()
 	done := make(chan error, 1)
-	go func() { _, err := s.acquire(0, false); done <- err }()
+	go func() { _, err := s.acquire(0, false, nil); done <- err }()
 	var frame [8]byte
 	if _, err := io.ReadFull(server, frame[:]); err != nil {
 		t.Fatal(err)
@@ -283,5 +283,41 @@ func TestDescriptorFramesAndCancel(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("cancelled descriptor request still waiting")
+	}
+}
+
+func TestFreshStorageAndDiagnostics(t *testing.T) {
+	dir := t.TempDir()
+	info := metainfo.Info{PieceLength: 4, Length: 4, Pieces: make([]byte, 20)}
+	for _, fresh := range []bool{false, true} {
+		s := startFDStore(t, 1, []*os.File{fixtureFD(t, dir, 0)}, 1)
+		s.fresh = fresh
+		store, err := s.OpenTorrent(t.Context(), &info, metainfo.Hash{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := store.Piece(info.Piece(0))
+		if got := p.Completion(); got.Complete || got.Ok != fresh || len(s.lru) != 0 {
+			t.Fatal("unknown prior content or premature completion")
+		}
+		var c ioCounters
+		s.diagnostics.Store(&c)
+		if _, err = p.WriteAt([]byte("test"), 0); err != nil {
+			t.Fatal(err)
+		}
+		var data [4]byte
+		if _, err = p.ReadAt(data[:], 0); err != nil {
+			t.Fatal(err)
+		}
+		s.diagnostics.Store(nil)
+		if _, err = p.ReadAt(data[:], 0); err != nil {
+			t.Fatal(err)
+		}
+		var out performance
+		c.report(&out)
+		if out.Misses != 1 || out.Hits != 1 || out.ReadBytes != 4 || out.WriteBytes != 4 || p.Completion().Complete {
+			t.Fatal("incorrect I/O counters or bypassed hash")
+		}
+		store.Close()
 	}
 }

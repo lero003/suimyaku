@@ -27,6 +27,7 @@ import (
 )
 
 type downloadPlan struct {
+	ConnectionLoad string
 	Socks5Port     *uint16
 	PeerEncryption peerEncryption
 	Hash           string
@@ -39,9 +40,10 @@ type downloadPlan struct {
 	Resume         bool
 }
 type jobStatus struct {
-	Version                         int    `json:"version"`
-	JobID                           string `json:"jobID"`
-	Result                          string `json:"result"`
+	Performance                     *performance `json:"Performance,omitempty"`
+	Version                         int          `json:"version"`
+	JobID                           string       `json:"jobID"`
+	Result                          string       `json:"result"`
 	Completed, Uploaded, Downloaded int64
 	Peers                           int
 	PeerAddresses                   []string
@@ -199,6 +201,8 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		}
 		policy = proxy
 	}
+	observed := &observedNetwork{transferNetwork: policy}
+	policy = observed
 	limits := bandwidth{plan.DownBPS, plan.UpBPS}
 	if !limits.valid() {
 		return failed("invalid")
@@ -376,10 +380,9 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		cfg.DisableIPv6, cfg.DisableUTP = true, true
 		cfg.NoDHT, cfg.DisablePEX = true, true
 	}
-	cfg.EstablishedConnsPerTorrent = 64
-	cfg.HalfOpenConnsPerTorrent = 16
-	cfg.TotalHalfOpenConns = 16
-	cfg.MaxPendingIncomingHandshakes = 5
+	if !configureLoad(cfg, plan.ConnectionLoad, restricted || checkOnly) {
+		return failed("invalid")
+	}
 	cfg.Seed = true
 	latest.configure(cfg, attempt, limits)
 	cfg.Slogger = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -388,6 +391,14 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		return failed("storage")
 	}
 	defer store.Close()
+	fd, _ := store.(*fdStore)
+	if fd != nil && !input.seed && !checkOnly && !metadataOnly {
+		// A tracker retry can see pieces written by the previous client.
+		fd.fresh = attempt == 0 && !plan.Resume
+		if plan.ConnectionLoad != "low" {
+			fd.limit = 64
+		}
+	}
 	if input.seed {
 		s, ok := store.(*fdStore)
 		if !ok {
@@ -425,12 +436,30 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		}()
 		defer func() { cancel(); <-announceDone }()
 	}
-	updatePeers := func() {
+	var diag *diagnostics
+	updatePeers := func(stats torrent.TorrentStats) {
+		status.Peers = stats.ActivePeers
 		status.PeerAddresses = nil
-		if !includePeers || status.Peers == 0 {
+		status.Performance = nil
+		if !includePeers {
+			if diag != nil {
+				observed.active.Store(nil)
+				if fd != nil {
+					fd.diagnostics.Store(nil)
+				}
+				diag = nil
+			}
 			return
 		}
+		if diag == nil {
+			diag = &diagnostics{failedAtStart: unsuccessfulDials()}
+			observed.active.Store(diag)
+			if fd != nil {
+				fd.diagnostics.Store(&diag.io)
+			}
+		}
 		conns := t.PeerConns()
+		status.Performance = diag.snapshot(stats, conns, *latest)
 		addresses := make([]string, 0, len(conns))
 		for _, p := range conns {
 			if a, ok := p.RemoteAddr.(interface{ String() string }); ok {
@@ -442,8 +471,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	if metadataOnly {
 		status.Result = "metadata"
 		for {
-			status.Peers = t.Stats().ActivePeers
-			updatePeers()
+			updatePeers(t.Stats())
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -488,8 +516,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 				return failed("seedChanged")
 			}
 			stats := t.Stats()
-			status.Peers = stats.ActivePeers
-			updatePeers()
+			updatePeers(stats)
 			status.Uploaded = stats.BytesWrittenData.Int64()
 			if err := send(); err != nil {
 				return err
@@ -554,6 +581,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 			t.DownloadPieces(r.begin, r.end)
 		}
 	}
+	var recovery requestRecovery
 	var verified chan error
 	if checkOnly || plan.Resume {
 		verified = make(chan error, 1)
@@ -579,16 +607,19 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 			return failed("writeFailed")
 		}
 		stats := t.Stats()
-		status.Peers = stats.ActivePeers
-		updatePeers()
+		updatePeers(stats)
 		status.Uploaded = stats.BytesWrittenData.Int64()
 		status.Downloaded = stats.BytesReadUsefulData.Int64()
 		status.Completed = 0
+		var incomplete *torrent.File
 		done := true
 		for _, f := range files {
 			n := f.BytesCompleted()
 			status.Completed += n
 			if n != f.Length() {
+				if incomplete == nil {
+					incomplete = f
+				}
 				done = false
 			}
 		}
@@ -636,6 +667,9 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 			return send()
 		} else {
 			status.Result = "receiving"
+			if recovery.stalled(time.Now(), status.Downloaded, incomplete != nil && stats.ActivePeers > 0 && stats.PiecesHashing == 0 && stats.PiecesQueuedForHash == 0) {
+				requeueWanted(t, incomplete.BeginPieceIndex(), incomplete.EndPieceIndex())
+			}
 		}
 		// A final tracker error may race the last piece or the next IPC poll.
 		// Give verified selected data precedence over a switch to another client.

@@ -1,4 +1,4 @@
-import Charts
+import Accessibility
 import SwiftUI
 
 struct SpeedGraph: View, Equatable {
@@ -19,7 +19,7 @@ struct SpeedGraph: View, Equatable {
           .foregroundStyle(.indigo)
         let peak = MetricText(value: "最大" + (peakDown >= peakUp ? "↓ " : "↑ ") + UIFormat.rate(max(peakDown, peakUp)), sample: "最大↓ 888.8 MB/s")
           .uiFont(.caption2, monospacedDigit: true)
-          .foregroundStyle(.tertiary)
+          .foregroundStyle(.secondary)
         ViewThatFits(in: .horizontal) {
           HStack(spacing: 8) {
             down
@@ -39,111 +39,139 @@ struct SpeedGraph: View, Equatable {
         .uiFont(.caption, monospacedDigit: true)
 
         if series.samples.count >= 2 {
-          let highlightUpload = peakUp > peakDown
-          let latest = highlightUpload ? last.up : last.down
-          Chart {
-            AreaPlot(series.samples, x: .value("時刻", \.time), y: .value("下り", \.down),
-              series: .value("方向", "下り面"))
-              .interpolationMethod(.catmullRom)
-              .foregroundStyle(
-                LinearGradient(
-                  colors: [SuimyakuTheme.stream.opacity(0.28), SuimyakuTheme.stream.opacity(0.02)],
-                  startPoint: .top, endPoint: .bottom
-                )
-              )
-            LinePlot(series.samples, x: .value("時刻", \.time), y: .value("下り", \.down),
-              series: .value("方向", "下り"))
-              .interpolationMethod(.catmullRom)
-              .foregroundStyle(
-                LinearGradient(
-                  colors: [SuimyakuTheme.stream, SuimyakuTheme.streamHighlight],
-                  startPoint: .leading, endPoint: .trailing
-                )
-              )
-              .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round))
-            LinePlot(series.samples, x: .value("時刻", \.time), y: .value("上り", \.up),
-              series: .value("方向", "上り"))
-              .interpolationMethod(.catmullRom)
-              .foregroundStyle(.indigo.opacity(0.85))
-              .lineStyle(StrokeStyle(lineWidth: 1.75, lineCap: .round, dash: [4, 3]))
-
-            PointMark(
-              x: .value("時刻", last.time),
-              y: .value("速度", Double(latest))
-            )
-            .symbolSize(84)
-            .foregroundStyle((highlightUpload ? Color.indigo : SuimyakuTheme.stream).opacity(0.24))
-
-            PointMark(
-              x: .value("時刻", last.time),
-              y: .value("速度", Double(latest))
-            )
-            .symbolSize(26)
-            .foregroundStyle(highlightUpload ? Color.indigo : SuimyakuTheme.streamHighlight)
-          }
-          .chartYScale(domain: series.rateDomain)
-          .chartXScale(domain: last.time.addingTimeInterval(-Double(seconds))...last.time)
-          .chartXAxis(.hidden)
-          .chartYAxis {
-            AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) { tick in
-              AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 3]))
-              AxisValueLabel {
-                if let value = tick.as(Double.self), value >= 0, let n = Int64(exactly: value.rounded()) {
-                  MetricText(value: UIFormat.rate(n)).uiFont(.caption2, monospacedDigit: true)
-                }
-              }
-            }
-          }
-          .frame(height: 98 * fontScale)
-          .accessibilityLabel("直近\(seconds)秒の転送速度")
-          .accessibilityValue("下り \(UIFormat.rate(last.down))、上り \(UIFormat.rate(last.up))、最大下り \(UIFormat.rate(peakDown))、最大上り \(UIFormat.rate(peakUp))")
+          SpeedPlot(samples: series.samples, seconds: seconds, latest: last.time,
+            peak: max(1024, peakDown, peakUp), upload: peakUp > peakDown)
+            .frame(height: 98 * fontScale)
+            .accessibilityLabel("直近\(seconds)秒の転送速度")
+            .accessibilityValue("下り \(UIFormat.rate(last.down))、上り \(UIFormat.rate(last.up))、最大下り \(UIFormat.rate(peakDown))、最大上り \(UIFormat.rate(peakUp))")
         }
       }
     }
   }
 }
 
-/// Lightweight inline waveform for active rows without Swift Charts per-row layout overhead.
+// Keep both graphs as vector paths. A continuously updating Canvas or Chart
+// keeps large graphics allocations active even for a 48 × 14 pt sparkline.
+struct RateTrace {
+  let line: Path
+  let area: Path
+  let end: CGPoint
+
+  init(_ points: [CGPoint], baseline: CGFloat, smooth: Bool) {
+    let start = points.first ?? .zero
+    end = points.last ?? start
+    var line = Path()
+    line.move(to: start)
+    var previous = start
+    for point in points.dropFirst() {
+      if smooth {
+        let mid = (point.x + previous.x) / 2
+        line.addCurve(to: point, control1: CGPoint(x: mid, y: previous.y), control2: CGPoint(x: mid, y: point.y))
+      } else {
+        line.addLine(to: point)
+      }
+      previous = point
+    }
+    self.line = line
+    var area = line
+    area.addLine(to: CGPoint(x: end.x, y: baseline))
+    area.addLine(to: CGPoint(x: start.x, y: baseline))
+    area.closeSubpath()
+    self.area = area
+  }
+
+  static var fill: LinearGradient {
+    LinearGradient(colors: [SuimyakuTheme.stream.opacity(0.28), SuimyakuTheme.stream.opacity(0.02)],
+      startPoint: .top, endPoint: .bottom)
+  }
+}
+
+struct SpeedPlot: View, AXChartDescriptorRepresentable {
+  let samples: [SpeedSeries.Sample]
+  let seconds: Int
+  let latest: Date
+  let peak: Int64
+  let upload: Bool
+  nonisolated private var ticks: [Int64] { [peak, peak / 2, 0] }
+
+  func trace(_ key: KeyPath<SpeedSeries.Sample, Int64>, size: CGSize) -> RateTrace {
+    let width = Double(max(seconds, 1))
+    let points = samples.map { sample in
+      let x = max(0, 1 + sample.time.timeIntervalSince(latest) / width)
+      let y = 1 - Double(sample[keyPath: key]) / Double(peak)
+      return CGPoint(x: size.width * x, y: size.height * y)
+    }
+    return RateTrace(points, baseline: size.height, smooth: true)
+  }
+
+  var body: some View {
+    HStack(spacing: 6) {
+      VStack(alignment: .trailing, spacing: 0) {
+        ForEach(ticks, id: \.self) { tick in
+          if tick != peak { Spacer(minLength: 0) }
+          Text(verbatim: UIFormat.rate(tick)).lineLimit(1)
+        }
+      }
+      .uiFont(.caption2, monospacedDigit: true)
+      .foregroundStyle(.secondary)
+      .fixedSize(horizontal: true, vertical: false)
+      GeometryReader { proxy in
+        let size = proxy.size
+        let down = trace(\.down, size: size)
+        let up = trace(\.up, size: size)
+        let marker = upload ? up.end : down.end
+        ZStack(alignment: .topLeading) {
+          Path { path in
+            for y in [0, size.height / 2, size.height] {
+              path.move(to: CGPoint(x: 0, y: y))
+              path.addLine(to: CGPoint(x: size.width, y: y))
+            }
+          }
+          .stroke(.tertiary, style: StrokeStyle(lineWidth: 0.5, dash: [2, 3]))
+          down.area.fill(RateTrace.fill)
+          down.line.stroke(SuimyakuTheme.gradient(for: .downloading), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+          up.line.stroke(.indigo.opacity(0.85), style: StrokeStyle(lineWidth: 1.75, lineCap: .round, dash: [4, 3]))
+          Circle().fill((upload ? Color.indigo : SuimyakuTheme.stream).opacity(0.24))
+            .frame(width: 10, height: 10).position(marker)
+          Circle().fill(upload ? Color.indigo : SuimyakuTheme.streamHighlight)
+            .frame(width: 6, height: 6).position(marker)
+        }
+      }
+      .padding(.vertical, 6)
+      .padding(.trailing, 5)
+    }
+    .accessibilityElement(children: .ignore)
+    .accessibilityChartDescriptor(self)
+  }
+
+  nonisolated func makeChartDescriptor() -> AXChartDescriptor {
+    let time = AXNumericDataAxisDescriptor(title: "時刻", range: -Double(max(seconds, 1))...0,
+      gridlinePositions: []) { "\(Int(-$0.rounded()))秒前" }
+    let rate = AXNumericDataAxisDescriptor(title: "速度", range: 0...Double(peak),
+      gridlinePositions: ticks.reversed().map(Double.init)) { UIFormat.rate(Int64(exactly: $0.rounded()) ?? 0) }
+    func series(_ name: String, _ key: KeyPath<SpeedSeries.Sample, Int64>) -> AXDataSeriesDescriptor {
+      AXDataSeriesDescriptor(name: name, isContinuous: true, dataPoints: samples.map {
+        AXDataPoint(x: $0.time.timeIntervalSince(latest), y: Double($0[keyPath: key]))
+      })
+    }
+    return AXChartDescriptor(title: "転送速度", summary: nil, xAxis: time, yAxis: rate,
+      additionalAxes: [], series: [series("下り", \.down), series("上り", \.up)])
+  }
+}
+
 struct MiniSparkline: View, Equatable {
   let samples: [SpeedSeries.Sample]
 
   var body: some View {
-    let recent = Array(samples.suffix(28))
+    let recent = samples.suffix(28)
     if recent.count >= 2 {
-      Canvas { context, size in
-        let peak = max(Double(recent.reduce(Int64(1024)) { max($0, $1.down) }), 1)
-        let step = size.width / CGFloat(recent.count - 1)
-        var line = Path()
-        var area = Path()
-        for (idx, sample) in recent.enumerated() {
-          let x = CGFloat(idx) * step
-          let ratio = min(max(Double(sample.down) / peak, 0), 1)
-          let y = size.height - max(1.5, CGFloat(ratio) * (size.height - 2))
-          if idx == 0 {
-            line.move(to: CGPoint(x: x, y: y))
-            area.move(to: CGPoint(x: x, y: size.height))
-            area.addLine(to: CGPoint(x: x, y: y))
-          } else {
-            line.addLine(to: CGPoint(x: x, y: y))
-            area.addLine(to: CGPoint(x: x, y: y))
-          }
-        }
-        area.addLine(to: CGPoint(x: size.width, y: size.height))
-        area.closeSubpath()
-
-        context.fill(
-          area,
-          with: .linearGradient(
-            Gradient(colors: [SuimyakuTheme.stream.opacity(0.28), SuimyakuTheme.stream.opacity(0.02)]),
-            startPoint: .zero,
-            endPoint: CGPoint(x: 0, y: size.height)
-          )
-        )
-        context.stroke(
-          line,
-          with: .color(SuimyakuTheme.stream),
-          style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
-        )
+      let peak = Double(recent.reduce(Int64(1024)) { max($0, $1.down) })
+      let trace = RateTrace(recent.enumerated().map { index, sample in
+        CGPoint(x: Double(index) * 48 / Double(recent.count - 1), y: 14 - max(1.5, Double(sample.down) / peak * 12))
+      }, baseline: 14, smooth: false)
+      ZStack {
+        trace.area.fill(RateTrace.fill)
+        trace.line.stroke(SuimyakuTheme.stream, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
       }
       .frame(width: 48, height: 14)
       .accessibilityHidden(true)

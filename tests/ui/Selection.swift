@@ -56,6 +56,7 @@ import SwiftUI
     _ = LocalApp.shared
     NSApp.setActivationPolicy(.prohibited)
     try checkWaiting()
+    try checkRatePlots()
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -222,6 +223,31 @@ import SwiftUI
     changed.selected = [1]
     guard SeedSheet(queue: restored, job: changed).block == .changed else { exit(43) }
     print("OK: legacy partial seed sheet, disabled start and selection change")
+  }
+
+  @MainActor static func checkRatePlots() throws {
+    let now = Date(timeIntervalSinceReferenceDate: 100)
+    var series = SpeedSeries()
+    series.append(down: 0, up: 0, now: now.addingTimeInterval(-6))
+    series.append(down: 2048, up: 4096, now: now.addingTimeInterval(-1))
+    series.append(down: 1024, up: 0, now: now)
+    for seconds in [15, 30, 60] {
+      let plot = SpeedPlot(samples: series.samples, seconds: seconds, latest: now, peak: 4096, upload: true)
+      let size = CGSize(width: 150, height: 80)
+      let down = plot.trace(\.down, size: size)
+      let up = plot.trace(\.up, size: size)
+      let expectedX = 150 - 900 / Double(seconds)
+      guard down.end == CGPoint(x: 150, y: 60), up.end == CGPoint(x: 150, y: 80),
+        down.area.boundingRect.minY == 40, up.line.boundingRect.minY == 0,
+        abs(down.line.boundingRect.minX - expectedX) < 0.01,
+        plot.makeChartDescriptor().series.map({ $0.dataPoints.count }) == [3, 3]
+      else { throw TransferError("incorrect time scale, speed scale or accessible series") }
+    }
+    let sparkline = ImageRenderer(content: MiniSparkline(samples: series.samples))
+    guard let image = sparkline.cgImage, image.width == 48, image.height == 14 else {
+      throw TransferError("sparkline no longer fits the transfer row")
+    }
+    print("OK: vector speed paths, irregular sampling, accessible series and inline graph size")
   }
 
   @MainActor static func checkLargeSelection() throws {

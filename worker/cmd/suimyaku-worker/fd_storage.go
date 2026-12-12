@@ -85,6 +85,8 @@ type fdEntry struct {
 }
 
 type fdStore struct {
+	fresh        bool
+	diagnostics  atomic.Pointer[ioCounters]
 	seed         bool
 	seedFailed   atomic.Bool
 	seedIO       sync.Mutex
@@ -116,6 +118,13 @@ func (s *fdStore) OpenTorrent(ctx context.Context, info *metainfo.Info, _ metain
 	}
 	s.writable = !s.readOnly && !s.seed
 	s.pieces = make([]storage.Completion, info.NumPieces())
+	if s.fresh {
+		// The broker found no prior payload. A known incomplete piece can be
+		// requested immediately. Unknown pieces would first be read and hashed.
+		for i := range s.pieces {
+			s.pieces[i].Ok = true
+		}
+	}
 	if s.seed {
 		// The controller already verified the complete saved output and
 		// provides only blocks from the matching piece, never a descriptor.
@@ -167,8 +176,8 @@ func (s *fdStore) flush() {
 
 // Serialize request/response pairs and cache updates only. An evicted
 // descriptor stays live through its last concurrent ReadAt or WriteAt.
-func (s *fdStore) acquire(index int, write bool) (*fdEntry, error) {
-	s.mu.Lock()
+func (s *fdStore) acquire(index int, write bool, c *ioCounters) (*fdEntry, error) {
+	s.lockIO(c)
 	defer s.mu.Unlock()
 	select {
 	case <-s.closed:
@@ -180,6 +189,9 @@ func (s *fdStore) acquire(index int, write bool) (*fdEntry, error) {
 	}
 	for i, e := range s.lru {
 		if e.index == index {
+			if c != nil {
+				c.hits.Add(1)
+			}
 			copy(s.lru[1:i+1], s.lru[:i])
 			s.lru[0] = e
 			e.users++
@@ -193,7 +205,15 @@ func (s *fdStore) acquire(index int, write bool) (*fdEntry, error) {
 	if err := s.socket.SetDeadline(time.Now().Add(20 * time.Second)); err != nil {
 		return nil, err
 	}
+	var start time.Time
+	if c != nil {
+		c.misses.Add(1)
+		start = time.Now()
+	}
 	file, err := requestFD(s.socket, s.job, uint32(index))
+	if c != nil {
+		c.brokerNS.Add(time.Since(start).Nanoseconds())
+	}
 	if err != nil {
 		if err != os.ErrPermission {
 			s.socket.Close()
@@ -207,8 +227,8 @@ func (s *fdStore) acquire(index int, write bool) (*fdEntry, error) {
 	return e, nil
 }
 
-func (s *fdStore) release(e *fdEntry) {
-	s.mu.Lock()
+func (s *fdStore) release(e *fdEntry, c *ioCounters) {
+	s.lockIO(c)
 	defer s.mu.Unlock()
 	e.users--
 	if e.retired && e.users == 0 {
@@ -269,7 +289,8 @@ func (f fdPiece) transfer(b []byte, off int64, write bool) (int, error) {
 			b = b[len(chunk):]
 			continue
 		}
-		e, err := s.acquire(i, write)
+		c := s.diagnostics.Load()
+		e, err := s.acquire(i, write, c)
 		if err != nil {
 			return total, err
 		}
@@ -277,8 +298,22 @@ func (f fdPiece) transfer(b []byte, off int64, write bool) (int, error) {
 		if write {
 			op = e.file.WriteAt
 		}
+		var before time.Time
+		if c != nil {
+			before = time.Now()
+		}
 		n, err := op(chunk, position-start)
-		s.release(e)
+		if c != nil {
+			ns := time.Since(before).Nanoseconds()
+			if write {
+				c.writeNS.Add(ns)
+				c.writeBytes.Add(int64(n))
+			} else {
+				c.readNS.Add(ns)
+				c.readBytes.Add(int64(n))
+			}
+		}
+		s.release(e, c)
 		total += n
 		if err != nil {
 			return total, err

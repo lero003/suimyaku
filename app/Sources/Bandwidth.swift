@@ -1,0 +1,125 @@
+import Foundation
+
+// Average payload over several polls. A constrained sender must have room to
+// demonstrate renewed demand even when its previous window was entirely idle.
+struct BandwidthDemand {
+  private var bytes = 0.0, seconds = 0.0
+  private(set) var average: Int?
+  private var recovering = 0.0
+  private var saturated = false
+
+  mutating func observe(bytes delta: Int64, seconds elapsed: Double, limit: Int) {
+    guard limit > 0, elapsed >= 0.25, elapsed <= 5 else { self = Self(); return }
+    bytes += Double(delta)
+    seconds += elapsed
+    recovering = Double(delta) >= Double(limit) * elapsed * 0.9 ? recovering + elapsed : 0
+    if recovering >= 1.5, average != nil, !saturated {
+      // Stop lending immediately. Keep the average: an existing receiver
+      // reaching its higher rate is still a receiver, not a new idle job.
+      saturated = true
+      seconds = 0
+      bytes = 0
+    }
+    if seconds >= 5 {
+      saturated = recovering >= 1.5
+      average = Int(min(1_024_000_000, bytes / seconds))
+      seconds = 0
+      bytes = 0
+    }
+  }
+
+  // Work in bytes throughout. A zero worker rate would remove its limiter.
+  static func shares(globalKiB: Int, capsKiB: [Int], demand: [Self]) -> [Int] {
+    let fair = QueueSettings.bandwidthShares(globalKiB: globalKiB, capsKiB: capsKiB)
+    guard globalKiB > 0, fair.count > 1, fair.count == demand.count else { return fair }
+    let caps = capsKiB.map { $0 <= 0 ? Int.max : min(1_000_000, $0) * 1024 }
+    var receivers = fair.indices.filter {
+      fair[$0] < caps[$0] && (demand[$0].average ?? 0) * 10 >= fair[$0] * 8
+    }
+    guard !receivers.isEmpty else { return fair }
+    var shares = fair
+    var spare = 0
+    for i in fair.indices {
+      guard !demand[i].saturated, let used = demand[i].average, used * 10 < fair[i] * 7 else { continue }
+      // Keep one block/s (or the entire share for very low limits), a
+      // minimum of 1/32 share and 25% headroom on observed throughput.
+      shares[i] = min(fair[i], max(16 * 1024, fair[i] / 32, used * 5 / 4))
+      spare += fair[i] - shares[i]
+    }
+    // Never reduce a donor by more than other jobs can accept.
+    let available = receivers.reduce(0) { partial, i in
+      min(spare, partial + min(spare, caps[i] - shares[i]))
+    }
+    guard available > 0 else { return fair }
+    if available < spare {
+      for i in shares.indices {
+        shares[i] = fair[i] - (fair[i] - shares[i]) * available / spare
+      }
+      spare = fair.reduce(0, +) - shares.reduce(0, +)
+    }
+    while !receivers.isEmpty && spare >= receivers.count {
+      let extra = spare / receivers.count
+      for i in receivers {
+        let grant = min(caps[i] - shares[i], extra)
+        shares[i] += grant
+        spare -= grant
+      }
+      receivers.removeAll { shares[$0] == caps[$0] }
+    }
+    return shares
+  }
+}
+
+// A decrease frees capacity only after the worker's reply. An increase
+// reserves it before IPC. This also covers a new worker joining mid-window.
+struct BandwidthReservations {
+  private var applied: [UUID: WorkerLimits] = [:]
+  private var pending: [UUID: WorkerLimits] = [:]
+  private var seeds = Set<UUID>()
+
+  mutating func remove(_ id: UUID) {
+    applied[id] = nil
+    pending[id] = nil
+    seeds.remove(id)
+  }
+
+  mutating func confirm(_ id: UUID) -> WorkerLimits? {
+    if let next = pending.removeValue(forKey: id) { applied[id] = next }
+    return applied[id]
+  }
+
+  mutating func reserve(_ id: UUID, target: WorkerLimits, downKiB: Int, upKiB: Int, seed: Bool)
+    -> WorkerLimits? {
+    func grant(_ key: KeyPath<WorkerLimits, Int>, global: Int) -> Int? {
+      let desired = target[keyPath: key]
+      guard global > 0, desired > 0 else { return desired }
+      let current = applied[id]?[keyPath: key]
+      if let current, current == 0 || desired <= current { return desired }
+      var available = min(global, 1_000_000) * 1024
+      for (job, old) in applied where job != id && !(key == \.down && seeds.contains(job)) {
+        let a = old[keyPath: key], b = pending[job]?[keyPath: key] ?? a
+        if a == 0 || b == 0 { return current }
+        available -= max(a, b)
+      }
+      return available > 0 ? min(desired, max(current ?? 0, available)) : current
+    }
+    guard let down = grant(\.down, global: downKiB), let up = grant(\.up, global: upKiB)
+    else { return nil }
+    let rates = WorkerLimits(down: down, up: up)
+    if seed { seeds.insert(id) }
+    if applied[id] == nil { applied[id] = rates }
+    else { pending[id] = rates }
+    return rates
+  }
+}
+
+enum ConnectionLoad: String, CaseIterable, Codable, Sendable {
+  case low, standard, high
+  var title: String {
+    switch self {
+    case .low: "低"
+    case .standard: "標準"
+    case .high: "高"
+    }
+  }
+}

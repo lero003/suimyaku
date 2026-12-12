@@ -6,7 +6,7 @@ final class FileTreeModel {
   private(set) var selection: FileTree.Selection
   private(set) var filtered: [TorrentFile]?
   private(set) var hiddenSelected = 0
-  private var beforeReplacement: FileTree.Selection?
+  private var beforeReplacement: (selection: FileTree.Selection, hidden: Int?)?
   var canUndoReplacement: Bool { beforeReplacement != nil }
   var rows: [FileTree.Row]
   private var displayed: Set<String> = []
@@ -19,6 +19,7 @@ final class FileTreeModel {
   }
 
   func showMatches(_ matches: [TorrentFile]?) {
+    beforeReplacement?.hidden = nil
     filtered = matches
     recountHidden()
   }
@@ -37,16 +38,17 @@ final class FileTreeModel {
 
   func selectOnlyMatches() {
     guard let filtered, !filtered.isEmpty, hiddenSelected > 0 else { return }
-    beforeReplacement = selection
-    selection = FileTree.Selection(tree: tree, selected: Set(filtered.map(\.id)))
+    beforeReplacement = (selection, hiddenSelected)
+    selection = FileTree.Selection(tree: tree, matching: filtered)
     hiddenSelected = 0
   }
 
   func undoReplacement() {
     guard let beforeReplacement else { return }
-    selection = beforeReplacement
+    selection = beforeReplacement.selection
     self.beforeReplacement = nil
-    recountHidden()
+    if let hidden = beforeReplacement.hidden { hiddenSelected = hidden }
+    else { recountHidden() }
   }
 
   func updateRows() async {

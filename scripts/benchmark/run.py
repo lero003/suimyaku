@@ -1,6 +1,7 @@
-"""One private v1 torrent, one IPv4 loopback peer. No external tracker, DNS or peer."""
+"""IPv4 loopback peers per private v1 torrent. No external tracker, DNS or peer."""
 import argparse
 import base64
+from contextlib import ExitStack
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -27,12 +28,32 @@ class Peer(socketserver.StreamRequestHandler):
         return PIECE
 
     def handle(self):
-        self.connection.settimeout(15)
+        try:
+            self.serve()
+        except (ConnectionResetError, BrokenPipeError, TimeoutError):
+            return  # Completion and source byte counts are checked by sample().
+
+    def serve(self):
+        self.connection.settimeout(90 if hasattr(self.server, "bits") else 15)
+        identity = f"-SM0001-{self.server.server_address[1]:012}".encode()
+        initiated = getattr(self.server, "initiated", False)
+        if initiated:
+            self.wfile.write(b"\x13BitTorrent protocol" + bytes(8) + self.server.infohash + identity)
         hello = self.rfile.read(68)
         if len(hello) != 68 or hello[28:48] != self.server.infohash:
             return
-        self.wfile.write(hello[:20] + bytes(8) + hello[28:48] + b"-SM0001-012345678901")
-        self.wfile.write(struct.pack(">IB", 1 + COUNT // 8, 5) + b"\xff" * (COUNT // 8))
+        if hasattr(self.server, "connections"):
+            self.server.connections += 1
+        if not initiated:
+            self.wfile.write(hello[:20] + bytes(8) + hello[28:48] + identity)
+        self.wfile.write(struct.pack(">IB", 1 + COUNT // 8, 5) + getattr(self.server, "bits", b"\xff" * (COUNT // 8)))
+        # Stay choked until the 60-second graph contains only idle samples.
+        if stop := getattr(self.server, "stop_waiting", None):
+            self.server.wait_start = time.monotonic()
+            if stop.wait(75):
+                return
+        if getattr(self.server, "delayed", False):
+            time.sleep(14)
         self.wfile.write(struct.pack(">IB", 1, 1))
         sent = 0
         start = time.monotonic()
@@ -50,9 +71,14 @@ class Peer(socketserver.StreamRequestHandler):
             if index >= COUNT or offset + count > MIB or count > 131072:
                 return
             sent += count
-            time.sleep(max(0, start + sent / RATE - time.monotonic()))
+            rate = getattr(self.server, "rate", RATE)
+            if rate and (not getattr(self.server, "slow", False) or time.monotonic() - start < 14):
+                time.sleep(max(0, start + sent / rate - time.monotonic()))
+            if not hasattr(self.server, "first"):
+                self.server.first = time.monotonic()
             self.wfile.write(struct.pack(">IBII", count + 9, 7, index, offset) + self.piece(index)[offset:offset+count])
-            self.server.sent = sent
+            self.server.sent += count
+            self.server.last = time.monotonic()
         # Let the client finish hashing before it tears down the peer socket.
         try:
             while self.rfile.read(1):
@@ -74,17 +100,23 @@ class Tracker(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-def sample(app, data, peer, hidden):
+def sample(app, fixtures, peers, hidden, options):
+    steady = "--steady" in options
+    fast = steady or "--uncapped" in options or "--sharing" in options
+    jobs = len(fixtures)
     paths, lib, factor = tools["setup"](app)
     snapshots = []
-    command = [app / "Contents/MacOS/Suimyaku", base64.b64encode(data)]
+    memory = []
+    payload = []
+    command = [app / "Contents/MacOS/Suimyaku", *map(base64.b64encode, fixtures), *options]
     if hidden:
         command.append("--hidden")
     with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as proc:
         try:
             start = time.monotonic()
-            while proc.poll() is None and time.monotonic() < start + 115:
-                time.sleep(0.5)
+            timeout = COUNT // 4 + 120 if steady else (195 if "--wait" in options else 115)
+            while proc.poll() is None and time.monotonic() < start + timeout:
+                time.sleep(0.1 if fast and not steady else 0.5)
                 if proc.poll() is not None:
                     break
                 try:
@@ -93,30 +125,75 @@ def sample(app, data, peer, hidden):
                     proc.wait(timeout=3)
                     break
                 t = time.monotonic()
-                if len(groups["worker"]) == 1:
+                main = next(iter(groups["main"].values())).footprint / MIB
+                memory.append((t, main, main + sum(v.footprint for v in groups["worker"].values()) / MIB))
+                if steady:
+                    payload.append((t, peers[0].sent))
+                if fast:
+                    for key, v in groups["worker"].items():
+                        snapshots.append((t, key, v.footprint / MIB, (v.user + v.system) * factor))
+                elif len(groups["worker"]) == jobs:
                     counts = tools["descriptors"](pid for group in groups.values() for pid, _ in group)
                     group = {**groups["main"], **groups["worker"]}
                     if all(pid in counts for pid, _ in group):
-                        snapshots.append((t, group, sum(counts.values()), peer.sent))
+                        snapshots.append((t, group, sum(counts.values()), sum(p.sent for p in peers)))
             if proc.poll() is None:
                 raise SystemExit("Trial timeout")
             output = proc.stdout.read()
             if proc.returncode:
-                raise SystemExit(output)
+                print("source connections", *(p.connections for p in peers))
+                print("per-source MiB", *(round(p.sent / MIB, 2) for p in peers))
+                raise SystemExit("Trial failed" if "failed timeout" not in output else "Trial deadline reached")
         finally:
             if proc.poll() is None:
                 proc.kill()
     marks = {line.split()[2]: float(line.split()[1]) for line in output.splitlines() if line.startswith("BENCH ")}
-    if "done" not in marks or peer.sent != COUNT * MIB:
+    starts = {k.removeprefix("export-"): v for k, v in marks.items() if k.startswith("export-")}
+    ends = {k.removeprefix("published-"): v for k, v in marks.items() if k.startswith("published-")}
+    if (not {"start", "ready", "done"} <= marks.keys() or starts.keys() != ends.keys()
+            or len(starts) != jobs or any(not p.sent for p in peers) or sum(p.sent for p in peers) < jobs * COUNT * MIB):
         raise SystemExit("Incomplete transfer")
-    print("MiB/s (start to ready)", round(COUNT / (marks["ready"] - marks["start"]), 3),
-          "export ms", round(1000 * (marks["published"] - marks["export"]), 2))
+    exports = [ends[k] - starts[k] for k in starts]
+    print("MiB/s (start to ready)", round(COUNT * jobs / (marks["ready"] - marks["start"]), 3),
+          "median export ms", round(1000 * statistics.median(exports), 2),
+          "export span ms", round(1000 * (max(ends.values()) - min(starts.values())), 2),
+          "start to done s", round(marks["done"] - marks["start"], 3))
+    print("sampled peak MiB through cleanup", round(max(total for t, _, total in memory if marks["start"] <= t <= marks["done"]), 2),
+          "idle main MiB", round(statistics.median(main for t, main, _ in memory if t > marks["done"] + 1), 2))
+    if fast:
+        if steady:
+            for phase, left, right in [("early", 0.05, 0.25), ("late", 0.75, 0.95)]:
+                rows = [(t, b) for t, b in payload if left * COUNT * MIB <= b <= right * COUNT * MIB]
+                if len(rows) < 5:
+                    raise SystemExit("Missing steady samples")
+                print(phase, "MiB/s", round((rows[-1][1] - rows[0][1]) / MIB / (rows[-1][0] - rows[0][0]), 3))
+        if "--sharing" in options:
+            print("first job s", round(marks["first-job"] - marks["start"], 3))
+        print("per-source MiB", *(round(p.sent / MIB, 2) for p in peers))
+        span = max(p.last for p in peers) - min(p.first for p in peers)
+        print("source send span s", round(span, 3), "aggregate MiB/s", round(COUNT * jobs / span, 2),
+              "start to last publish s", round(max(ends.values()) - marks["start"], 3))
+        keys = sorted(set(row[1] for row in snapshots))
+        if len(keys) != jobs:
+            raise SystemExit("Missing worker samples")
+        for i, key in enumerate(keys):
+            rows = [row for row in snapshots if row[1] == key]
+            print("worker", i, "sampled peak MiB", round(max(r[2] for r in rows), 2),
+                  "sampled CPU s", round(rows[-1][3] - rows[0][3], 3))
+        return
     print("phase s MiB main_cpu_pct worker_cpu_pct peak_MiB max_FDs pkg_idle_wakeups/s interrupt_wakeups/s cpu_s/100MiB"
           " main_median_MiB main_peak_MiB worker_median_MiB worker_peak_MiB total_median_MiB")
     middle = "hidden" if hidden else "minimized"
     if middle not in marks:
         raise SystemExit(f"Missing {middle} phase. Rebuild the benchmark app.")
-    for phase, end in [("visible", middle), (middle, "closed"), ("closed", "ready"), ("start", "ready")]:
+    phases = [("visible", middle), (middle, "closed"), ("closed", "ready"), ("start", "ready")]
+    if "--wait" in options:
+        if "shown" not in marks:
+            raise SystemExit("Missing wait phase. Rebuild the benchmark app.")
+        marks["waiting"] = max(marks["shown"] + 2, max(p.wait_start for p in peers) + 63)
+        marks["unchoke"] = min(p.wait_start for p in peers) + 75
+        phases.insert(0, ("waiting", "unchoke"))
+    for phase, end in phases:
         rows = [r for r in snapshots if marks[phase] + 0.8 <= r[0] < marks[end] - 0.2]
         if len(rows) < 5 or any(row[1].keys() != rows[0][1].keys() for row in rows):
             raise SystemExit(f"Insufficient stable samples for {phase}")
@@ -124,7 +201,9 @@ def sample(app, data, peer, hidden):
         u, last, _, c = rows[-1]
         elapsed = u - t
         mib = (c - b) / MIB
-        if mib <= 0:
+        if phase == "waiting" and c != 0:
+            raise SystemExit("Unexpected payload during wait")
+        if phase != "waiting" and mib <= 0:
             raise SystemExit(f"No payload for {phase}")
         cpu = [(last[k].user + last[k].system - first[k].user - first[k].system) * factor for k in first]
         # The insertion order is main then worker. Sum concurrent samples before aggregation.
@@ -132,38 +211,78 @@ def sample(app, data, peer, hidden):
         totals = list(map(sum, zip(*footprints)))
         wakes = [sum(getattr(last[k], f) - getattr(first[k], f) for k in first) / elapsed
                  for f in ("idle_wakeups", "interrupt_wakeups")]
-        values = [elapsed, mib, *(100 * x / elapsed for x in cpu), max(totals), max(r[2] for r in rows),
-                  *wakes, sum(cpu)*100/mib]
-        for role in footprints:
+        values = [elapsed, mib, 100 * cpu[0] / elapsed, 100 * sum(cpu[1:]) / elapsed, max(totals), max(r[2] for r in rows),
+                  *wakes, sum(cpu)*100/mib if mib else float("nan")]
+        for role in (footprints[0], list(map(sum, zip(*footprints[1:])))):
             values.extend((statistics.median(role), max(role)))
         values.append(statistics.median(totals))
         print(phase, *(round(v, 3) for v in values))
 
 
-def run(app, hidden=False):
+def run(app, hidden=False, jobs=1, options=(), sources=1):
     with (app / "Contents/Info.plist").open("rb") as f:
         if plistlib.load(f)["CFBundleIdentifier"] != "dev.suimyaku.localbench":
             raise SystemExit("Use only the disposable trial build")
-    with socketserver.ThreadingTCPServer(LOCAL, Peer) as peer, ThreadingHTTPServer(LOCAL, Tracker) as tracker:
-        tracker.peer_ports = [peer.server_address[1]]
+    with ExitStack() as stack:
+        fixtures, peers = swarm(stack, jobs, options, sources)
+        sample(app, fixtures, peers, hidden, options)
+
+
+def swarm(stack, jobs, options, sources, inbound=False):
+    fixtures, peers = [], []
+    for index in range(jobs):
+        group = [stack.enter_context(socketserver.ThreadingTCPServer(LOCAL, Peer)) for _ in range(sources)]
+        tracker = stack.enter_context(ThreadingHTTPServer(LOCAL, Tracker))
+        tracker.peer_ports = [] if inbound else [p.server_address[1] for p in group]
         announce = f"http://127.0.0.1:{tracker.server_address[1]}/announce".encode()
-        info = (f"d6:lengthi{COUNT*MIB}e4:name9:local.bin12:piece lengthi{MIB}e6:pieces{20*COUNT}:".encode()
+        name = f"local-{index}.bin" if index else "local.bin"
+        info = (f"d6:lengthi{COUNT*MIB}e4:name{len(name)}:{name}12:piece lengthi{MIB}e6:pieces{20*COUNT}:".encode()
                 + hashlib.sha1(PIECE).digest() * COUNT + b"7:privatei1ee")
-        data = b"d8:announce" + str(len(announce)).encode() + b":" + announce + b"4:info" + info + b"e"
-        peer.infohash = hashlib.sha1(info).digest()
-        peer.sent = 0
-        for server in (peer, tracker):
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-        try:
-            sample(app, data, peer, hidden)
-        finally:
-            tracker.shutdown()
-            peer.shutdown()
+        fixtures.append(b"d8:announce" + str(len(announce)).encode() + b":" + announce + b"4:info" + info + b"e")
+        for rank, peer in enumerate(group):
+            peer.infohash = hashlib.sha1(info).digest()
+            peer.sent = 0
+            peer.connections = 0
+            peer.rate = 0 if "--uncapped" in options else RATE
+            if "--split" in options:
+                peer.bits = bytes([sum(128 >> i for i in range(rank, 8, sources))]) * (COUNT // 8)
+            if "--sharing" in options:
+                peer.slow, peer.delayed = index == 1, index == 2
+                peer.rate = 2 * MIB if peer.slow else 0
+            if "--wait" in options:
+                peer.stop_waiting = threading.Event()
+                stack.callback(peer.stop_waiting.set)
+            peers.append(peer)
+        for server in (*group, tracker):
+            threading.Thread(target=server.serve_forever, args=(0.1,), daemon=True).start()
+            stack.callback(server.shutdown)
+    return fixtures, peers
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", type=Path)
     parser.add_argument("--hidden", action="store_true", help="hide the window instead of minimizing it")
+    parser.add_argument("--jobs", type=int, choices=(1, 3, 8), default=1, help="concurrent 192 MiB downloads")
+    parser.add_argument("--list", action="store_true", help="leave the inspector closed")
+    parser.add_argument("--reduced", action="store_true", help="reduce display updates (v0.8.0 or newer)")
+    parser.add_argument("--wait", action="store_true", help="measure 75 s of data wait before unchoking")
+    parser.add_argument("--uncapped", action="store_true", help="no sender sleep, fixed visibility")
+    parser.add_argument("--sources", type=int, choices=(1, 2, 4), default=1)
+    parser.add_argument("--sharing", action="store_true", help="30 MiB/s global, fast/slow/waiting for 14 s")
+    parser.add_argument("--split", action="store_true", help="disjoint piece sets across sources")
+    parser.add_argument("--steady", type=int, choices=range(64, 1537, 2), metavar="SECONDS",
+                        help="single source at 4 MiB/s, 64–1536 s (even), up to 6 GiB")
     args = parser.parse_args()
-    run(args.app.resolve(), args.hidden)
+    if args.steady:
+        if args.wait or args.sharing or args.uncapped or args.jobs != 1 or args.sources != 1:
+            parser.error("--steady requires one job and one source without other timing modes")
+        COUNT, RATE = args.steady * 4, 4 * MIB
+    if args.sharing and (args.wait or args.uncapped or args.jobs != 3 or args.sources != 1):
+        parser.error("--sharing requires --jobs 3, one source each and no --wait or --uncapped")
+    if args.split and args.sources < 2:
+        parser.error("--split requires multiple sources")
+    if args.uncapped and args.wait or args.sources > 1 and not args.uncapped:
+        parser.error("multiple sources require --uncapped, incompatible with --wait")
+    options = [flag for flag in ("--list", "--reduced", "--wait", "--uncapped", "--sharing", "--split", "--steady") if getattr(args, flag[2:])]
+    run(args.app.resolve(), args.hidden, args.jobs, options, args.sources)

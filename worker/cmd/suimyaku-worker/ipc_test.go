@@ -152,3 +152,37 @@ func TestPeerDetailOptIn(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestPerWorkerConnectionLoad(t *testing.T) {
+	for _, test := range []struct {
+		load                  string
+		restricted            bool
+		established, attempts int
+	}{{"", false, 64, 16}, {"low", false, 32, 8}, {"standard", false, 64, 16}, {"high", false, 64, 25}, {"high", true, 64, 16}, {"low", true, 64, 16}} {
+		cfg := torrent.NewDefaultClientConfig()
+		cfg.NoDHT, cfg.DisablePEX, cfg.DisableWebseeds, cfg.DisableWebtorrent, cfg.NoDefaultPortForwarding = true, true, true, true, true
+		if !configureLoad(cfg, test.load, test.restricted) || cfg.EstablishedConnsPerTorrent != test.established ||
+			cfg.HalfOpenConnsPerTorrent != test.attempts || cfg.TotalHalfOpenConns != test.attempts ||
+			cfg.MaxPendingIncomingHandshakes != 5 || cfg.MaxPendingIncomingHandshakesPerIp != 8 ||
+			!cfg.NoDHT || !cfg.DisablePEX || !cfg.DisableWebseeds || !cfg.DisableWebtorrent || !cfg.NoDefaultPortForwarding || cfg.PieceHashersPerTorrent != 2 {
+			t.Fatalf("incorrect load %+v", test)
+		}
+	}
+	if configureLoad(torrent.NewDefaultClientConfig(), "invalid", false) {
+		t.Fatal("accepted invalid load")
+	}
+}
+
+func TestRequestRecoveryDebounce(t *testing.T) {
+	var r requestRecovery
+	start := time.Now()
+	at := func(seconds int, bytes int64, eligible bool) bool {
+		return r.stalled(start.Add(time.Duration(seconds)*time.Second), bytes, eligible)
+	}
+	if at(0, 0, true) || at(10, 0, true) || at(11, 1, true) || at(16, 1, true) || !at(17, 1, true) || at(80, 1, true) {
+		t.Fatal("early or repeated recovery")
+	}
+	if at(81, 2, true) || at(87, 2, false) || at(88, 2, true) || !at(94, 2, true) {
+		t.Fatal("unexpected recovery during progress or hash work")
+	}
+}

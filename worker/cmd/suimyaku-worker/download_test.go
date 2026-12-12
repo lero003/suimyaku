@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/bencode"
 	"github.com/anacrolix/torrent/iplist"
 	"github.com/anacrolix/torrent/metainfo"
@@ -240,7 +241,11 @@ func checkSwarm(t *testing.T, hybrid, proxied, public bool) {
 				if err != nil || json.Unmarshal(line, &s) != nil {
 					t.Fatal("worker status", err)
 				}
-				if len(s.PeerAddresses) != 0 {
+				if delayedFinalPoll {
+					if s.Performance == nil || s.Performance.Down != 512*1024 || s.Performance.Up != 128*1024 {
+						t.Fatal("missing applied rates on requested status")
+					}
+				} else if len(s.PeerAddresses) != 0 || s.Performance != nil {
 					t.Fatal("unrequested peer detail")
 				}
 				files, err := os.ReadDir(job)
@@ -302,7 +307,7 @@ func checkSwarm(t *testing.T, hybrid, proxied, public bool) {
 				case <-time.After(35 * time.Millisecond):
 				}
 				select {
-				case ops <- request{JobID: "job", Op: "status", Limits: &bandwidth{512 * 1024, 128 * 1024}}:
+				case ops <- request{JobID: "job", Op: "status", IncludePeers: delayedFinalPoll, Limits: &bandwidth{512 * 1024, 128 * 1024}}:
 				case <-ctx.Done():
 					t.Fatal(ctx.Err())
 				}
@@ -540,5 +545,32 @@ func checkSavedSeed(t *testing.T, proxy, private bool) {
 	// waiting for its best-effort stopped event.
 	if starts.Load() != 1 || (private && stops.Load() != 1) || stops.Load() > 1 {
 		t.Fatalf("started=%d stopped=%d", starts.Load(), stops.Load())
+	}
+}
+
+func TestNumericNetworkDiagnostics(t *testing.T) {
+	n := &observedNetwork{transferNetwork: fixtureNetwork{}}
+	var d diagnostics
+	d.failedAtStart = unsuccessfulDials()
+	n.active.Store(&d)
+	if _, denied := n.Lookup(net.IPv4(192, 0, 2, 1)); !denied {
+		t.Fatal("observer changed policy")
+	}
+	if !n.allowed(netip.MustParseAddr("127.0.0.1")) {
+		t.Fatal("observer blocked fixture")
+	}
+	d.dialError(context.DeadlineExceeded)
+	n.active.Store(nil)
+	_, _ = n.dial(t.Context(), "tcp", "192.0.2.1:1")
+	s := torrent.TorrentStats{}
+	s.HalfOpenPeers, s.PendingPeers, s.PiecesQueuedForHash = 3, 12, 4
+	p := d.snapshot(s, nil, bandwidth{0, 1024})
+	if p.Denied != 1 || p.Timeouts != 1 || p.Dialing != 3 || p.Pending != 12 || p.HashQueue != 4 || p.Down != 0 || p.Up != 1024 {
+		t.Fatal("incorrect diagnostics")
+	}
+	raw, err := json.Marshal(p)
+	var fields map[string]int64
+	if err != nil || json.Unmarshal(raw, &fields) != nil || len(fields) == 0 {
+		t.Fatal("diagnostics must contain only numeric fields")
 	}
 }

@@ -130,19 +130,26 @@ struct SpeedSeries: Equatable {
     return last.time.addingTimeInterval(seconds)
   }
 
-  mutating func append(down: Int64, up: Int64, elapsed: TimeInterval = 1, now: Date = Date()) {
+  // Return whether the graph needs refreshing. Keep sampling even when a
+  // full minute of silence has left both lines flat, so resuming is seamless.
+  @discardableResult
+  mutating func append(down: Int64, up: Int64, elapsed: TimeInterval = 1, now: Date = Date()) -> Bool {
     let gap = samples.last.map { now.timeIntervalSince($0.time) } ?? 0
+    let hadSamples = !samples.isEmpty
     if gap < 0 || gap > 6 || !(0...6).contains(elapsed) {
       samples.removeAll()
       idleDuration = 0
     }
-    guard elapsed > 0, elapsed <= 6 else { return }
+    guard elapsed > 0, elapsed <= 6 else { return hadSamples && samples.isEmpty }
+    let silent = down == 0 && up == 0 && idleDuration >= 60
+      && samples.allSatisfy { $0.down == 0 && $0.up == 0 }
     samples.removeAll { now.timeIntervalSince($0.time) > 60 }
     if samples.count >= 80 { samples.removeFirst() }
     sequence += 1
     idleDuration = down == 0 ? idleDuration + elapsed : 0
     if idleDuration >= 6 { lastStall = sequence }
     samples.append(Sample(id: sequence, time: now, down: down, up: up, elapsed: elapsed))
+    return !silent
   }
 }
 

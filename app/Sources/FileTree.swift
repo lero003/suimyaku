@@ -22,9 +22,26 @@ struct FileTree: Sendable {
     private(set) var bytes: Int64 = 0
 
     init(tree: FileTree, selected: Set<Int>) {
-      positions = Dictionary(uniqueKeysWithValues: tree.files.enumerated().map { ($1.id, $0 + 1) })
+      positions = tree.positions
       counts = Array(repeating: 0, count: tree.files.count + 1)
       for file in tree.files where selected.contains(file.id) { set(file, true) }
+    }
+
+    // Matches are already a subset of the selectable files. Share the
+    // immutable index and build all Fenwick counts in one bottom-up pass.
+    init(tree: FileTree, matching files: [TorrentFile]) {
+      positions = tree.positions
+      counts = Array(repeating: 0, count: tree.files.count + 1)
+      ids.reserveCapacity(files.count)
+      for file in files {
+        guard let i = positions[file.id], ids.insert(file.id).inserted else { continue }
+        counts[i] = 1
+        bytes += file.length
+      }
+      for i in 1..<counts.count {
+        let parent = i + (i & -i)
+        if parent < counts.count { counts[parent] += counts[i] }
+      }
     }
 
     mutating func set(_ file: TorrentFile, _ on: Bool) {
@@ -59,6 +76,7 @@ struct FileTree: Sendable {
   }
 
   let files: [TorrentFile]
+  private let positions: [Int: Int]
 
   init(_ files: [TorrentFile], check: () throws -> Void = {}) throws {
     var comparisons = 0
@@ -67,6 +85,7 @@ struct FileTree: Sendable {
       if comparisons.isMultiple(of: 2048) { try check() }
       return $0.components.lexicographicallyPrecedes($1.components)
     }
+    positions = Dictionary(uniqueKeysWithValues: self.files.enumerated().lazy.map { ($1.id, $0 + 1) })
   }
 
   func rows(expanded: Set<String>, check: () throws -> Void = {}) throws -> [Row] {

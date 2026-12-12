@@ -1,4 +1,6 @@
 import Foundation
+import Observation
+import os
 
 extension TransferChecks {
   #if SUIMYAKU_CHECKS
@@ -23,6 +25,20 @@ extension TransferChecks {
       try await poll("checking", 12, 0)
       try await poll("receiving", 12, 0)
       try require(queue.job(job.id)?.lastReceivedAt == .distantPast, "rehash counted as reception")
+      // A batched rate sample must not invalidate unrelated job and total observers.
+      queue.setPresentation(visible: false, peerDetail: nil)
+      let unrelated = OSAllocatedUnfairLock(initialState: false)
+      _ = withObservationTracking { (queue.jobs, queue.totals) } onChange: {
+        unrelated.withLock { $0 = true }
+      }
+      let progress = OSAllocatedUnfairLock(initialState: false)
+      _ = withObservationTracking { queue.speeds } onChange: { progress.withLock { $0 = true } }
+      try await Task.sleep(for: .milliseconds(300))
+      try await poll("receiving", 12, 0)
+      try require(queue.speeds[job.id]?.samples.last?.down == 0 && !progress.withLock { $0 },
+        "hidden sample missing or displayed immediately")
+      queue.setPresentation(visible: true, peerDetail: nil)
+      try require(progress.withLock { $0 } && !unrelated.withLock { $0 }, "incorrect display batch")
       let before = Date()
       try await poll("retryTracker", 0, 4)
       guard let updated = queue.job(job.id), let last = updated.lastReceivedAt,
@@ -76,6 +92,13 @@ extension TransferChecks {
     let nested = try tree.rows(expanded: ["T/A", "T/A/C"])
     try require(nested.map(\.depth) == [0, 1, 1, 2, 0] && nested[3].id == .file(0),
       "unstable expansion for unsorted Torrent")
+    var replacement = FileTree.Selection(tree: tree, matching: [file(2, "A/2"), file(1, "B/1")])
+    try require(nested.map { replacement.count(in: $0) } == [1, 1, 0, 0, 1]
+      && replacement.bytes == 5, "replacement lost folder offsets")
+    replacement.set(nested[3].files, true)
+    replacement.set(top[1].files, false)
+    try require(replacement.ids == [0, 2] && replacement.bytes == 4 && replacement.count(in: top[0]) == 2,
+      "toggling after replacement corrupted the counts")
     selection.set(top[0].files, true)
     selection.set(nested[3].files.first!, false)
     try require(selection.count(in: nested[2]) == 0 && selection.count(in: top[0]) == 1
@@ -136,6 +159,16 @@ extension TransferChecks {
     try require(samples.visible(seconds: 15).samples.count == 16 &&
       samples.visible(seconds: 30).samples.count == 31 && samples.samples.count == 61,
       "display range changed retained samples")
+    var quiet = SpeedSeries()
+    for i in 0..<60 {
+      quiet.append(down: 0, up: 0, now: now.addingTimeInterval(Double(i)))
+    }
+    try require(!quiet.append(down: 0, up: 0, now: now.addingTimeInterval(60))
+      && quiet.samples.last?.id == 61, "idle graph redrew or stopped sampling")
+    try require(quiet.append(down: 0, up: 10, now: now.addingTimeInterval(61))
+      && quiet.append(down: 0, up: 0, now: now.addingTimeInterval(62)), "upload disappeared from idle graph")
+    try require(quiet.append(down: 0, up: 0, now: now.addingTimeInterval(180)) && quiet.samples.count == 1,
+      "wake did not reset idle graph")
     var smooth = SpeedSeries()
     var time = Date(timeIntervalSince1970: 86_390)
     func add(_ down: Int64, _ elapsed: Double) {
@@ -182,6 +215,7 @@ extension TransferChecks {
     try require(record.name == "renamed" && record.average == 256, "average rate")
     try require(DownloadRecord(job: job, finished: now).average == nil, "zero interval")
     try checkDailyPolicy()
+    try checkAdaptiveBandwidth()
   }
 
   static func checkDailyPolicy() throws {

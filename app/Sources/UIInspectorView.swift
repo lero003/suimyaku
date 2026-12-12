@@ -486,6 +486,10 @@ struct TransferInspectorView: View {
       }
     }
 
+    if let data = m?.performance {
+      NetworkPerformanceCard(data: data, seeding: job.published)
+    }
+
     InspectorCard(title: "接続ピア (\(m?.peers ?? 0))") {
       let addresses = m?.peerAddresses ?? []
       if addresses.isEmpty {
@@ -631,6 +635,42 @@ private struct InspectorCard<Content: View>: View {
         RoundedRectangle(cornerRadius: 8, style: .continuous)
           .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
       )
+    }
+  }
+}
+
+private struct NetworkPerformanceCard: View {
+  let data: WorkerPerformance
+  let seeding: Bool
+
+  private func limit(_ n: Int64) -> String {
+    UIFormat.bandwidth(Int(clamping: n))
+  }
+
+  var body: some View {
+    InspectorCard(title: "通信の実測値") {
+      VStack(alignment: .leading, spacing: 5) {
+        if !seeding { Text("適用中の下り上限　\(limit(data.Down))") }
+        Text("適用中の上り上限　\(limit(data.Up))")
+        Text("試行中 \(data.Dialing)　候補 \(data.Pending)　受信元 \(data.Sending)")
+        Text("TCP \(data.TCP)　uTP \(data.UTP)")
+        Text("トラッカー \(data.Tracker)　DHT \(data.DHT)　PEX \(data.PEX)")
+        Text("着信 \(data.Incoming)　その他 \(data.Other)")
+        Text("検証中 \(data.Hashing)　検証待ち \(data.HashQueue)")
+        Divider()
+        Text("表示中の累計").foregroundStyle(.secondary)
+        Text("発信失敗 \(data.Failures)　宛先拒否 \(data.Denied)")
+        Text("ポリシー経由の接続タイムアウト \(data.Timeouts)")
+        if !seeding {
+          Text("FD 再利用 \(data.Hits)　取得 \(data.Misses)")
+          Text("FD取得 \(data.BrokerUS / 1000) ms　ロック待ち \(data.LockUS / 1000) ms")
+          Text("読込 \(data.ReadBytes / 1024) KiB・\(data.ReadUS / 1000) ms")
+          Text("書込 \(data.WriteBytes / 1024) KiB・\(data.WriteUS / 1000) ms")
+        }
+      }
+      .uiFont(.caption)
+      .monospacedDigit()
+      .fixedSize(horizontal: false, vertical: true)
     }
   }
 }

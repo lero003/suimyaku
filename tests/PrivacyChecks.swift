@@ -43,6 +43,13 @@ extension TransferChecks {
         _ = try decoder.decode(QueueSettings.self, from: JSONSerialization.data(withJSONObject: invalid))
       }
     }
+    for load in ConnectionLoad.allCases {
+      var settings = old
+      settings.connectionLoad = load
+      let restored = try decoder.decode(QueueSettings.self, from: JSONEncoder().encode(settings))
+      try require(old.connectionLoad == .standard && restored == settings && !settings.requiresReconnect(from: old),
+        "connection load migration or unwanted reconnect")
+    }
     for mode in PeerEncryption.allCases {
       var settings = old
       settings.peerEncryption = mode

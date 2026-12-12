@@ -94,6 +94,7 @@ struct QueueSettings: Codable, Equatable {
   var socks5Port: UInt16 = 1080
   var daily: DailyBandwidth?
   var reduceUpdates = false
+  var connectionLoad: ConnectionLoad = .standard
 
   var activeProxyPort: UInt16 { socks5Enabled ? socks5Port : 0 }
   var allowDiscovery: Bool { discovery && !socks5Enabled }
@@ -140,6 +141,7 @@ extension QueueSettings {
     preventSleep = try values.decode(Bool.self, forKey: .preventSleep)
     daily = try values.decodeIfPresent(DailyBandwidth.self, forKey: .daily)
     guard daily?.valid != false else { throw TransferError("時間帯別の設定が不正です。") }
+    connectionLoad = try values.decodeIfPresent(ConnectionLoad.self, forKey: .connectionLoad) ?? .standard
     reduceUpdates = try values.decodeIfPresent(Bool.self, forKey: .reduceUpdates) ?? false
     if values.contains(.socks5Enabled) || values.contains(.socks5Port) {
       socks5Enabled = try values.decode(Bool.self, forKey: .socks5Enabled)
@@ -156,6 +158,7 @@ struct TransferMetrics: Equatable {
   var down: Int64 = 0, up: Int64 = 0
   var peers = 0
   var verification = 0.0
+  var performance: WorkerPerformance?
   var peerAddresses: [String] = []
   var trackerHost: String?
   var trackerState: String?
@@ -186,7 +189,13 @@ final class TransferQueue {
   @ObservationIgnored private var windowVisible = true
   @ObservationIgnored private var peerDetailID: UUID?
   @ObservationIgnored private var lastDisplay = SuspendingClock.now
-  @ObservationIgnored private var displayPending = false
+  private struct DisplayChanges: OptionSet {
+    let rawValue: UInt8
+    static let progress = Self(rawValue: 1)
+    static let metrics = Self(rawValue: 2)
+    static let speeds = Self(rawValue: 4)
+  }
+  @ObservationIgnored private var displayPending: DisplayChanges = []
 
   func setPresentation(visible: Bool, peerDetail: UUID?) {
     if windowVisible && !visible { lastDisplay = .now }
@@ -198,31 +207,35 @@ final class TransferQueue {
   func wantsPeers(_ id: UUID) -> Bool { peerDetailID == id }
 
   private func flushDisplay() {
-    guard displayPending else { return }
-    displayPending = false
-    withMutation(keyPath: \.jobs) {}
-    withMutation(keyPath: \.metrics) {}
-    withMutation(keyPath: \.speeds) {}
-    withMutation(keyPath: \.totals) {}
+    let changes = displayPending
+    displayPending = []
+    if changes.contains(.progress) {
+      withMutation(keyPath: \.jobs) {}
+      withMutation(keyPath: \.totals) {}
+    }
+    if changes.contains(.metrics) { withMutation(keyPath: \.metrics) {} }
+    if changes.contains(.speeds) { withMutation(keyPath: \.speeds) {} }
   }
 
   private func publishProgress(
     now: SuspendingClock.Instant, jobsChanged: Bool = false, metricsChanged: Bool = true,
-    sampled: Bool = false
+    graphChanged: Bool = false
   ) {
-    if windowVisible && !settings.reduceUpdates {
-      if jobsChanged {
-        withMutation(keyPath: \.jobs) {}
-        withMutation(keyPath: \.totals) {}
-      }
-      if metricsChanged { withMutation(keyPath: \.metrics) {} }
-      if sampled { withMutation(keyPath: \.speeds) {} }
-    } else if jobsChanged || metricsChanged || sampled {
-      displayPending = true
-      if lastDisplay.duration(to: now) >= .seconds(windowVisible ? 2 : 5) {
-        lastDisplay = now
-        flushDisplay()
-      }
+    if jobsChanged { displayPending.insert(.progress) }
+    if metricsChanged { displayPending.insert(.metrics) }
+    if graphChanged { displayPending.insert(.speeds) }
+    guard !displayPending.isEmpty else { return }
+
+    // Workers poll every 800 ms. Piggyback batched display updates on those
+    // polls instead of waking a timer per job. Phase changes bypass this path.
+    let interval: Duration
+    if !windowVisible { interval = .seconds(5) }
+    else if settings.reduceUpdates { interval = .seconds(2) }
+    else if running.count > 1 { interval = .milliseconds(400) }
+    else { interval = .zero }
+    if lastDisplay.duration(to: now) >= interval {
+      lastDisplay = now
+      flushDisplay()
     }
   }
 
@@ -245,6 +258,9 @@ final class TransferQueue {
   }
   private var running: [UUID: Task<Void, Never>] = [:]
   private var networkJobs = Set<UUID>()
+  @ObservationIgnored private var reservations = BandwidthReservations()
+  @ObservationIgnored private var downloadDemand: [UUID: BandwidthDemand] = [:]
+  @ObservationIgnored private var uploadDemand: [UUID: BandwidthDemand] = [:]
   @ObservationIgnored private var ports: [UUID: Int] = [:]
   @ObservationIgnored private var assertions: [UUID: NSObjectProtocol] = [:]
   @ObservationIgnored private var lastTick:
@@ -1030,21 +1046,38 @@ final class TransferQueue {
   }
 
   private func statusOptions(for id: UUID) -> (WorkerLimits?, Bool) {
-    (limits(for: id), wantsPeers(id))
+    (limits(for: id, reserve: true), wantsPeers(id))
   }
 
-  func limits(for id: UUID) -> WorkerLimits? {
+  func limits(for id: UUID, reserve: Bool = false) -> WorkerLimits? {
     guard let target = job(id) else { return nil }
     let limits = settings.effectiveLimits()
+    let rates: WorkerLimits
     if limits.down == 0 && limits.up == 0 {
-      return WorkerLimits(down: target.published ? 0 : min(max(0, target.downLimit), 1_000_000) * 1024,
+      rates = WorkerLimits(down: target.published ? 0 : min(max(0, target.downLimit), 1_000_000) * 1024,
         up: min(max(0, target.upLimit), 1_000_000) * 1024)
+    } else {
+      let active = networkJobs.subtracting([id]).compactMap { job($0) } + [target]
+      let downloads = active.filter { !$0.published }
+      rates = WorkerLimits(
+        down: target.published ? 0 : BandwidthDemand.shares(globalKiB: limits.down,
+          capsKiB: downloads.map(\.downLimit), demand: downloads.map { downloadDemand[$0.id] ?? .init() }).last!,
+        up: BandwidthDemand.shares(globalKiB: limits.up, capsKiB: active.map(\.upLimit),
+          demand: active.map { uploadDemand[$0.id] ?? .init() }).last!)
     }
-    let active = networkJobs.subtracting([id]).compactMap { job($0) } + [target]
-    return WorkerLimits(
-      down: target.published ? 0 : QueueSettings.bandwidthShares(globalKiB: limits.down,
-        capsKiB: active.filter { !$0.published }.map(\.downLimit)).last!,
-      up: QueueSettings.bandwidthShares(globalKiB: limits.up, capsKiB: active.map(\.upLimit)).last!)
+    guard reserve else { return rates }
+    return reservations.reserve(id, target: rates, downKiB: limits.down, upKiB: limits.up, seed: target.published)
+  }
+
+  private func initialRates(_ id: UUID, checkOnly: Bool) async throws -> WorkerLimits {
+    if checkOnly { return WorkerLimits(down: 0, up: 0) }
+    while !Task.isCancelled, job(id) != nil {
+      if let rates = limits(for: id, reserve: true) { return rates }
+      // A running worker still owns the budget. Never start with a zero
+      // (unlimited) rate while its reduction is being acknowledged.
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    throw CancellationError()
   }
 
   func setLimits(_ id: UUID, down: Int, up: Int) {
@@ -1247,15 +1280,19 @@ final class TransferQueue {
         defer {
           recovery.forget(job.id)
           networkJobs.remove(job.id)
+          reservations.remove(job.id)
+          downloadDemand[job.id] = nil
+          uploadDemand[job.id] = nil
           if networkJobs.isEmpty { connectionMonitor = nil }
         }
-        guard let rates = limits(for: job.id) else { return }
+        let rates = try await initialRates(job.id, checkOnly: checkOnly)
         let plan = WorkerPlan(
           hash: job.hash, magnet: job.magnet ?? "", selected: names,
           downBPS: rates.down, upBPS: rates.up,
           listenPort: port, discovery: settings.allowDiscovery,
           publicMagnet: settings.allowDiscovery && job.publicMagnet == true,
-          peerEncryption: settings.peerEncryption, socks5Port: settings.activeProxyPort)
+          peerEncryption: settings.peerEncryption, socks5Port: settings.activeProxyPort,
+          connectionLoad: settings.connectionLoad)
         guard let i = index(job.id) else { return }
         if let seedLimit {
           seedSessions[job.id] = (.now, seedLimit, job.uploaded)
@@ -1618,6 +1655,7 @@ final class TransferQueue {
     if status.result == "checking", oldPhase != .checking { jobs[i].phase = .checking }
     if status.result == "receiving", oldPhase != .downloading { jobs[i].phase = .downloading }
     let now = SuspendingClock.now
+    let applied = reservations.confirm(job.id)
     let previous = lastTick[job.id]
     let interval = previous?.time.duration(to: now).components
     let elapsed = interval.map { Double($0.seconds) + Double($0.attoseconds) / 1e18 } ?? 0
@@ -1630,12 +1668,24 @@ final class TransferQueue {
     let upRate = rate(up)
     // Use @Observable's backing storage only here and for export progress.
     // Notify once for the batch, never defer a phase change or a checkpoint.
-    let sampled = (status.result == "receiving" || status.result == "seeding") && elapsed >= 0.25
-    if sampled {
-      _speeds[job.id, default: SpeedSeries()].append(down: downRate, up: upRate, elapsed: elapsed)
+    var graphChanged = false
+    if (status.result == "receiving" || status.result == "seeding") && elapsed >= 0.25 {
+      if let applied, networkJobs.count > 1 {
+        if applied.down > 0 {
+          downloadDemand[job.id, default: .init()].observe(bytes: down, seconds: elapsed, limit: applied.down)
+        } else { downloadDemand[job.id] = nil }
+        if applied.up > 0 {
+          uploadDemand[job.id, default: .init()].observe(bytes: up, seconds: elapsed, limit: applied.up)
+        } else { uploadDemand[job.id] = nil }
+      } else {
+        downloadDemand[job.id] = nil
+        uploadDemand[job.id] = nil
+      }
+      graphChanged = _speeds[job.id, default: SpeedSeries()].append(down: downRate, up: upRate, elapsed: elapsed)
     }
     var next = TransferMetrics(
       down: downRate, up: upRate, peers: status.Peers,
+      performance: wantsPeers(job.id) ? status.Performance : nil,
       peerAddresses: wantsPeers(job.id) ? status.PeerAddresses ?? [] : [], trackerHost: status.TrackerHost, trackerState: status.TrackerState)
     if status.result == "receiving" {
       next.updateWait(previous: metrics[job.id], received: down, now: now)
@@ -1669,7 +1719,7 @@ final class TransferQueue {
       _totals.add(down: down, up: up, seed: session != nil)
       _jobs[i] = updated
     }
-    publishProgress(now: now, jobsChanged: jobsChanged, metricsChanged: metricsChanged, sampled: sampled)
+    publishProgress(now: now, jobsChanged: jobsChanged, metricsChanged: metricsChanged, graphChanged: graphChanged)
     if let session {
       if session.limit == .hour && session.start.duration(to: .now) >= .seconds(3600) {
         jobs[i].message = "1時間が経過したためシードを停止しました。"

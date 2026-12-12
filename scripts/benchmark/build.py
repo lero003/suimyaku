@@ -17,8 +17,8 @@ def replace(path, old, new):
 
 
 def build(which):
-    if which not in ("v0.6.0", "v0.8.0", "current", "seed"):
-        raise SystemExit("Expected v0.6.0, v0.8.0, current or seed")
+    if which not in ("v0.6.0", "v0.8.0", "v0.9.0", "current", "seed"):
+        raise SystemExit("Expected v0.6.0, v0.8.0, v0.9.0, current or seed")
     (ROOT / ".build").mkdir(exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=f"trial-{which}-", dir=ROOT / ".build"))
     if which in ("current", "seed"):
@@ -44,7 +44,9 @@ def build(which):
         replace(src / "TransferQueue.swift", '    if status.result == "ready" {',
                 '    if status.result == "ready" {\n      markTrial("ready")')
         replace(src / "TransferQueue.swift", '      try VerifiedExport.run(',
-                '      markTrial("export")\n      defer { markTrial("published") }\n      try VerifiedExport.run(')
+                '      markTrial("export-\\(job.id)")\n      defer { markTrial("published-\\(job.id)") }\n      try VerifiedExport.run(')
+        if which == "v0.6.0":
+            replace(src / "Trial.swift", 'settings.reduceUpdates = reduced', 'if reduced { throw ProbeError.request }')
     makefile = work / "Makefile"
     bundle = "dev.suimyaku.seedbench" if which == "seed" else "dev.suimyaku.localbench"
     makefile.write_text(makefile.read_text().replace("dev.suimyaku.review", bundle))

@@ -16,6 +16,18 @@ struct WorkerPlan: Codable, Sendable {
   let peerEncryption: PeerEncryption
   var socks5Port: UInt16 = 0
   var resume = false
+  var connectionLoad: ConnectionLoad = .standard
+}
+
+// Numeric, transient and scoped to the network inspector.
+struct WorkerPerformance: Decodable, Equatable, Sendable {
+  let Down, Up: Int64
+  let Pending, Dialing, Sending, TCP, UTP: Int
+  let Tracker, DHT, PEX, Incoming, Other: Int
+  let HashQueue, Hashing: Int
+  let Failures, Timeouts, Denied: Int64
+  let Hits, Misses, LockUS, BrokerUS: Int64
+  let ReadBytes, WriteBytes, ReadUS, WriteUS: Int64
 }
 
 struct WorkerStatus: Decodable, Sendable {
@@ -26,11 +38,12 @@ struct WorkerStatus: Decodable, Sendable {
   let PeerAddresses: [String]?
   let TrackerHost, TrackerState: String?
   let torrentBytes: Int?
+  var Performance: WorkerPerformance?
   var resolved: Data?
 
   enum CodingKeys: String, CodingKey {
     case version, jobID, result, Completed, Uploaded, Downloaded, Peers
-    case PeerAddresses, TrackerHost, TrackerState, torrentBytes
+    case PeerAddresses, TrackerHost, TrackerState, torrentBytes, Performance
   }
 
   func expectedBytes(job: String, magnet: Bool) throws -> Int {
