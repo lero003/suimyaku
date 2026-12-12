@@ -2,6 +2,27 @@ import Foundation
 
 extension TransferChecks {
   static func checkActivity() throws {
+    var estimator = SaveEstimator()
+    let epoch = Date(timeIntervalSince1970: 1000)
+    func estimate(_ stage: ExportStage, _ fraction: Double, _ seconds: Double) -> SaveEstimate? {
+      estimator.record(ExportProgress(stage: stage, fraction: fraction), now: epoch.addingTimeInterval(seconds))
+    }
+    try require(estimate(.verifying, 0.2, 0) == nil && estimate(.writing, 0.38, 1) == nil
+      && estimate(.readingBack, 0.48, 2) == nil && estimate(.readingBack, 0.58, 3) == nil
+      && estimate(.readingBack, 0.68, 4) == nil, "premature save estimate")
+    let predicted = estimate(.readingBack, 0.78, 5)
+    try require(predicted?.end == epoch.addingTimeInterval(7) && predicted?.expires == predicted?.end,
+      "readback completion estimate")
+    try require(estimate(.readingBack, 0.79, 11) == nil && estimate(.publishing, 0.99, 12) == nil,
+      "stale estimate after IO stall or publish")
+    for invalid in ["magnet:?xt=urn:btmh:1220abcd", String(repeating: "x", count: 16_385)] {
+      do {
+        _ = try MagnetInput(invalid)
+        throw ProbeError.content
+      } catch let issue as TransferError {
+        try require(issue.message.contains(invalid.hasPrefix("magnet") ? "v2" : "16 KiB"), "magnet advice")
+      }
+    }
     func file(_ id: Int, _ path: String, pad: Bool = false) -> TorrentFile {
       TorrentFile(id: id, components: ["T"] + path.components(separatedBy: "/"),
         offset: 0, length: Int64(id + 1), padding: pad)

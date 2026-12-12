@@ -1,4 +1,4 @@
-"""Build an isolated, loopback-only benchmark app from v0.6.0 or the working tree."""
+"""Build an isolated, loopback-only benchmark app from a baseline or the working tree."""
 import os
 from pathlib import Path
 import shutil
@@ -17,8 +17,8 @@ def replace(path, old, new):
 
 
 def build(which):
-    if which not in ("v0.6.0", "current", "seed"):
-        raise SystemExit("Expected v0.6.0, current or seed")
+    if which not in ("v0.6.0", "v0.8.0", "current", "seed"):
+        raise SystemExit("Expected v0.6.0, v0.8.0, current or seed")
     (ROOT / ".build").mkdir(exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=f"trial-{which}-", dir=ROOT / ".build"))
     if which in ("current", "seed"):

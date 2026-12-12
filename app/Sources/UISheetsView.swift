@@ -307,9 +307,15 @@ struct FileSelectionSheet: View {
       }
 
       HStack {
-        Text("完了後は独立検証して保存し、Staging原本を自動削除します。")
-          .uiFont(.caption2)
-          .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Stagingは受信データの一時保管場所です。独立検証と保存が済むと原本を自動削除します。")
+          if !selection.isEmpty && selection.count < realFiles.count {
+            Text("一部だけを保存すると、シードはできません。").fontWeight(.medium)
+          }
+        }
+        .uiFont(.caption2)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
         Spacer()
         Button("閉じる") { dismiss() }
           .keyboardShortcut(.cancelAction)
@@ -380,26 +386,24 @@ struct FileSelectionSheet: View {
           .uiFont(.caption)
       }
     }
-    if let forecast, forecastFor?.folder == folder, !selection.isEmpty, forecastError == nil {
+    if let forecast, forecastFor == forecastRequest, !selection.isEmpty, forecastError == nil {
       ForEach(forecast.volumes, id: \.label) { volume in
-        VStack(alignment: .leading, spacing: 2) {
-          Text("\(volume.label)　必要 \(UIFormat.bytes(volume.required)) ／ 空き \(UIFormat.bytes(volume.available))")
-          if volume.reserved > 0 { Text("うち他ジョブの予約分 \(UIFormat.bytes(volume.reserved))") }
-          if volume.shortfall > 0 { Text("あと \(UIFormat.bytes(volume.shortfall)) 必要です。") }
-        }
-        .uiFont(.caption, monospacedDigit: true)
-        .foregroundStyle(volume.shortfall > 0 ? Color.red : Color.secondary)
+        VolumeBreakdown(volume: volume)
+      }
+      if forecast.volumes.count > 1 {
+        Text("APFSでは別のボリュームでも空き領域を共有する場合があります。各行の空きは合算できません。")
+          .uiFont(.caption2).foregroundStyle(.secondary)
       }
       if forecast.extraForCopy > 0 {
         Text("同一APFSの複製を見込んだ概算です。通常コピーに切り替わると最大で追加 \(UIFormat.bytes(forecast.extraForCopy)) が必要です。")
           .uiFont(.caption2).foregroundStyle(.secondary)
       }
-      Text(forecastFor == forecastRequest ? "停止中を含む他ジョブの予約分、境界pieceと2 GiBの確保分を含みます。" : "必要容量を再計算中…")
+      Text("必要容量には境界ピース、停止中を含む他の転送の予約、余裕分の2 GiBを含みます。")
         .uiFont(.caption2).foregroundStyle(.secondary)
     } else if let forecastError {
       Text(forecastError).uiFont(.caption).foregroundStyle(.red)
     } else if folder != nil && !selection.isEmpty {
-      Text("必要容量を計算中…").uiFont(.caption).foregroundStyle(.secondary)
+      Text(forecast == nil ? "必要容量を計算中…" : "必要容量を再計算中…").uiFont(.caption).foregroundStyle(.secondary)
     }
   }
 
@@ -434,6 +438,41 @@ struct FileSelectionSheet: View {
 
 }
 
+struct VolumeBreakdown: View {
+  let volume: VolumeSpaceEstimate
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      Text("\(volume.label)　必要 \(UIFormat.bytes(volume.required)) ／ 空き \(UIFormat.bytes(volume.available))")
+        .fontWeight(.medium)
+      if let total = volume.total, total > 0, let used = volume.used {
+        GeometryReader { proxy in
+          let scale = proxy.size.width / CGFloat(total)
+          HStack(spacing: 0) {
+            Color.secondary.frame(width: CGFloat(used) * scale)
+            Color.orange.frame(width: CGFloat(volume.reserved) * scale)
+            SuimyakuTheme.stream.frame(width: CGFloat(volume.requested) * scale)
+            Color.secondary.opacity(0.4).frame(width: CGFloat(VerifiedExport.reserve) * scale)
+          }
+        }
+        .frame(height: 6)
+        .background(Color.secondary.opacity(0.12))
+        .clipShape(Capsule())
+        .accessibilityHidden(true)
+      }
+      let used = volume.used.map { "使用中 " + UIFormat.bytes($0) + "　" } ?? ""
+      let other = Text("●").foregroundStyle(.orange)
+      let current = Text("●").foregroundStyle(SuimyakuTheme.stream)
+      Text("\(used)\(other) 他の予約 \(UIFormat.bytes(volume.reserved))　\(current) 今回 \(UIFormat.bytes(volume.requested))　残り \(UIFormat.bytes(volume.remaining))")
+        .foregroundStyle(.secondary)
+      if volume.shortfall > 0 {
+        Text("あと \(UIFormat.bytes(volume.shortfall)) 必要です。").foregroundStyle(.red)
+      }
+    }
+    .uiFont(.caption, monospacedDigit: true)
+  }
+}
+
 struct MagnetSheet: View {
   let queue: TransferQueue
   @Binding var magnet: String
@@ -448,23 +487,8 @@ struct MagnetSheet: View {
   @State private var identity: FileIdentity?
   @State private var error: String?
 
-  private var preview: MagnetInput? {
-    try? MagnetInput(magnet.trimmingCharacters(in: .whitespacesAndNewlines))
-  }
-
-  private var existingJob: TransferJob? {
-    guard let hash = preview?.hash else { return nil }
-    return queue.jobs.first { $0.hash == hash }
-  }
-
-  private var hasMetadata: Bool {
-    guard let existingJob else { return false }
-    return existingJob.magnet == nil
-  }
-
-  private var needsTracker: Bool {
-    guard !hasMetadata, preview != nil, !(publicDiscovery && queue.settings.allowDiscovery) else { return false }
-    let link = magnet.trimmingCharacters(in: .whitespacesAndNewlines)
+  private func needsTracker(_ link: String) -> Bool {
+    guard !(publicDiscovery && queue.settings.allowDiscovery) else { return false }
     let items = URLComponents(string: link)?.queryItems ?? []
     return !items.contains { item in
       guard item.name == "tr", let value = item.value, let url = URL(string: value),
@@ -475,6 +499,12 @@ struct MagnetSheet: View {
   }
 
   var body: some View {
+    let link = magnet.trimmingCharacters(in: .whitespacesAndNewlines)
+    let result = Result { try MagnetInput(link) }
+    let preview = try? result.get()
+    let existingJob = preview.flatMap { parsed in queue.jobs.first { $0.hash == parsed.hash } }
+    let hasMetadata = existingJob != nil && existingJob?.magnet == nil
+    let missingTracker = !hasMetadata && preview != nil && needsTracker(link)
     VStack(alignment: .leading, spacing: 14) {
       HStack(spacing: 8) {
         Image(systemName: "link.badge.plus")
@@ -513,8 +543,8 @@ struct MagnetSheet: View {
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
-      } else if !magnet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-        Label("v1 InfoHash を含む有効な Magnet リンクを入力してください。", systemImage: "exclamationmark.circle")
+      } else if case .failure(let issue) = result, !link.isEmpty {
+        Label(issue.localizedDescription, systemImage: "exclamationmark.circle")
           .uiFont(.caption)
           .foregroundStyle(.orange)
       }
@@ -527,11 +557,11 @@ struct MagnetSheet: View {
           TransferDestinationPicker(job: existingJob, folder: $folder, identity: $identity, error: $error)
           Toggle("メタデータ取得後に全ファイルを自動受信", isOn: $autoReceiveAll)
           Text(autoReceiveAll
-            ? "容量と保存先を確認できれば、追加の操作なしで受信を始めます。"
+            ? "容量はメタデータ取得後に分かります。空き容量と保存先を確認できれば、自動で受信を始めます。"
             : "メタデータ取得後にファイルを選んで受信を開始します。")
             .uiFont(.caption).foregroundStyle(.secondary)
         }
-        discoveryOptions
+        discoveryOptions(needsTracker: missingTracker)
       }
       if let error { Text(error).uiFont(.caption).foregroundStyle(.red) }
 
@@ -545,7 +575,7 @@ struct MagnetSheet: View {
         .keyboardShortcut(.defaultAction)
         .buttonStyle(.borderedProminent)
         .tint(SuimyakuTheme.stream)
-        .disabled(preview == nil || (!hasMetadata && (folder == nil || needsTracker)))
+        .disabled(preview == nil || (!hasMetadata && folder == nil) || missingTracker)
       }
     }
     .padding(20)
@@ -567,7 +597,7 @@ struct MagnetSheet: View {
     .uiFont(.callout)
   }
 
-  private var discoveryOptions: some View {
+  private func discoveryOptions(needsTracker: Bool) -> some View {
     VStack(alignment: .leading, spacing: 4) {
       Toggle("Public TorrentとしてDHT・PEXで検索する", isOn: Binding(
         get: { publicDiscovery && queue.settings.allowDiscovery }, set: { publicDiscovery = $0 }

@@ -402,41 +402,58 @@ struct TransfersView: View {
     } catch { return }
   }
 
-  private var filterBar: some View {
-    HStack(spacing: 8) {
-      HStack(spacing: 4) {
-        ForEach(TransferFilter.allCases) { item in
-          let count = queue.jobs.filter { item.matches($0) }.count
-          let active = filter == item
-          Button {
-            filter = item
-          } label: {
-            HStack(spacing: 4) {
-              Text(item.rawValue)
-              if count > 0 || item == .all {
-                Text("\(count)")
-                  .uiFont(.caption2, monospacedDigit: true)
-                  .foregroundStyle(active ? Color.white.opacity(0.85) : Color.secondary)
-              }
-            }
-            .uiFont(.caption, weight: active ? .semibold : .regular)
-            .foregroundStyle(active ? Color.white : Color.primary)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .background(
-              active ? SuimyakuTheme.stream : Color.primary.opacity(0.06),
-              in: Capsule()
-            )
-          }
-          .buttonStyle(.plain)
-          .accessibilityAddTraits(active ? .isSelected : [])
-        }
+  private var activeSummary: String {
+    var counts = [String: Int]()
+    var order = [String]()
+    for job in filteredJobs {
+      let label: String
+      switch job.phase {
+      case .checking: label = "再ハッシュ中"
+      case .verifying: label = "検証・保存中"
+      default:
+        label = SuimyakuTheme.badgeLabel(for: job, metrics: queue.metrics[job.id], isActive: queue.isRunning(job.id))
       }
-      .fixedSize(horizontal: true, vertical: false)
-      .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: filter)
+      if counts[label] == nil { order.append(label) }
+      counts[label, default: 0] += 1
+    }
+    return order.map { "\($0) \(counts[$0, default: 0])件" }.joined(separator: "  ·  ")
+  }
 
-      Spacer(minLength: 12)
+  private var filters: some View {
+    HStack(spacing: 4) {
+      ForEach(TransferFilter.allCases) { item in
+        let count = queue.jobs.count(where: item.matches)
+        let active = filter == item
+        Button {
+          filter = item
+        } label: {
+          HStack(spacing: 4) {
+            Text(item.rawValue)
+            if count > 0 || item == .all {
+              Text("\(count)")
+                .uiFont(.caption2, monospacedDigit: true)
+                .foregroundStyle(active ? Color.white.opacity(0.85) : Color.secondary)
+            }
+          }
+          .uiFont(.caption, weight: active ? .semibold : .regular)
+          .foregroundStyle(active ? Color.white : Color.primary)
+          .padding(.horizontal, 9)
+          .padding(.vertical, 4)
+          .background(
+            active ? SuimyakuTheme.stream : Color.primary.opacity(0.06),
+            in: Capsule()
+          )
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
+      }
+    }
+    .fixedSize(horizontal: true, vertical: false)
+    .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: filter)
+  }
 
+  private var filterActions: some View {
+    HStack(spacing: 8) {
       if commands.selectedJobIDs.count > 1 {
         Text("\(commands.selectedJobIDs.count)件を選択中")
           .uiFont(.caption, monospacedDigit: true)
@@ -483,6 +500,29 @@ struct TransfersView: View {
       .padding(.horizontal, 8)
       .padding(.vertical, 4)
       .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
+    }
+    .fixedSize(horizontal: true, vertical: false)
+  }
+
+  private var filterBar: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 12) {
+          filters
+          Spacer(minLength: 0)
+          filterActions
+        }
+        VStack(alignment: .leading, spacing: 8) {
+          filters
+          HStack { Spacer(); filterActions }
+        }
+      }
+      if filter == .active, !filteredJobs.isEmpty {
+        Text(activeSummary)
+          .uiFont(.caption, monospacedDigit: true)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
     }
     .padding(.horizontal, 14)
     .padding(.vertical, 8)
@@ -644,14 +684,15 @@ struct TransfersView: View {
       .padding(.horizontal, 14).padding(.vertical, 8)
       .background(Color.orange.opacity(0.08))
     } else if row.phase == .failed, let reason = row.message {
-      HStack(spacing: 10) {
+      let message = HStack(alignment: .firstTextBaseline, spacing: 8) {
         Image(systemName: "exclamationmark.triangle.fill")
           .foregroundStyle(.red)
         Text(reason)
           .uiFont(.caption)
           .foregroundStyle(.primary)
           .fixedSize(horizontal: false, vertical: true)
-        Spacer()
+      }
+      let actions = HStack(spacing: 10) {
         if row.canRenameAfterConflict && !queue.isRunning(row.id) {
           Button("保存名を変更…") { configure(row) }
             .buttonStyle(.borderedProminent).controlSize(.small)
@@ -670,6 +711,14 @@ struct TransfersView: View {
         if !(row.diagnostics ?? []).isEmpty {
           Button("診断を見る") { commands.openInspector(tab: .diagnostics) }
             .controlSize(.small)
+        }
+      }
+      .fixedSize(horizontal: true, vertical: false)
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 10) { message; Spacer(); actions }
+        VStack(alignment: .leading, spacing: 8) {
+          message
+          HStack { Spacer(); actions }
         }
       }
       .padding(.horizontal, 14)
@@ -715,6 +764,12 @@ struct TransfersView: View {
       .padding(.horizontal, 14)
       .padding(.vertical, 8)
       .background(SuimyakuTheme.stream.opacity(0.08))
+    } else if row.phase == .complete, let saved = UIFormat.selectionSummary(row) {
+      Label("\(saved)。シードには全ファイルの保存が必要です。", systemImage: "info.circle")
+        .uiFont(.caption)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 14).padding(.vertical, 8)
+        .background(SuimyakuTheme.stream.opacity(0.07))
     } else if row.canSeed || row.phase == .seeding {
       HStack(spacing: 8) {
         Image(systemName: "arrow.up.circle").foregroundStyle(SuimyakuTheme.stream)

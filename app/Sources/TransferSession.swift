@@ -209,14 +209,19 @@ struct MagnetInput {
   let hash, name: String
   init(_ input: String) throws {
     let error = TransferError("v1のInfoHashを含む有効なMagnetリンクを入力してください。")
-    guard input.utf8.count <= 16 * 1024, let c = URLComponents(string: input),
-      c.scheme?.lowercased() == "magnet"
-    else { throw error }
+    guard input.utf8.count <= 16 * 1024 else { throw TransferError("Magnetリンクは16 KiB以内で入力してください。") }
+    guard let c = URLComponents(string: input), c.scheme?.lowercased() == "magnet"
+    else { throw TransferError("magnet:? で始まるリンクを入力してください。") }
     let trackers = (c.queryItems ?? []).filter { $0.name == "tr" }
     guard trackers.count <= 256, trackers.allSatisfy({ ($0.value?.utf8.count ?? 0) <= 8192 })
     else { throw TransferError("トラッカーは256件まで、各URLは8192バイトまで指定できます。") }
     let hashes = (c.queryItems ?? []).filter { $0.name == "xt" }.compactMap(\.value).filter {
       $0.lowercased().hasPrefix("urn:btih:")
+    }
+    if hashes.isEmpty, c.queryItems?.contains(where: {
+      $0.name == "xt" && $0.value?.lowercased().hasPrefix("urn:btmh:") == true
+    }) == true {
+      throw TransferError("v2のみのリンクには対応していません。v1のInfoHash（btih）を含むリンクが必要です。")
     }
     guard hashes.count == 1 else { throw error }
     let raw = String(hashes[0].dropFirst(9)).lowercased()

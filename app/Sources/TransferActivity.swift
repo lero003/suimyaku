@@ -22,6 +22,44 @@ struct DownloadRecord: Codable, Identifiable, Sendable {
   }
 }
 
+struct SaveEstimate: Equatable {
+  let sampled: Date
+  let end: Date
+  var expires: Date { min(end, sampled.addingTimeInterval(6)) }
+}
+
+// After piece verification, the fraction measures combined write/readback work.
+// Only estimate once we have observed actual readback, including for APFS clones.
+struct SaveEstimator {
+  private var samples: [(time: Date, fraction: Double)] = []
+  private var readbackStart: Date?
+
+  mutating func record(_ progress: ExportProgress, now: Date = Date()) -> SaveEstimate? {
+    guard [.writing, .readingBack, .cloning, .synchronizing].contains(progress.stage),
+      (0...ExportProgress.ioEnd).contains(progress.fraction) else {
+      self = Self()
+      return nil
+    }
+    if let last = samples.last {
+      let gap = now.timeIntervalSince(last.time)
+      if gap < 0 || gap >= 6 || progress.fraction < last.fraction {
+        self = Self()
+      } else if progress.fraction == last.fraction {
+        return nil
+      }
+    }
+    if progress.stage == .readingBack, readbackStart == nil { readbackStart = now }
+    samples.removeAll { now.timeIntervalSince($0.time) > 30 }
+    samples.append((now, progress.fraction))
+    guard let first = samples.first, samples.count >= 4, let readbackStart,
+      now.timeIntervalSince(readbackStart) >= 3, progress.stage != .synchronizing else { return nil }
+    let elapsed = now.timeIntervalSince(first.time)
+    let remaining = (ExportProgress.ioEnd - progress.fraction) * elapsed / (progress.fraction - first.fraction)
+    guard elapsed >= 3, (1..<7 * 86400).contains(remaining) else { return nil }
+    return SaveEstimate(sampled: now, end: now.addingTimeInterval(remaining))
+  }
+}
+
 struct SpeedSeries: Equatable {
   struct Sample: Identifiable, Equatable {
     let id: Int

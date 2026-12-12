@@ -130,13 +130,21 @@ extension TransferChecks {
     try require(sizes.output == 4 && sizes.staging == 8, "adjacent piece bytes missing from forecast")
     let combined = CapacityForecast.estimate(stagingFree: VerifiedExport.reserve + 22,
       outputFree: VerifiedExport.reserve + 22, sameVolume: true, receiving: 8, writing: 4,
-      stagingReservations: 6, outputReservations: 5)
+      stagingReservations: 6, outputReservations: 5, stagingTotal: VerifiedExport.reserve + 70)
     try require(combined.volumes.count == 1 && combined.volumes[0].shortfall == 1,
       "same-volume peak and reservations")
+    let shared = combined.volumes[0]
+    try require(shared.used == 48 && shared.requested == 12 && shared.reserved == 11 && shared.remaining == 0,
+      "same-volume breakdown double-counted free space")
     let separate = CapacityForecast.estimate(stagingFree: VerifiedExport.reserve + 14,
       outputFree: VerifiedExport.reserve + 7, sameVolume: false, receiving: 8, writing: 4,
       stagingReservations: 6, outputReservations: 5)
     try require(separate.volumes.map(\.shortfall) == [0, 2], "per-volume shortfalls")
+    let cloned = CapacityForecast.estimate(stagingFree: VerifiedExport.reserve + 30,
+      outputFree: VerifiedExport.reserve + 32, sameVolume: true, receiving: 8, writing: 10,
+      stagingReservations: 6, outputReservations: 5, cloneEstimate: 2)
+    try require(cloned.volumes[0].requested == 10 && cloned.volumes[0].remaining == 9 && cloned.extraForCopy == 8,
+      "clone savings or reserve missing from forecast")
 
     // A same-size change between piece verification and export must never
     // become the reference digest, even if the destination matches it exactly.

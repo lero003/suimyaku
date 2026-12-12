@@ -26,9 +26,14 @@ enum VerifiedExport {
   }
 
   static func available(_ url: URL) throws -> Int64 {
+    try space(url).free
+  }
+
+  static func space(_ url: URL) throws -> (free: Int64, total: Int64) {
     var fs = statfs()
     guard statfs(url.path, &fs) == 0 else { throw OperationFailure("export.statfs") }
-    return freeSpace(fs)
+    let (total, overflow) = UInt64(fs.f_blocks).multipliedReportingOverflow(by: UInt64(fs.f_bsize))
+    return (freeSpace(fs), overflow ? Int64.max : Int64(clamping: total))
   }
 
   private static func freeSpace(_ fs: statfs) -> Int64 {
@@ -63,7 +68,7 @@ enum VerifiedExport {
           try expected.matches(FileIdentity.at(dest, name))
         {
           try previous.verifyOutput(m, parent: dest, check: check) {
-            progress(.init(stage: .readingBack, fraction: $0 * 0.98))
+            progress(.init(stage: .readingBack, fraction: $0 * ExportProgress.ioEnd))
           }
           guard try expected.matches(FileIdentity.at(dest, name)) else {
             throw TransferError("検証中に保存先の項目が変更されました。")
@@ -263,7 +268,7 @@ enum VerifiedExport {
         }
       }
       try receipt.verifyOutput(m, parent: dest, check: check) {
-        progress(.init(stage: .readingBack, fraction: verifiedEnd + $0 * (0.98 - verifiedEnd)))
+        progress(.init(stage: .readingBack, fraction: verifiedEnd + $0 * (ExportProgress.ioEnd - verifiedEnd)))
       }
       guard try final.matches(FileIdentity.at(dest, name)) else {
         throw TransferError("検証中に保存先の項目が変更されました。")
@@ -310,7 +315,7 @@ enum VerifiedExport {
       if firstWrite { wroteBytes = true }
       guard reported.insert(stage).inserted || firstWrite || now >= nextReport else { return }
       nextReport = now + .milliseconds(150)
-      progress(.init(stage: stage, fraction: verifiedEnd + (0.98 - verifiedEnd) * ioUnits / max(1, Double(needed))))
+      progress(.init(stage: stage, fraction: verifiedEnd + (ExportProgress.ioEnd - verifiedEnd) * ioUnits / max(1, Double(needed))))
     }
     for f in files {
       try check()

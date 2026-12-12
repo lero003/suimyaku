@@ -34,6 +34,8 @@ struct TransferJob: Identifiable, Codable, Sendable {
   var stagingSize: Int64?
   var outputReservation: Int64?
   var startedAt: Date?
+  var lastReceivedAt: Date?
+  var selectableCount: Int?
   var selected: Set<Int> = []
   var total: Int64 = 0
   var phase: JobPhase = .configure {
@@ -49,12 +51,16 @@ struct TransferJob: Identifiable, Codable, Sendable {
   var exportSummary: ExportSummary?
   var diagnostics: [String]?
   var message: String?
+  var partialSelection: Bool {
+    guard let selectableCount, !selected.isEmpty else { return false }
+    return selected.count < selectableCount
+  }
   var canPlanSeed: Bool {
-    !published && magnet == nil && bookmark != nil && total > 0 && !selected.isEmpty && offlineCheck != true
+    !partialSelection && !published && magnet == nil && bookmark != nil && total > 0 && !selected.isEmpty && offlineCheck != true
       && [.queued, .checking, .downloading, .verifying].contains(phase)
   }
   var canSeed: Bool {
-    published && phase == .complete && stagingCleared == true && bookmark != nil && magnet == nil
+    !partialSelection && published && phase == .complete && stagingCleared == true && bookmark != nil && magnet == nil
       && total > 0 && !selected.isEmpty
   }
   var canPause: Bool {
@@ -154,8 +160,19 @@ struct TransferMetrics: Equatable {
   var trackerHost: String?
   var trackerState: String?
   var exportStage: ExportStage?
+  var saveEstimate: SaveEstimate?
   var idleSince: SuspendingClock.Instant?
+  var waitingSeconds: Int64?
   var seedMinutes: Int64?
+
+  // Use the existing worker samples. A zero rounded rate can still mean data arrived.
+  mutating func updateWait(previous: Self?, received: Int64, now: SuspendingClock.Instant) {
+    guard received == 0 else { idleSince = nil; waitingSeconds = nil; return }
+    let start = previous?.idleSince ?? now
+    idleSince = start
+    let seconds = start.duration(to: now).components.seconds
+    waitingSeconds = seconds < 6 ? nil : (seconds < 60 ? seconds : seconds / 60 * 60)
+  }
 }
 @Observable @MainActor
 final class TransferQueue {
@@ -370,6 +387,9 @@ final class TransferQueue {
     guard job(id)?.hash == metadata.hash, expected == metadata.hash else {
       throw TransferError("保存されたメタデータが一致しません。")
     }
+    if let i = index(id), jobs[i].selectableCount == nil {
+      jobs[i].selectableCount = metadata.selectableFiles.count
+    }
     return metadata
   }
   func exportReceipt(_ id: UUID) async throws -> ExportReceipt? {
@@ -476,8 +496,9 @@ final class TransferQueue {
         jobs[i].autoReceiveAll = nil
         jobs[i].phase = .configure
         jobs[i].title = m.name
+        jobs[i].selectableCount = selection.count
         jobs[i].selected = selection
-        jobs[i].total = m.size
+        jobs[i].total = m.selectableBytes
         jobs[i].message = nil
         do { try persist() } catch { jobs[i] = previous; throw error }
         running[id]?.cancel()
@@ -485,8 +506,8 @@ final class TransferQueue {
       return id
     }
     let job = TransferJob(
-      hash: m.hash, title: m.name, selected: selection,
-      total: m.size)
+      hash: m.hash, title: m.name, selectableCount: selection.count, selected: selection,
+      total: m.selectableBytes)
     try DurableFile.publish(temp, at: inputURL(job.id), exclusive: true)
     do { try add(job) } catch {
       try? FileManager.default.removeItem(at: inputURL(job.id))
@@ -616,11 +637,14 @@ final class TransferQueue {
         }
       }
       try check()
-      let forecast = try CapacityForecast.estimate(
-        stagingFree: VerifiedExport.available(stage), outputFree: VerifiedExport.available(folder),
+      let stagingSpace = try VerifiedExport.space(stage)
+      let outputSpace = try VerifiedExport.space(folder)
+      let forecast = CapacityForecast.estimate(
+        stagingFree: stagingSpace.free, outputFree: outputSpace.free,
         sameVolume: sameVolume, receiving: item.selected == selected && item.readyToExport == true ? 0 : size.staging - already,
         writing: size.output, stagingReservations: stageReserved, outputReservations: destReserved,
-        cloneEstimate: sameVolume && CloneExport.supports(folder) ? size.cloneEstimate : nil)
+        cloneEstimate: sameVolume && CloneExport.supports(folder) ? size.cloneEstimate : nil,
+        stagingTotal: stagingSpace.total, outputTotal: outputSpace.total)
       let mount = try folder.resourceValues(forKeys: [.volumeURLKey]).volume?.standardizedFileURL.path
       return CapacityPlan(forecast: forecast, size: size, destination: target, mount: mount)
     }
@@ -693,8 +717,10 @@ final class TransferQueue {
     if jobs[i].selected != selection {
       jobs[i].readyToExport = nil
       jobs[i].startedAt = nil
+      jobs[i].lastReceivedAt = nil
       jobs[i].completed = 0
     }
+    jobs[i].selectableCount = metadata.selectableFiles.count
     jobs[i].selected = selection
     if jobs[i].startedAt == nil { jobs[i].startedAt = Date() }
     jobs[i].total = plan.size.output
@@ -1152,6 +1178,9 @@ final class TransferQueue {
         return (data, metadata, names)
       }
       try Task.checkCancellation()
+      if let m, let i = index(job.id), jobs[i].selectableCount == nil {
+        jobs[i].selectableCount = m.selectableFiles.count
+      }
       if job.magnet == nil, let bookmark = job.bookmark, !checkOnly || job.published {
         let (directory, identity, mount, refreshed) = try await BlockingIO.run { _ in
           let (folder, stale) = try DestinationVolume.resolve(bookmark, expected: job.destinationIdentity)
@@ -1483,6 +1512,7 @@ final class TransferQueue {
       var lastCheckpoint: SuspendingClock.Instant?
       var seen: Set<ExportStage> = []
       var lastProgress: ExportProgress?
+      var estimator = SaveEstimator()
       for await progress in updates where job(id)?.phase == phase {
         lastProgress = progress
         let now = SuspendingClock.now
@@ -1491,7 +1521,8 @@ final class TransferQueue {
         guard first || progress.fraction >= 1 || lastPaint.map({ $0.duration(to: now) >= .milliseconds(100) }) != false
         else { continue }
         lastPaint = now
-        _metrics[id] = TransferMetrics(verification: progress.fraction, exportStage: progress.stage)
+        let estimate = phase == .verifying ? estimator.record(progress) : nil
+        _metrics[id] = TransferMetrics(verification: progress.fraction, exportStage: progress.stage, saveEstimate: estimate)
         publishProgress(now: now)
         if first || lastCheckpoint.map({ $0.duration(to: now) >= .seconds(10) }) != false {
           lastCheckpoint = now
@@ -1543,6 +1574,7 @@ final class TransferQueue {
     jobs[i].magnet = nil
     jobs[i].autoReceiveAll = nil
     jobs[i].phase = .configure
+    jobs[i].selectableCount = selection.count
     jobs[i].selected = selection
     jobs[i].total = metadata.selectableBytes
     jobs[i].message = reason
@@ -1602,7 +1634,9 @@ final class TransferQueue {
     var next = TransferMetrics(
       down: downRate, up: upRate, peers: status.Peers,
       peerAddresses: wantsPeers(job.id) ? status.PeerAddresses ?? [] : [], trackerHost: status.TrackerHost, trackerState: status.TrackerState)
-    if status.result == "receiving" && down == 0 { next.idleSince = metrics[job.id]?.idleSince ?? now }
+    if status.result == "receiving" {
+      next.updateWait(previous: metrics[job.id], received: down, now: now)
+    }
     if let session = seedSessions[job.id] {
       next.seedMinutes = session.start.duration(to: .now).components.seconds / 60
     }
@@ -1623,6 +1657,9 @@ final class TransferQueue {
     if jobsChanged {
       var updated = jobs[i]
       updated.completed = completed
+      if down > 0 && (status.result == "receiving" || status.result == "ready") {
+        updated.lastReceivedAt = Date()
+      }
       updated.downloaded = min(Int64.max / 2, updated.downloaded + down)
       updated.uploaded = min(Int64.max / 2, updated.uploaded + up)
       _totals.add(down: down, up: up, seed: session != nil)

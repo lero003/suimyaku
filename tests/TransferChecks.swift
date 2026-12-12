@@ -392,6 +392,10 @@ import os
       queue.job(id)?.stagingCleared == true && !fm.fileExists(atPath: staging.path),
       "staging survived successful export")
     try require(queue.job(id)?.diagnostics?.count == 2, "retry erased history")
+    try require(queue.job(id)?.partialSelection == true && queue.job(id)?.canSeed == false,
+      "partial save offered seeding")
+    queue.startSeed(id, limit: .manual)
+    try require(!queue.isRunning(id), "started seed for known partial selection")
     let shares = QueueSettings.bandwidthShares(globalKiB:capsKiB:)
     try require(shares(1, [0, 0, 0]) == [341, 341, 341], "aggregate bandwidth")
     try require(shares(9, [1, 0, 0]) == [1024, 4096, 4096], "redistribute capped share")

@@ -47,18 +47,18 @@ struct TransferRowView: View {
 
   private var leftSummary: String {
     if job.waitingForVolume == true { return "元のドライブの再接続を待っています。" }
-    if let reason = UIFormat.waitingReason(job, metrics) { return reason }
     switch job.phase {
     case .configure:
       return job.total > 0
         ? "総容量 \(UIFormat.bytes(job.total)) · ファイルと保存先を選んでください"
         : "ファイルと保存先を選んでください"
     case .metadata:
-      return "ピアまたはトラッカーからメタデータを取得しています…"
+      return UIFormat.waitingReason(job, metrics) ?? "ピアからメタデータを取得しています…"
     case .complete:
       var parts = [UIFormat.bytes(job.total)]
+      if let saved = UIFormat.selectionSummary(job) { parts.insert(saved, at: 0) }
       if let dest = job.destinationName { parts.append("保存先: \(dest)") }
-      if job.stagingCleared == true { parts.append("Staging整理済") }
+      if job.stagingCleared == true && !job.partialSelection { parts.append("Staging整理済") }
       return parts.joined(separator: " · ")
     case .verifying:
       return metrics?.exportStage?.rawValue ?? "独立検証の準備中"
@@ -70,15 +70,23 @@ struct TransferRowView: View {
         : "\(UIFormat.bytes(job.completed)) / \(UIFormat.bytes(job.total)) 確認済"
     case .failed:
       if let msg = job.message, !msg.isEmpty { return msg }
-      return "\(UIFormat.bytes(job.completed)) / \(UIFormat.bytes(job.total))"
+      return UIFormat.byteProgress(job)
     case .seeding:
       if let message = job.message { return message }
       return "送信合計 \(UIFormat.bytes(job.uploaded))"
     case .downloading, .queued, .paused:
-      let base =
-        "\(UIFormat.bytes(job.completed)) / \(UIFormat.bytes(job.total)) (\(UIFormat.percent(progressFraction)))"
+      if job.magnet != nil {
+        if job.phase == .paused { return "メタデータ取得を一時停止中" }
+        return isRunning ? "メタデータ取得の準備中" : "メタデータ取得の順番待ち"
+      }
+      let base = "\(UIFormat.byteProgress(job)) (\(UIFormat.percent(progressFraction)))"
+      if let wait = UIFormat.waitSummary(job, metrics) { return "\(base) · \(wait)" }
+      if job.phase == .queued, let message = job.message { return "\(base) · \(message)" }
+      if job.phase == .queued && job.readyToExport == true && !isRunning {
+        return "\(base) · 再検証・保存の順番待ち"
+      }
       if let eta = UIFormat.receptionEstimate(job, series: speedSeries, compact: true) {
-        return "\(base) · \(eta)"
+        return "\(base) · 受信\(eta)"
       }
       if let dest = job.destinationName { return "\(base) · \(dest)" }
       return base
@@ -126,7 +134,24 @@ struct TransferRowView: View {
           .help(summary)
           .uiFont(.caption, monospacedDigit: true)
           .foregroundStyle(job.phase == .failed ? Color.red : Color.secondary)
-        if showsRates, let m = metrics {
+        if let m = metrics, let wait = UIFormat.waitSummary(job, m) {
+          HStack(spacing: 8) {
+            ViewThatFits(in: .horizontal) {
+              detail
+              Text("\(UIFormat.byteProgress(job)) · \(wait)")
+              VStack(alignment: .leading) {
+                Text(UIFormat.byteProgress(job))
+                Text(wait)
+              }
+            }
+            .lineLimit(1)
+            Spacer(minLength: 0)
+            if m.up > 0 { TransferRate(direction: .up, bytes: m.up).fixedSize() }
+            Text("\(m.peers)ピア").fixedSize()
+          }
+          .uiFont(.caption, monospacedDigit: true)
+          .foregroundStyle(.secondary)
+        } else if showsRates, let m = metrics {
           let rates = HStack(spacing: 8) {
             TransferRate(direction: .down, bytes: m.down)
               .foregroundStyle(m.down > 0 ? SuimyakuTheme.stream : .secondary)
@@ -141,7 +166,7 @@ struct TransferRowView: View {
             if let speedSeries, speedSeries.samples.count >= 2, job.phase == .downloading {
               let percent = UIFormat.percent(progressFraction)
               let eta = UIFormat.receptionEstimate(job, series: speedSeries, compact: true)
-              let compact = eta.map { percent + " · " + $0 } ?? percent
+              let compact = eta.map { percent + " · 受信" + $0 } ?? percent
               let sparkline = MiniSparkline(samples: speedSeries.samples).equatable()
               ViewThatFits(in: .horizontal) {
                 HStack(spacing: 4) {

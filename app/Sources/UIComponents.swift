@@ -68,12 +68,14 @@ enum SuimyakuTheme {
     }
   }
 
-  static func badgeLabel(for job: TransferJob, metrics: TransferMetrics?) -> String {
+  static func badgeLabel(for job: TransferJob, metrics: TransferMetrics?, isActive: Bool) -> String {
     switch job.phase {
     case .configure: return "選択待ち"
-    case .queued: return "待機中"
+    case .queued: return isActive ? "事前確認" : "転送枠待ち"
     case .metadata: return "メタデータ取得"
-    case .downloading: return "Staging受信"
+    case .downloading:
+      guard let metrics, metrics.waitingSeconds != nil else { return "受信中" }
+      return metrics.peers > 0 ? "データ待ち" : "ピア待ち"
     case .verifying:
       let pct = Int(UIFormat.exportFraction(job, metrics) * 100)
       return pct > 0 && pct < 100 ? "検証・保存 \(pct)%" : "検証・保存中"
@@ -137,15 +139,38 @@ enum UIFormat {
 
   static func waitingReason(_ job: TransferJob, _ metrics: TransferMetrics?) -> String? {
     guard [.downloading, .metadata].contains(job.phase), let metrics, metrics.down == 0 else { return nil }
-    if job.phase == .downloading {
-      guard let since = metrics.idleSince, since.duration(to: .now) >= .seconds(6) else { return nil }
-    }
+    if job.phase == .downloading && metrics.waitingSeconds == nil { return nil }
     if metrics.peers > 0 { return "ピアに接続済みです。データの到着を待っています。" }
     switch metrics.trackerState {
     case "waiting": return "トラッカーに問い合わせています。応答をお待ちください。"
     case "retrying": return "トラッカーに再接続しています。自動で再試行します。"
     default: return "接続中のピアはありません。ピアが見つかるまで待機します。"
     }
+  }
+
+  static func waitSummary(_ job: TransferJob, _ metrics: TransferMetrics?, now: Date = Date()) -> String? {
+    guard job.phase == .downloading, let seconds = metrics?.waitingSeconds else { return nil }
+    func duration(_ value: Int64) -> String {
+      if value < 60 { return "\(value)秒" }
+      if value < 3600 { return "\(value / 60)分" }
+      if value < 86400 { return "\(value / 3600)時間\(value % 3600 / 60)分" }
+      return "\(value / 86400)日\(value % 86400 / 3600)時間"
+    }
+    if let last = job.lastReceivedAt, let elapsed = Int64(exactly: now.timeIntervalSince(last).rounded(.down)),
+      elapsed >= seconds {
+      return "最終受信 \(duration(elapsed))前"
+    }
+    return "待機 \(duration(seconds))"
+  }
+
+  static func byteProgress(_ job: TransferJob) -> String {
+    if job.magnet != nil { return "メタデータ取得後に確定" }
+    return "\(bytes(job.completed)) / \(bytes(job.total))"
+  }
+
+  static func selectionSummary(_ job: TransferJob) -> String? {
+    guard job.partialSelection, let count = job.selectableCount else { return nil }
+    return "全\(count)件中\(job.selected.count)件を" + (job.published ? "保存済み" : "選択")
   }
 
   static func bytes(_ value: Int64) -> String {
@@ -203,6 +228,7 @@ enum UIFormat {
 enum TransferFilter: String, CaseIterable, Identifiable {
   case all = "すべて"
   case active = "進行中"
+  case paused = "一時停止"
   case attention = "要確認"
   case complete = "完了"
 
@@ -214,8 +240,10 @@ enum TransferFilter: String, CaseIterable, Identifiable {
     case .active:
       return [.queued, .metadata, .downloading, .verifying, .cleanup, .checking, .seeding]
         .contains(job.phase)
+    case .paused:
+      return job.phase == .paused && job.waitingForVolume != true
     case .attention:
-      return [.configure, .paused, .failed].contains(job.phase)
+      return [.configure, .failed].contains(job.phase) || (job.phase == .paused && job.waitingForVolume == true)
     case .complete:
       return job.phase == .complete
     }
@@ -429,7 +457,7 @@ struct PhaseBadge: View {
 
   var body: some View {
     let color = SuimyakuTheme.tint(for: job.phase)
-    let label = SuimyakuTheme.badgeLabel(for: job, metrics: metrics)
+    let label = SuimyakuTheme.badgeLabel(for: job, metrics: metrics, isActive: isActive)
     HStack(spacing: 4) {
       Circle()
         .fill(color)

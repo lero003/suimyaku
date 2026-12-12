@@ -4,9 +4,50 @@ import SwiftUI
 // Exercise the real SwiftUI list with synthetic events confined to an invisible
 // window. Report active/key to AppKit without activating over the user's app.
 @main struct SelectionTest {
+  @MainActor static func checkWaiting() throws {
+    var job = TransferJob(hash: String(repeating: "a", count: 40), title: "Fixture")
+    job.phase = .queued
+    job.magnet = "magnet:?xt=urn:btih:" + job.hash
+    var m = TransferMetrics()
+    func badge(_ active: Bool = false) -> String {
+      SuimyakuTheme.badgeLabel(for: job, metrics: m, isActive: active)
+    }
+    guard badge() == "転送枠待ち", badge(true) == "事前確認",
+      UIFormat.byteProgress(job) == "メタデータ取得後に確定" else { exit(30) }
+    job.phase = .paused
+    guard TransferFilter.paused.matches(job), !TransferFilter.attention.matches(job) else { exit(31) }
+    job.waitingForVolume = true
+    guard !TransferFilter.paused.matches(job), TransferFilter.attention.matches(job) else { exit(32) }
+    job.waitingForVolume = nil
+    job.magnet = nil
+    job.phase = .downloading
+    job.completed = 12
+    job.total = 30
+    let start = SuspendingClock.now
+    m.updateWait(previous: nil, received: 0, now: start)
+    m.updateWait(previous: m, received: 0, now: start.advanced(by: .seconds(5)))
+    guard badge() == "受信中", UIFormat.waitSummary(job, m) == nil else { exit(33) }
+    m.updateWait(previous: m, received: 0, now: start.advanced(by: .seconds(6)))
+    guard badge() == "ピア待ち", UIFormat.waitSummary(job, m) == "待機 6秒" else { exit(34) }
+    m.peers = 1
+    m.updateWait(previous: m, received: 0, now: start.advanced(by: .seconds(78)))
+    let now = Date()
+    job.lastReceivedAt = now.addingTimeInterval(-192)
+    guard badge() == "データ待ち", UIFormat.waitSummary(job, m, now: now) == "最終受信 3分前",
+      UIFormat.waitSummary(job, m, now: now.addingTimeInterval(-200)) == "待機 1分" else { exit(35) }
+    m.updateWait(previous: m, received: 1, now: start.advanced(by: .seconds(79)))
+    guard m.down == 0, m.waitingSeconds == nil, UIFormat.waitingReason(job, m) == nil else { exit(36) }
+    job.selectableCount = 5
+    job.selected = [0, 2]
+    job.published = true
+    guard UIFormat.selectionSummary(job) == "全5件中2件を保存済み" else { exit(37) }
+    print("OK: metadata, slot, pause, drive, peer and data waits, sub-byte rate, partial summary")
+  }
+
   @MainActor static func main() throws {
     _ = LocalApp.shared
     NSApp.setActivationPolicy(.prohibited)
+    try checkWaiting()
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: root) }

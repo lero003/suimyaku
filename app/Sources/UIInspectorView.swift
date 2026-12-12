@@ -64,7 +64,7 @@ struct TransferInspectorView: View {
         .lineLimit(2)
         .textSelection(.enabled)
       HStack(spacing: 6) {
-        PhaseBadge(job: job, metrics: queue.metrics[job.id])
+        PhaseBadge(job: job, metrics: queue.metrics[job.id], isActive: queue.isRunning(job.id))
         if let m = metadata, m.hash == job.hash {
           Text(m.isPrivate ? "Private" : "Public")
             .uiFont(.caption2, weight: .medium)
@@ -114,6 +114,16 @@ struct TransferInspectorView: View {
       SecurityPipelineView(job: job, exportStage: queue.metrics[job.id]?.exportStage)
       if job.phase == .verifying, let stage = queue.metrics[job.id]?.exportStage {
         infoRow("現在の工程", stage.rawValue)
+        if let estimate = queue.metrics[job.id]?.saveEstimate {
+          TimelineView(.explicit([estimate.sampled, estimate.expires])) { context in
+            if context.date < estimate.expires {
+              let today = Calendar.current.isDate(estimate.end, inSameDayAs: estimate.sampled)
+              let time = estimate.end.formatted(date: today ? .omitted : .numeric, time: .standard)
+              infoRow("保存完了の目安", time + "頃")
+                .help("直近の書き出しと読み戻しの進み方から推定します。ディスクの同期や保存確定により前後します。")
+            }
+          }
+        }
       }
       if job.published {
         Divider()
@@ -150,7 +160,9 @@ struct TransferInspectorView: View {
           }
           .uiFont(.caption)
         }
-        if let estimate = UIFormat.receptionEstimate(job, series: series) {
+        if let wait = UIFormat.waitSummary(job, queue.metrics[job.id]) {
+          Text(wait).uiFont(.caption, monospacedDigit: true)
+        } else if let estimate = UIFormat.receptionEstimate(job, series: series) {
           Text("受信完了まで\(estimate)")
             .uiFont(.caption, monospacedDigit: true)
             .fixedSize(horizontal: false, vertical: true)
@@ -165,7 +177,11 @@ struct TransferInspectorView: View {
     }
 
     InspectorCard(title: "転送サマリー") {
-      infoRow("完了 / 選択容量", "\(UIFormat.bytes(job.completed)) / \(UIFormat.bytes(job.total))")
+      infoRow("完了 / 選択容量", UIFormat.byteProgress(job))
+      if let summary = UIFormat.selectionSummary(job) { infoRow("部分保存", summary) }
+      if let last = job.lastReceivedAt {
+        infoRow("最終受信", last.formatted(date: .numeric, time: .standard))
+      }
       infoRow("受信合計", UIFormat.bytes(job.downloaded))
       infoRow("送信合計", UIFormat.bytes(job.uploaded))
       infoRow("保存先", job.destinationName ?? "未選択")

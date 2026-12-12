@@ -230,17 +230,19 @@ struct MenuBarPopoverView: View {
       )
 
       HStack {
-        Text(SuimyakuTheme.badgeLabel(for: job, metrics: m))
+        Text(SuimyakuTheme.badgeLabel(for: job, metrics: m, isActive: queue.isRunning(job.id)))
           .foregroundStyle(SuimyakuTheme.tint(for: job.phase))
         Spacer()
-        if queue.isRunning(job.id), let m, [.downloading, .metadata, .seeding].contains(job.phase) {
+        if let wait = UIFormat.waitSummary(job, m) {
+          Text(wait).foregroundStyle(.secondary)
+        } else if queue.isRunning(job.id), let m, [.downloading, .metadata, .seeding].contains(job.phase) {
           HStack(spacing: 8) {
             TransferRate(direction: .down, bytes: m.down)
             TransferRate(direction: .up, bytes: m.up)
           }
           .foregroundStyle(.secondary)
         } else {
-          Text(UIFormat.bytes(job.total))
+          Text(job.magnet == nil ? UIFormat.bytes(job.total) : "容量未確定")
             .foregroundStyle(.secondary)
         }
       }

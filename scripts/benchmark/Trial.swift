@@ -24,7 +24,12 @@ func runTrial(_ queue: TransferQueue, _ commands: AppCommandsState) async {
     try raw.write(to: input)
     let metadata = try TorrentMetadata(raw)
     guard metadata.name == "local.bin", metadata.files.count == 1 else { throw ProbeError.request }
+    let hide = CommandLine.arguments.contains("--hidden")
     try queue.applySettings(QueueSettings(concurrency: 1, discovery: false, peerEncryption: .disabled))
+    // A failed visibility assertion may have left this benchmark fixture behind.
+    for prior in queue.jobs where prior.hash == metadata.hash && prior.title == "local.bin" {
+      try await queue.remove(prior.id, staging: true)
+    }
     let id = try await queue.importTorrent(input)
     commands.selectedJobID = id
     commands.openInspector(tab: .overview)
@@ -50,11 +55,13 @@ func runTrial(_ queue: TransferQueue, _ commands: AppCommandsState) async {
         markTrial("visible")
         stage = 1
       } else if stage == 1 && job.downloaded >= job.total / 3 {
-        window.miniaturize(nil)
-        markTrial("minimized")
+        if hide { window.orderOut(nil) } else { window.miniaturize(nil) }
+        markTrial(hide ? "hidden" : "minimized")
         stage = 2
       } else if stage == 2 && job.downloaded >= 2 * job.total / 3 {
-        guard window.isMiniaturized else { throw TransferError("not minimized") }
+        guard hide ? !window.isVisible : window.isMiniaturized else {
+          throw TransferError(hide ? "not hidden" : "not minimized")
+        }
         window.close()
         markTrial("closed")
         stage = 3

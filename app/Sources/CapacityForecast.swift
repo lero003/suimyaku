@@ -5,6 +5,10 @@ struct VolumeSpaceEstimate: Sendable {
   let label: String
   let available, required: Int64
   let reserved: Int64
+  let requested: Int64
+  let total: Int64?
+  var used: Int64? { total.flatMap { $0 >= available ? $0 - available : nil } }
+  var remaining: Int64 { max(0, available - required) }
   var shortfall: Int64 { max(0, required - available) }
 }
 
@@ -31,21 +35,25 @@ struct CapacityForecast: Sendable {
   static func estimate(
     stagingFree: Int64, outputFree: Int64, sameVolume: Bool,
     receiving: Int64, writing: Int64, stagingReservations: Int64, outputReservations: Int64,
-    cloneEstimate: Int64? = nil
+    cloneEstimate: Int64? = nil, stagingTotal: Int64? = nil, outputTotal: Int64? = nil
   ) -> Self {
     let stage = add(receiving, stagingReservations)
-    let output = add(sameVolume ? (cloneEstimate ?? writing) : writing, outputReservations)
+    let saving = sameVolume ? (cloneEstimate ?? writing) : writing
+    let output = add(saving, outputReservations)
     if sameVolume {
       return Self(volumes: [
         .init(
           label: "Staging・保存先", available: min(stagingFree, outputFree),
           required: add(VerifiedExport.reserve, add(stage, output)),
-          reserved: add(stagingReservations, outputReservations))
+          reserved: add(stagingReservations, outputReservations),
+          requested: add(receiving, saving), total: stagingTotal)
       ], destinationReserved: add(stagingReservations, outputReservations), extraForCopy: writing - (cloneEstimate ?? writing))
     }
     return Self(volumes: [
-      .init(label: "Staging", available: stagingFree, required: add(VerifiedExport.reserve, stage), reserved: stagingReservations),
-      .init(label: "保存先", available: outputFree, required: add(VerifiedExport.reserve, output), reserved: outputReservations),
+      .init(label: "Staging", available: stagingFree, required: add(VerifiedExport.reserve, stage),
+        reserved: stagingReservations, requested: receiving, total: stagingTotal),
+      .init(label: "保存先", available: outputFree, required: add(VerifiedExport.reserve, output),
+        reserved: outputReservations, requested: saving, total: outputTotal),
     ], destinationReserved: outputReservations)
   }
 }
@@ -104,6 +112,7 @@ enum ExportStage: String, Sendable {
 }
 
 struct ExportProgress: Sendable {
+  static let ioEnd = 0.98
   let stage: ExportStage
   let fraction: Double
 }

@@ -1,4 +1,5 @@
 """One private v1 torrent, one IPv4 loopback peer. No external tracker, DNS or peer."""
+import argparse
 import base64
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -9,7 +10,7 @@ import socket
 import socketserver
 import struct
 import subprocess
-import sys
+import statistics
 import threading
 import time
 
@@ -73,11 +74,13 @@ class Tracker(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-def sample(app, data, peer):
+def sample(app, data, peer, hidden):
     paths, lib, factor = tools["setup"](app)
     snapshots = []
-    with subprocess.Popen([app / "Contents/MacOS/Suimyaku", base64.b64encode(data)],
-                          stdout=subprocess.PIPE, text=True) as proc:
+    command = [app / "Contents/MacOS/Suimyaku", base64.b64encode(data)]
+    if hidden:
+        command.append("--hidden")
+    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as proc:
         try:
             start = time.monotonic()
             while proc.poll() is None and time.monotonic() < start + 115:
@@ -108,8 +111,12 @@ def sample(app, data, peer):
         raise SystemExit("Incomplete transfer")
     print("MiB/s (start to ready)", round(COUNT / (marks["ready"] - marks["start"]), 3),
           "export ms", round(1000 * (marks["published"] - marks["export"]), 2))
-    print("phase s MiB main_cpu_pct worker_cpu_pct peak_MiB max_FDs pkg_idle_wakeups/s interrupt_wakeups/s cpu_s/100MiB")
-    for phase, end in [("visible", "minimized"), ("minimized", "closed"), ("closed", "ready"), ("start", "ready")]:
+    print("phase s MiB main_cpu_pct worker_cpu_pct peak_MiB max_FDs pkg_idle_wakeups/s interrupt_wakeups/s cpu_s/100MiB"
+          " main_median_MiB main_peak_MiB worker_median_MiB worker_peak_MiB total_median_MiB")
+    middle = "hidden" if hidden else "minimized"
+    if middle not in marks:
+        raise SystemExit(f"Missing {middle} phase. Rebuild the benchmark app.")
+    for phase, end in [("visible", middle), (middle, "closed"), ("closed", "ready"), ("start", "ready")]:
         rows = [r for r in snapshots if marks[phase] + 0.8 <= r[0] < marks[end] - 0.2]
         if len(rows) < 5 or any(row[1].keys() != rows[0][1].keys() for row in rows):
             raise SystemExit(f"Insufficient stable samples for {phase}")
@@ -120,14 +127,20 @@ def sample(app, data, peer):
         if mib <= 0:
             raise SystemExit(f"No payload for {phase}")
         cpu = [(last[k].user + last[k].system - first[k].user - first[k].system) * factor for k in first]
-        peak = max(sum(v.footprint for v in row[1].values()) for row in rows) / MIB
+        # The insertion order is main then worker. Sum concurrent samples before aggregation.
+        footprints = [[row[1][key].footprint / MIB for row in rows] for key in first]
+        totals = list(map(sum, zip(*footprints)))
         wakes = [sum(getattr(last[k], f) - getattr(first[k], f) for k in first) / elapsed
                  for f in ("idle_wakeups", "interrupt_wakeups")]
-        values = [elapsed, mib, *(100 * x / elapsed for x in cpu), peak, max(r[2] for r in rows), *wakes, sum(cpu)*100/mib]
+        values = [elapsed, mib, *(100 * x / elapsed for x in cpu), max(totals), max(r[2] for r in rows),
+                  *wakes, sum(cpu)*100/mib]
+        for role in footprints:
+            values.extend((statistics.median(role), max(role)))
+        values.append(statistics.median(totals))
         print(phase, *(round(v, 3) for v in values))
 
 
-def run(app):
+def run(app, hidden=False):
     with (app / "Contents/Info.plist").open("rb") as f:
         if plistlib.load(f)["CFBundleIdentifier"] != "dev.suimyaku.localbench":
             raise SystemExit("Use only the disposable trial build")
@@ -142,11 +155,15 @@ def run(app):
         for server in (peer, tracker):
             threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            sample(app, data, peer)
+            sample(app, data, peer, hidden)
         finally:
             tracker.shutdown()
             peer.shutdown()
 
 
 if __name__ == "__main__":
-    run(Path(sys.argv[1]).resolve())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("app", type=Path)
+    parser.add_argument("--hidden", action="store_true", help="hide the window instead of minimizing it")
+    args = parser.parse_args()
+    run(args.app.resolve(), args.hidden)
