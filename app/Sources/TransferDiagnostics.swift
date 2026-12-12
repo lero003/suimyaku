@@ -24,10 +24,11 @@ struct ActiveTransfer: Codable, Sendable {
 
 // Persist only a stable classification. A legacy failure without one stays unknown.
 enum FailureStage: String, Codable, Sendable {
-  case metadata, receiving, verifying, saving, cleanup, rehash, checkingName, publishingName
+  case preflight, metadata, receiving, verifying, saving, cleanup, rehash, checkingName, publishingName
 
   var title: String {
     switch self {
+    case .preflight: "事前確認"
     case .metadata: "メタデータ取得"
     case .receiving: "受信"
     case .verifying: "独立検証"
@@ -41,6 +42,7 @@ enum FailureStage: String, Codable, Sendable {
 
   init?(phase: JobPhase, active: ActiveTransfer, cause: Error?) {
     switch phase {
+    case .queued where cause != nil: self = .preflight
     case .metadata: self = .metadata
     case .downloading: self = .receiving
     case .checking: self = .rehash

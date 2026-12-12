@@ -26,6 +26,10 @@ hdiutil create -quiet -size 4g -type SPARSE -fs APFS -volname SuimyakuFixture "$
 hdiutil create -quiet -size 512m -type SPARSE -fs APFS -volname SuimyakuFixture "$images/spare.sparseimage"
 hdiutil attach -quiet -nobrowse -mountpoint "$dest" "$images/export.sparseimage"
 dest_mounted=1
+"$binary" --prepare-redirect "$state/redirect" "$dest"
+"$binary" --recover-redirect "$state/redirect" "$dest"
+"$binary" --prepare-redirect "$state/swapped" "$dest"
+"$binary" --recover-redirect "$state/swapped" "$dest"
 SUIMYAKU_TEST_VOLUME="$dest" "$binary"
 "$binary" --prepare-remount "$state" "$dest"
 hdiutil detach -quiet "$dest"

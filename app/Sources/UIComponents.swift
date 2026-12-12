@@ -532,7 +532,7 @@ struct SecurityPipelineView: View {
       case .verifying: return 1
       case .checkingName, .publishingName, .saving: return 2
       case .cleanup: return 3
-      case .metadata, .rehash, nil: return nil
+      case .preflight, .metadata, .rehash, nil: return nil
       }
     }
     if job.stagingCleared == true { return 4 }

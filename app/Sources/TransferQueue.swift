@@ -28,6 +28,7 @@ struct TransferJob: Identifiable, Codable, Sendable {
   var destinationName: String?
   var outputName: String?
   var destinationIdentity: FileIdentity?
+  var previousExports: [PreviousExport]?
   var destinationMount: String?
   var waitingForVolume: Bool?
   var stagingSize: Int64?
@@ -233,6 +234,7 @@ final class TransferQueue {
     [UUID: (time: SuspendingClock.Instant, down: Int64, up: Int64)] = [:]
   @ObservationIgnored private(set) var loaded = false
   #if SUIMYAKU_CHECKS
+    @ObservationIgnored var onReceive: ((UUID) -> Void)?
     @ObservationIgnored var magnetFixture: Data?
     @ObservationIgnored var seedPollFixture: WorkerStatus?
   #endif
@@ -635,6 +637,8 @@ final class TransferQueue {
     defer { if access { folder.stopAccessingSecurityScopedResource() } }
     var plan: CapacityPlan
     var bookmark: Data
+    var previousExport: PreviousExport?
+    let receiptURL = ExportReceipt.location(root, id)
     var revision: Int
     repeat {
       revision = capacityRevision
@@ -642,7 +646,8 @@ final class TransferQueue {
       if let expectedDestination, !expectedDestination.matches(plan.destination) { throw DestinationUnavailable() }
       try plan.forecast.requireSpace()
       let destination = plan.destination
-      bookmark = try await BlockingIO.run { _ in
+      let prior = job(id)
+      (bookmark, previousExport) = try await BlockingIO.run { _ -> (Data, PreviousExport?) in
         let fd = open(folder.path, O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)
         guard fd >= 0 else { throw OperationFailure("destination.open") }
         defer { close(fd) }
@@ -652,8 +657,12 @@ final class TransferQueue {
           throw TransferError("保存先に同名の項目があります。別の名前またはフォルダを選んでください。")
         }
         guard errno == ENOENT else { throw OperationFailure("destination.check-name") }
-        return try folder.bookmarkData(
+        let data = try folder.bookmarkData(
           options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
+        guard let prior, prior.bookmark != nil, !destination.matches(prior.destinationIdentity),
+          let receipt = try ExportReceipt.read(receiptURL, allowInvalid: true)
+        else { return (data, nil) }
+        return (data, PreviousExport(job: prior, receipt: receipt))
       }
       try Task.checkCancellation()
     } while revision != capacityRevision
@@ -670,6 +679,10 @@ final class TransferQueue {
       jobs[i].title = metadata.name
     } else if previous.magnet != nil || (running[id] != nil && previous.phase != .configure) {
       throw TransferError("転送の停止を待ってから保存先を設定してください。")
+    }
+    // Commit the old cleanup authority atomically with the new bookmark.
+    if let previousExport, previous.previousExports?.contains(where: { $0.token == previousExport.token }) != true {
+      jobs[i].previousExports = (previous.previousExports ?? []) + [previousExport]
     }
     jobs[i].bookmark = bookmark
     jobs[i].destinationName = folder.lastPathComponent
@@ -1230,6 +1243,7 @@ final class TransferQueue {
             try await resolveMagnet(job, bytes: magnetFixture)
             return
           }
+          onReceive?(job.id)
         #endif
         try await TransferSession.receive(
           id: job.id, input: raw, metadata: m, selection: job.selected, plan: plan, rehash: checkOnly, seed: seed,
@@ -1331,6 +1345,31 @@ final class TransferQueue {
     if forPublication { try DestinationVolume.requireExclusiveRename(directory) }
   }
 
+  private func retirePreviousExports(
+    _ job: TransferJob, metadata: TorrentMetadata, saved: ExportReceipt, destination: URL
+  ) async {
+    guard let previous = job.previousExports else { return }
+    let remaining = (try? await BlockingIO.run { check in
+      let parent = open(destination.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      guard parent >= 0 else { return previous }
+      defer { close(parent) }
+      return previous.filter { item in
+        do {
+          try check()
+          try item.retire(metadata, saved: saved, check: check) {
+            guard try saved.destination.matches(FileIdentity(fd: parent)),
+              try saved.final?.matches(FileIdentity.at(parent, job.outputName ?? metadata.name)) == true
+            else { throw DestinationUnavailable() }
+          }
+          return false
+        } catch { return true }
+      }
+    }) ?? previous
+    if let i = index(job.id) {
+      jobs[i].previousExports = remaining.isEmpty ? nil : remaining
+    }
+  }
+
   private func finish(_ job: TransferJob, metadata: TorrentMetadata, checkOnly: Bool) async throws {
     guard let i = index(job.id), let bookmark = jobs[i].bookmark else {
       throw TransferError("保存先を選択してください。")
@@ -1353,7 +1392,7 @@ final class TransferQueue {
     let stage = try TransferSession.shared.appendingPathComponent(job.id.uuidString.lowercased())
     if job.stagingCleared == true {
       guard checkOnly else { return }
-      try await withVerificationProgress(for: job.id, phase: .checking) { check, progress in
+      let saved = try await withVerificationProgress(for: job.id, phase: .checking) { check, progress in
         guard let receipt = try ExportReceipt.read(ExportReceipt.location(root, job.id)),
           receipt.selected == job.selected, (receipt.outputName ?? metadata.name) == (job.outputName ?? metadata.name)
         else { throw TransferError("保存時の検証記録がありません。") }
@@ -1363,11 +1402,14 @@ final class TransferQueue {
         try receipt.verifyOutput(metadata, parent: fd, check: check) { fraction in
           progress(.init(stage: .readingBack, fraction: fraction))
         }
+        return receipt
       }
+      await retirePreviousExports(job, metadata: metadata, saved: saved, destination: dest)
       try Task.checkCancellation()
       if let current = index(job.id) {
         jobs[current].phase = .complete
-        jobs[current].message = "保存済みファイルのSHA-256が一致しました。"
+        jobs[current].message = jobs[current].previousExports == nil
+          ? "保存済みファイルのSHA-256が一致しました。" : PreviousExport.pendingMessage
       }
       return
     }
@@ -1397,7 +1439,7 @@ final class TransferQueue {
     try persist()
     // If a volume vanished across publication, retain Staging until the receipt is checked on remount.
     // Finish this committed transaction even if a pause arrives during cleanup.
-    let summary: ExportSummary? = try await Task {
+    let saved: ExportReceipt = try await Task {
       try await BlockingIO.run { _ in
         let parent = open(dest.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard parent >= 0 else { throw OperationFailure("destination.open") }
@@ -1410,15 +1452,16 @@ final class TransferQueue {
         }
         try DurableFile.syncDirectory(parent)
         try Self.removeIfPresent(stage)
-        return receipt.summary
+        return receipt
       }
     }.value
+    await retirePreviousExports(job, metadata: metadata, saved: saved, destination: dest)
     if let current = index(job.id) {
       jobs[current].stagingCleared = true
-      jobs[current].exportSummary = summary ?? jobs[current].exportSummary
+      jobs[current].exportSummary = saved.summary ?? jobs[current].exportSummary
       jobs[current].phase = .complete
       jobs[current].waitingForVolume = nil
-      jobs[current].message = nil
+      jobs[current].message = jobs[current].previousExports == nil ? nil : PreviousExport.pendingMessage
       try persist()
       onEvent?(job.id, .saved)
     }

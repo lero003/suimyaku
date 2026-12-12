@@ -354,8 +354,31 @@ extension TransferChecks {
     try dataA.write(to: file)
     try await queue.clearCompleted([idB])
     try require(queue.job(idA) != nil && queue.job(idB) != nil, "removed an unconfirmed or unfinished job")
+    // Simulate leaving the confirmation open until another transfer finishes.
+    let confirmed = queue.completedRemovableIDs
+    try require(confirmed == [idA], "unexpected clear candidates")
+    let lateTorrent = root.appendingPathComponent("later.torrent")
+    let lateData = Self.encoded("Later", [("later.txt", dataB)])
+    try lateData.write(to: lateTorrent)
+    let later = try await queue.importTorrent(lateTorrent)
+    let laterStage = try TransferSession.shared.appendingPathComponent(later.uuidString.lowercased())
+    defer { try? fm.removeItem(at: laterStage) }
+    let laterPayload = laterStage.appendingPathComponent("payload")
+    let laterMeta = try TorrentMetadata(lateData)
+    try fm.createDirectory(at: laterPayload, withIntermediateDirectories: true)
+    let laterFile = laterPayload.appendingPathComponent(laterMeta.files[0].storageName)
+    try dataB.write(to: laterFile)
+    try require(chmod(laterFile.path, 0o600) == 0, "late staging mode")
+    try await queue.configure(later, metadata: laterMeta, selection: [0], folder: output, up: 0, down: 0)
+    try await wait(queue, id: later) { $0.phase == .complete && !queue.isRunning(later) }
+    try require(queue.completedRemovableIDs == [idA, later], "second job did not become removable")
+    try await queue.clearCompleted(confirmed)
+    try require(try queue.completedRemovableIDs == [later] && queue.job(later)?.canSeed == true
+      && ExportReceipt.read(ExportReceipt.location(journal, later))?.final != nil,
+      "removed a job or receipt completed after confirmation opened")
+    print("OK: clearCompleted preserved a later completion, its receipt and seed eligibility")
     try await queue.clearCompleted(queue.completedRemovableIDs)
-    try require(queue.completedRemovableIDs.count == 0, "clearCompleted left removable jobs")
+    try require(queue.completedRemovableIDs.isEmpty, "clearCompleted left removable jobs")
     try require(queue.job(idA) == nil && queue.job(idB) != nil, "clearCompleted removed wrong job")
     try require(queue.history.contains { $0.id == idA }, "clearCompleted erased download history")
     let savedFile = output.appendingPathComponent("DoneItem/done.txt")

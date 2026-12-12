@@ -208,6 +208,10 @@ import os
     queue = TransferQueue(root: journal)
     queue.load()
     guard let stopped = queue.job(next) else { throw TransferError("missing stopped transfer") }
+    #if SUIMYAKU_CHECKS
+      var startedWorker = false
+      queue.onReceive = { if $0 == next { startedWorker = true } }
+    #endif
     try require(stopped.failureStage == .checkingName && stopped.canRenameAfterConflict
       && stopped.message?.contains("保持") == true && stopped.message?.contains("errno") == false
       && stopped.diagnosticText.contains("export.check-name"), "lost name conflict on restart")
@@ -223,6 +227,10 @@ import os
       try Data(contentsOf: output.appendingPathComponent("hybrid-renamed")) == hybridContent
         && Data(contentsOf: occupied) == Data("existing".utf8)
         && queue.job(next)?.downloaded == stopped.downloaded, "hybrid export after rename")
+    #if SUIMYAKU_CHECKS
+      try require(!startedWorker, "rename started a receive worker")
+      queue.onReceive = nil
+    #endif
     print("OK: name conflict persisted across restart, renamed without discarding data or replacing output")
     queue.pause(next)
     queue.start(next)
@@ -642,6 +650,11 @@ import os
       }
       if args.count == 4, args[1] == "--stress", let jobs = Int(args[2]), let count = Int(args[3]) {
         try await stress(jobs: jobs, count: count)
+        return
+      }
+      if args.count == 4, ["--prepare-redirect", "--recover-redirect"].contains(args[1]) {
+        try await RemountChecks(state: URL(fileURLWithPath: args[2]), volume: URL(fileURLWithPath: args[3]))
+          .redirect(prepare: args[1] == "--prepare-redirect")
         return
       }
       if args.count == 4 {

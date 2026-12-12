@@ -141,6 +141,34 @@ import SwiftUI
     else { throw TransferError("inconsistent deletion warning") }
     print("OK: removal warnings cover single, mixed and completed jobs without relying on history")
     try checkFileSelection()
+    try checkLargeSelection()
+  }
+
+  @MainActor static func checkLargeSelection() throws {
+    let files = (0..<50_000).map { i in
+      TorrentFile(id: i, components: ["Set", "Folder", "\(i)." + (i.isMultiple(of: 2) ? "vtt" : "bin")],
+        offset: 0, length: Int64(i + 1), padding: false)
+    }
+    let tree = try FileTree(files)
+    let all = Set(files.map(\.id))
+    let rows = try tree.rows(expanded: [])
+    let model = FileTreeModel(tree: tree, selection: FileTree.Selection(tree: tree, selected: all), rows: rows)
+    let matches = files.filter { $0.path.localizedCaseInsensitiveContains(".VTT") }
+    model.showMatches(matches)
+    model.setVisible(matches[...], false)
+    guard model.selection.ids.count == 25_000, model.hiddenSelected == 25_000 else { exit(19) }
+    model.setVisible(matches[...], true)
+    let start = ContinuousClock.now
+    model.selectOnlyMatches()
+    let elapsed = start.duration(to: .now)
+    guard model.selection.ids == Set(matches.map(\.id)), model.selection.count(in: rows[0]) == 25_000,
+      model.selection.bytes == 625_000_000, model.hiddenSelected == 0 else { exit(20) }
+    let undo = ContinuousClock.now
+    model.undoReplacement()
+    let restored = undo.duration(to: .now)
+    guard model.selection.ids == all, model.selection.bytes == 1_250_025_000, model.hiddenSelected == 25_000,
+      model.selection.count(in: rows[0]) == 50_000 else { exit(21) }
+    print("OK: 50k file selection, 25k matches, replace \(elapsed), undo \(restored)")
   }
 
   @MainActor static func checkFileSelection() throws {
