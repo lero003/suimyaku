@@ -1,6 +1,47 @@
 import Foundation
 
 extension TransferChecks {
+  #if SUIMYAKU_CHECKS
+    @MainActor static func checkTrackerRotation() async throws {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+      defer { try? FileManager.default.removeItem(at: root) }
+      var job = TransferJob(hash: String(repeating: "a", count: 40), title: "Rotation")
+      job.phase = .paused
+      job.total = 100
+      job.lastReceivedAt = .distantPast
+      try JournalWriter(root: root).commit(Journal(jobs: [job], settings: QueueSettings(),
+        pendingRemovals: nil, active: nil, privateStaging: true, history: nil))
+      var queue: TransferQueue! = TransferQueue(root: root)
+      queue.load()
+      func poll(_ result: String, _ completed: Int64, _ downloaded: Int64) async throws {
+        let status = WorkerStatus(version: 1, jobID: job.id.uuidString, result: result,
+          Completed: completed, Uploaded: 0, Downloaded: downloaded, Peers: 0,
+          PeerAddresses: nil, TrackerHost: nil, TrackerState: nil, torrentBytes: nil)
+        try require(try await queue.consumeFixture(status, job: job), "poll stopped unexpectedly")
+      }
+      try await poll("checking", 12, 0)
+      try await poll("receiving", 12, 0)
+      try require(queue.job(job.id)?.lastReceivedAt == .distantPast, "rehash counted as reception")
+      let before = Date()
+      try await poll("retryTracker", 0, 4)
+      guard let updated = queue.job(job.id), let last = updated.lastReceivedAt,
+        last >= before, updated.completed == 12, updated.downloaded == 4
+      else { throw TransferError("lost reception on tracker rotation") }
+      try await poll("receiving", 16, 0)
+      try await poll("retryTracker", 0, 0)
+      try require(queue.job(job.id)?.lastReceivedAt == last, "empty poll changed last reception")
+      queue.pause(job.id)
+      queue.checkpoint()
+      queue = nil
+      queue = TransferQueue(root: root)
+      queue.load()
+      try require(queue.job(job.id)?.lastReceivedAt == last && queue.job(job.id)?.downloaded == 4,
+        "last reception missing from restored queue")
+      print("OK: tracker rotation counts useful data once and persists last reception")
+    }
+  #endif
+
   static func checkActivity() throws {
     var estimator = SaveEstimator()
     let epoch = Date(timeIntervalSince1970: 1000)

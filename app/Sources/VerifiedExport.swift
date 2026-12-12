@@ -307,13 +307,15 @@ enum VerifiedExport {
     var observedQuarantine = Set<UInt16>()
     var ioUnits = 0.0
     var nextReport = ContinuousClock.now
-    var reported = Set<ExportStage>()
+    var lastReported: ExportStage?
     var wroteBytes = false
     func report(_ stage: ExportStage) {
       let now = ContinuousClock.now
       let firstWrite = (stage == .writing || stage == .cloning) && ioUnits > 0 && !wroteBytes
       if firstWrite { wroteBytes = true }
-      guard reported.insert(stage).inserted || firstWrite || now >= nextReport else { return }
+      // Every file has its own flush, even when consecutive files take less than 150 ms.
+      guard stage != lastReported || firstWrite || now >= nextReport else { return }
+      lastReported = stage
       nextReport = now + .milliseconds(150)
       progress(.init(stage: stage, fraction: verifiedEnd + (ExportProgress.ioEnd - verifiedEnd) * ioUnits / max(1, Double(needed))))
     }

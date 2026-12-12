@@ -229,24 +229,7 @@ struct MenuBarPopoverView: View {
         indeterminate: job.phase == .metadata || job.phase == .cleanup
       )
 
-      HStack {
-        Text(SuimyakuTheme.badgeLabel(for: job, metrics: m, isActive: queue.isRunning(job.id)))
-          .foregroundStyle(SuimyakuTheme.tint(for: job.phase))
-        Spacer()
-        if let wait = UIFormat.waitSummary(job, m) {
-          Text(wait).foregroundStyle(.secondary)
-        } else if queue.isRunning(job.id), let m, [.downloading, .metadata, .seeding].contains(job.phase) {
-          HStack(spacing: 8) {
-            TransferRate(direction: .down, bytes: m.down)
-            TransferRate(direction: .up, bytes: m.up)
-          }
-          .foregroundStyle(.secondary)
-        } else {
-          Text(job.magnet == nil ? UIFormat.bytes(job.total) : "容量未確定")
-            .foregroundStyle(.secondary)
-        }
-      }
-      .uiFont(.caption2, monospacedDigit: true)
+      MenuTransferStatus(job: job, metrics: m, isRunning: queue.isRunning(job.id))
     }
     .padding(8)
     .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
@@ -311,5 +294,56 @@ struct MenuBarPopoverView: View {
   private func bringMainWindow() {
     NSApp.activate(ignoringOtherApps: true)
     openWindow(id: "main")
+  }
+}
+
+struct MenuTransferStatus: View {
+  let job: TransferJob
+  let metrics: TransferMetrics?
+  let isRunning: Bool
+
+  enum Detail: Equatable {
+    case waiting(String, upload: Int64?)
+    case rates(down: Int64, up: Int64)
+    case size(String)
+  }
+
+  var detail: Detail {
+    if let wait = UIFormat.waitSummary(job, metrics), let metrics {
+      return .waiting(wait, upload: metrics.up > 0 ? metrics.up : nil)
+    }
+    if isRunning, let metrics, [.downloading, .metadata, .seeding].contains(job.phase) {
+      return .rates(down: metrics.down, up: metrics.up)
+    }
+    return .size(job.magnet == nil ? UIFormat.bytes(job.total) : "容量未確定")
+  }
+
+  var body: some View {
+    let badge = Text(SuimyakuTheme.badgeLabel(for: job, metrics: metrics, isActive: isRunning))
+      .foregroundStyle(SuimyakuTheme.tint(for: job.phase))
+    Group {
+      switch detail {
+      case let .waiting(wait, .some(up)):
+        let upload = TransferRate(direction: .up, bytes: up)
+        ViewThatFits(in: .horizontal) {
+          HStack { badge; Spacer(); Text(wait); upload }
+          VStack(alignment: .trailing, spacing: 2) {
+            HStack { badge; Spacer(); upload }
+            Text(wait)
+          }
+        }
+      case let .rates(down, up):
+        HStack {
+          badge
+          Spacer()
+          TransferRate(direction: .down, bytes: down)
+          TransferRate(direction: .up, bytes: up)
+        }
+      case let .waiting(text, nil), let .size(text):
+        HStack { badge; Spacer(); Text(text) }
+      }
+    }
+    .foregroundStyle(.secondary)
+    .uiFont(.caption2, monospacedDigit: true)
   }
 }

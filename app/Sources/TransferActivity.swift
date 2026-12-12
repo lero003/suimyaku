@@ -60,6 +60,27 @@ struct SaveEstimator {
   }
 }
 
+// Stage changes are meaningful even between percentage samples. Keep the estimator
+// bounded when thousands of small files alternate between copy, sync and readback.
+struct VerificationDisplay {
+  private var lastStage: ExportStage?
+  private var lastSample: SuspendingClock.Instant?
+  private var estimator = SaveEstimator()
+
+  mutating func update(_ progress: ExportProgress, phase: JobPhase, now: SuspendingClock.Instant,
+    date: @autoclosure () -> Date = Date()) -> TransferMetrics? {
+    let sample = lastSample.map { $0.duration(to: now) >= .milliseconds(100) } ?? true
+    guard sample || progress.stage != lastStage || progress.fraction >= 1 else { return nil }
+    lastStage = progress.stage
+    var metrics = TransferMetrics(verification: progress.fraction, exportStage: progress.stage)
+    if sample {
+      lastSample = now
+      if phase == .verifying { metrics.saveEstimate = estimator.record(progress, now: date()) }
+    }
+    return metrics
+  }
+}
+
 struct SpeedSeries: Equatable {
   struct Sample: Identifiable, Equatable {
     let id: Int

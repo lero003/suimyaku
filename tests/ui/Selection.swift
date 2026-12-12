@@ -29,14 +29,22 @@ import SwiftUI
     guard badge() == "受信中", UIFormat.waitSummary(job, m) == nil else { exit(33) }
     m.updateWait(previous: m, received: 0, now: start.advanced(by: .seconds(6)))
     guard badge() == "ピア待ち", UIFormat.waitSummary(job, m) == "待機 6秒" else { exit(34) }
+    func menu() -> MenuTransferStatus.Detail {
+      MenuTransferStatus(job: job, metrics: m, isRunning: true).detail
+    }
+    guard menu() == .waiting("待機 6秒", upload: nil) else { exit(38) }
     m.peers = 1
+    m.up = 2048
     m.updateWait(previous: m, received: 0, now: start.advanced(by: .seconds(78)))
+    guard menu() == .waiting("待機 1分", upload: 2048) else { exit(39) }
     let now = Date()
     job.lastReceivedAt = now.addingTimeInterval(-192)
     guard badge() == "データ待ち", UIFormat.waitSummary(job, m, now: now) == "最終受信 3分前",
       UIFormat.waitSummary(job, m, now: now.addingTimeInterval(-200)) == "待機 1分" else { exit(35) }
     m.updateWait(previous: m, received: 1, now: start.advanced(by: .seconds(79)))
     guard m.down == 0, m.waitingSeconds == nil, UIFormat.waitingReason(job, m) == nil else { exit(36) }
+    m.down = 4096
+    guard menu() == .rates(down: 4096, up: 2048) else { exit(40) }
     job.selectableCount = 5
     job.selected = [0, 2]
     job.published = true
@@ -183,6 +191,37 @@ import SwiftUI
     print("OK: removal warnings cover single, mixed and completed jobs without relying on history")
     try checkFileSelection()
     try checkLargeSelection()
+
+    // Loading the sheet is the first metadata lookup for this legacy job.
+    let legacyRoot = root.appendingPathComponent("legacy")
+    try FileManager.default.createDirectory(at: legacyRoot, withIntermediateDirectories: false)
+    let raw = Data(("d4:infod5:filesld6:lengthi2e4:pathl1:aeed6:lengthi2e4:pathl1:beee"
+      + "4:name4:Pair12:piece lengthi4e6:pieces20:01234567890123456789ee").utf8)
+    let metadata = try TorrentMetadata(raw)
+    var legacy = TransferJob(hash: metadata.hash, title: metadata.name, bookmark: Data(), selected: [0], total: 2)
+    legacy.phase = .complete
+    legacy.completed = 2
+    legacy.published = true
+    legacy.stagingCleared = true
+    try JournalWriter(root: legacyRoot).commit(Journal(jobs: [legacy], settings: QueueSettings(),
+      pendingRemovals: nil, active: nil, privateStaging: true, history: nil))
+    let restored = TransferQueue(root: legacyRoot)
+    try raw.write(to: restored.inputURL(legacy.id))
+    restored.load()
+    guard let old = restored.job(legacy.id), old.selectableCount == nil, old.canSeed else { exit(41) }
+    let seed = SeedSheet(queue: restored, job: old)
+    guard seed.block == nil else { exit(42) }
+    let seedView = NSHostingView(rootView: seed)
+    window.contentView = seedView
+    for _ in 0..<10 where restored.job(legacy.id)?.selectableCount == nil { tick() }
+    tick()
+    guard restored.job(legacy.id)?.selectableCount == 2, restored.job(legacy.id)?.canSeed == false,
+      seed.block == .partial, !restored.isRunning(legacy.id)
+    else { throw TransferError("legacy partial save lost its seed explanation") }
+    var changed = old
+    changed.selected = [1]
+    guard SeedSheet(queue: restored, job: changed).block == .changed else { exit(43) }
+    print("OK: legacy partial seed sheet, disabled start and selection change")
   }
 
   @MainActor static func checkLargeSelection() throws {

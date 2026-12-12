@@ -254,6 +254,9 @@ final class TransferQueue {
     @ObservationIgnored var onReceive: ((UUID) -> Void)?
     @ObservationIgnored var magnetFixture: Data?
     @ObservationIgnored var seedPollFixture: WorkerStatus?
+    func consumeFixture(_ status: WorkerStatus, job: TransferJob) async throws -> Bool {
+      try await consume(status, job: job, metadata: nil)
+    }
   #endif
   @ObservationIgnored var onEvent: ((UUID, TransferEvent) -> Void)?
   @ObservationIgnored private var capacityRevision = 0
@@ -1508,22 +1511,22 @@ final class TransferQueue {
           try operation(check) { fraction in sender.yield(fraction) }
         }
       }
-      var lastPaint: SuspendingClock.Instant?
+      var display = VerificationDisplay()
       var lastCheckpoint: SuspendingClock.Instant?
       var seen: Set<ExportStage> = []
       var lastProgress: ExportProgress?
-      var estimator = SaveEstimator()
       for await progress in updates where job(id)?.phase == phase {
         lastProgress = progress
         let now = SuspendingClock.now
+        guard let next = display.update(progress, phase: phase, now: now) else { continue }
         let first = seen.insert(progress.stage).inserted
-        // Multi-file jobs can alternate copy, sync and readback thousands of times per second.
-        guard first || progress.fraction >= 1 || lastPaint.map({ $0.duration(to: now) >= .milliseconds(100) }) != false
-        else { continue }
-        lastPaint = now
-        let estimate = phase == .verifying ? estimator.record(progress) : nil
-        _metrics[id] = TransferMetrics(verification: progress.fraction, exportStage: progress.stage, saveEstimate: estimate)
-        publishProgress(now: now)
+        if windowVisible && _metrics[id]?.saveEstimate != nil && next.saveEstimate == nil {
+          // Do not leave an invalid estimate visible until the next low-power refresh.
+          metrics[id] = next
+        } else {
+          _metrics[id] = next
+          publishProgress(now: now)
+        }
         if first || lastCheckpoint.map({ $0.duration(to: now) >= .seconds(10) }) != false {
           lastCheckpoint = now
           await saveProgress()
@@ -1657,7 +1660,8 @@ final class TransferQueue {
     if jobsChanged {
       var updated = jobs[i]
       updated.completed = completed
-      if down > 0 && (status.result == "receiving" || status.result == "ready") {
+      // The final poll before a tracker switch can include useful peer data.
+      if down > 0 && (status.result == "receiving" || status.result == "ready" || retrying) {
         updated.lastReceivedAt = Date()
       }
       updated.downloaded = min(Int64.max / 2, updated.downloaded + down)

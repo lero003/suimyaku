@@ -9,10 +9,21 @@ struct SeedSheet: View {
   @State private var ready = false
 
   private var planning: Bool { !job.published }
-  private var eligible: Bool {
+  enum Block: String {
+    case staging = "Stagingの整理・移行を完了してください。"
+    case partial = "部分選択のジョブはシードできません。シードには全ファイルの保存が必要です。"
+    case changed = "転送の状態が変わりました。一覧で再度選択してください。"
+  }
+
+  var block: Block? {
+    if queue.needsMigration || queue.cleaningStaging { return .staging }
     guard let current = queue.job(job.id), current.bookmark == job.bookmark,
-      current.selected == job.selected, current.outputName == job.outputName else { return false }
-    return planning ? current.canPlanSeed : (current.canSeed && !queue.isRunning(job.id))
+      current.selected == job.selected, current.outputName == job.outputName,
+      current.published == job.published else { return .changed }
+    // Opening this sheet can populate the missing file count of a legacy job.
+    if current.partialSelection { return .partial }
+    let eligible = planning ? current.canPlanSeed : (current.canSeed && !queue.isRunning(job.id))
+    return eligible ? nil : .changed
   }
 
   var body: some View {
@@ -47,10 +58,10 @@ struct SeedSheet: View {
         Text("今回の保存が成功すると自動でシードを開始します。一時停止、接続設定の変更、アプリ終了で予約は解除されます。")
           .uiFont(.caption).fixedSize(horizontal: false, vertical: true)
       }
-      if queue.needsMigration || queue.cleaningStaging {
-        Text("Stagingの整理・移行を完了してください。").foregroundStyle(.secondary)
-      } else if !eligible {
-        Text("転送の状態が変わりました。一覧で再度選択してください。").foregroundStyle(.secondary)
+      if let block {
+        Text(block.rawValue)
+          .foregroundStyle(block == .partial ? Color.red : Color.secondary)
+          .fixedSize(horizontal: false, vertical: true)
       } else if let validation {
         Text(validation).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
       }
@@ -58,13 +69,13 @@ struct SeedSheet: View {
         Spacer()
         Button("キャンセル") { dismiss() }.keyboardShortcut(.cancelAction)
         Button(planning ? "保存後のシードを予約" : "照合してシードを開始") {
-          guard eligible else { return }
+          guard ready, block == nil else { return }
           if planning { queue.planSeed(job.id, limit: limit) }
           else { queue.startSeed(job.id, limit: limit) }
           dismiss()
         }
         .buttonStyle(.borderedProminent)
-        .disabled(!ready || !eligible || queue.needsMigration || queue.cleaningStaging)
+        .disabled(!ready || block != nil)
       }
     }
     .padding(24)

@@ -106,8 +106,33 @@ extension TransferChecks {
       try group[f.id].1.write(to: payload.appendingPathComponent(f.storageName))
     }
     let groupID = UUID()
+    let transitions = OSAllocatedUnfairLock(initialState: [ExportStage]())
     try VerifiedExport.run(metadata: grouped, selected: [0, 1, 2], staging: staging, privateRoot: folder,
-      destination: destination, id: groupID) { _ in }
+      destination: destination, id: groupID) { progress in
+        transitions.withLock { if $0.last != progress.stage { $0.append(progress.stage) } }
+      }
+    let stages = transitions.withLock { $0 }
+    try require(stages.filter { $0 == .synchronizing }.count == group.count &&
+      stages.filter { $0 == .readingBack }.count == group.count, "dropped later flush or readback")
+    var display = VerificationDisplay()
+    let start = SuspendingClock.now
+    let epoch = Date()
+    func update(_ stage: ExportStage, _ fraction: Double, _ ms: Int) -> TransferMetrics? {
+      display.update(ExportProgress(stage: stage, fraction: fraction), phase: .verifying,
+        now: start.advanced(by: .milliseconds(ms)), date: epoch.addingTimeInterval(Double(ms) / 1000))
+    }
+    _ = update(.writing, 0.35, 0)
+    _ = update(.synchronizing, 0.36, 10)
+    for i in 1...4 { _ = update(.readingBack, 0.36 + Double(i) * 0.02, i * 1000) }
+    let prediction = update(.readingBack, 0.46, 5000)
+    try require(prediction?.saveEstimate != nil && update(.readingBack, 0.47, 5010) == nil,
+      "missing prediction or unthrottled percentage")
+    _ = update(.writing, 0.48, 5020)
+    let syncing = update(.synchronizing, 0.49, 5030)
+    try require(syncing?.exportStage == .synchronizing && syncing?.saveEstimate == nil,
+      "stale prediction during second flush")
+    try require(update(.readingBack, 0.50, 12000)?.saveEstimate == nil, "stale prediction after long flush")
+    print("OK: per-file sync and readback transitions bypass percentage throttling")
     let groupReceipt = try ExportReceipt.read(ExportReceipt.location(folder, groupID))
     for f in grouped.files {
       let expected = SHA256.hash(data: group[f.id].1).map { String(format: "%02x", $0) }.joined()

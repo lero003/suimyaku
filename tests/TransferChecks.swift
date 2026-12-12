@@ -670,6 +670,9 @@ import os
       try require(args.count == 1, "unexpected test arguments")
       try checkPeerSettings()
       try checkActivity()
+      #if SUIMYAKU_CHECKS
+        try await checkTrackerRotation()
+      #endif
       try await checkJournalOrdering()
       try MetadataChecks.run()
       try checkPrivateStorage()

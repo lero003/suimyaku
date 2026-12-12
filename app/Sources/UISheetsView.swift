@@ -130,7 +130,8 @@ struct FileSelectionSheet: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 14) {
+    let compact = fontScale > 1 && (forecast?.volumes.count ?? 0) > 1
+    VStack(alignment: .leading, spacing: compact ? 8 : 14) {
       HStack(alignment: .firstTextBaseline, spacing: 8) {
         Image(systemName: "doc.badge.arrow.up")
           .foregroundStyle(SuimyakuTheme.stream)
@@ -239,7 +240,7 @@ struct FileSelectionSheet: View {
       }
       .disabled(filterText != appliedFilter)
       .listStyle(.bordered)
-      .frame(minHeight: 140, maxHeight: 240)
+      .frame(minHeight: compact ? 96 : 140, maxHeight: 240)
 
       VStack(alignment: .leading, spacing: 8) {
         TransferDestinationPicker(job: job, folder: $folder, identity: $folderIdentity, error: $error)
@@ -328,7 +329,8 @@ struct FileSelectionSheet: View {
         .disabled(!readyToStart)
       }
     }
-    .padding(20)
+    .padding(.horizontal, 20)
+    .padding(.vertical, compact ? 12 : 20)
     .frame(
       minWidth: (560 * (1 + (fontScale - 1) * 0.4)).rounded(),
       idealWidth: (620 * (1 + (fontScale - 1) * 0.4)).rounded()
