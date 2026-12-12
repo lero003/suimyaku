@@ -265,7 +265,7 @@ struct QueuePreferencesView: View {
           Picker("接続とファイルの負荷", selection: $connectionLoad) {
             ForEach(ConnectionLoad.allCases, id: \.self) { Text($0.title).tag($0) }
           }.pickerStyle(.segmented)
-          Text("次回の転送開始から適用します。低は接続数とファイルの同時保持数を抑え、高は通常のPublic Torrentで同時に試す接続を16から25に増やします。帯域上限は変わりません。")
+          Text("次回の転送開始から適用します。低は同時に開いておく受信ファイルを減らします。Public Torrentの直接接続では、低は接続数を抑え、高は同時に試す接続を16から25に増やします。Private・SOCKS5では接続枠を維持します。どの設定でも帯域上限は変わりません。")
             .uiFont(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
 

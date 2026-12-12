@@ -91,6 +91,7 @@ $(MAIN): Makefile $(SWIFT_HEADER) $(SWIFT)
 	xcrun swiftc -swift-version 6 -import-objc-header "$(SWIFT_HEADER)" -target $$(uname -m)-apple-macos26.0 $(SWIFT_FLAGS) -parse-as-library $(SWIFT) -o "$@"
 
 test:
+	python3 -B scripts/benchmark/test_split.py
 	cd worker && "$(GO)" test -tags nowebtorrent ./...
 	cd worker && "$(GO)" test -tags "nowebtorrent suimyaku_probe" ./...
 

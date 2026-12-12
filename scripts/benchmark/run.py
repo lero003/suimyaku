@@ -57,7 +57,7 @@ class Peer(socketserver.StreamRequestHandler):
         self.wfile.write(struct.pack(">IB", 1, 1))
         sent = 0
         start = time.monotonic()
-        while sent < COUNT * MIB:
+        while hasattr(self.server, "bits") or sent < COUNT * MIB:
             header = self.rfile.read(4)
             if not header:
                 return
@@ -68,6 +68,10 @@ class Peer(socketserver.StreamRequestHandler):
             if not message.startswith(b"\x06") or len(message) != 13:
                 continue
             index, offset, count = struct.unpack(">III", message[1:])
+            if hasattr(self.server, "bits") and (
+                    index >= COUNT or not self.server.bits[index // 8] & (128 >> (index % 8))):
+                self.server.wrong.set()
+                return
             if index >= COUNT or offset + count > MIB or count > 131072:
                 return
             sent += count
@@ -77,7 +81,12 @@ class Peer(socketserver.StreamRequestHandler):
             if not hasattr(self.server, "first"):
                 self.server.first = time.monotonic()
             self.wfile.write(struct.pack(">IBII", count + 9, 7, index, offset) + self.piece(index)[offset:offset+count])
-            self.server.sent += count
+            if hasattr(self.server, "bits"):
+                with self.server.lock:
+                    self.server.blocks.setdefault(index, []).append((offset, offset + count))
+                    self.server.sent += count
+            else:
+                self.server.sent += count
             self.server.last = time.monotonic()
         # Let the client finish hashing before it tears down the peer socket.
         try:
@@ -98,6 +107,28 @@ class Tracker(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
+
+
+def check_split(peers):
+    """Count each byte once even for retried or overlapping block requests."""
+    covered = 0
+    for peer in peers:
+        if peer.wrong.is_set():
+            raise SystemExit("Request outside advertised bitfield")
+        with peer.lock:
+            expected = {i for i in range(COUNT) if peer.bits[i // 8] & (128 >> (i % 8))}
+            if peer.blocks.keys() != expected:
+                raise SystemExit("Wrong split piece set")
+            for blocks in peer.blocks.values():
+                end = 0
+                for start, stop in sorted(blocks):
+                    if start > end:
+                        raise SystemExit("Gap in split piece")
+                    end = max(end, stop)
+                if end != MIB:
+                    raise SystemExit("Incomplete split piece")
+                covered += end
+    return covered, sum(p.sent for p in peers) - covered
 
 
 def sample(app, fixtures, peers, hidden, options):
@@ -153,6 +184,11 @@ def sample(app, fixtures, peers, hidden, options):
     if (not {"start", "ready", "done"} <= marks.keys() or starts.keys() != ends.keys()
             or len(starts) != jobs or any(not p.sent for p in peers) or sum(p.sent for p in peers) < jobs * COUNT * MIB):
         raise SystemExit("Incomplete transfer")
+    if "--split" in options:
+        covered, duplicates = check_split(peers)
+        if covered != jobs * COUNT * MIB:
+            raise SystemExit("Wrong split coverage")
+        print("sources", len(peers), "unique bytes", covered, "duplicate bytes", duplicates)
     exports = [ends[k] - starts[k] for k in starts]
     print("MiB/s (start to ready)", round(COUNT * jobs / (marks["ready"] - marks["start"]), 3),
           "median export ms", round(1000 * statistics.median(exports), 2),
@@ -245,6 +281,9 @@ def swarm(stack, jobs, options, sources, inbound=False):
             peer.connections = 0
             peer.rate = 0 if "--uncapped" in options else RATE
             if "--split" in options:
+                peer.blocks = {}
+                peer.wrong = threading.Event()
+                peer.lock = threading.Lock()
                 peer.bits = bytes([sum(128 >> i for i in range(rank, 8, sources))]) * (COUNT // 8)
             if "--sharing" in options:
                 peer.slow, peer.delayed = index == 1, index == 2
