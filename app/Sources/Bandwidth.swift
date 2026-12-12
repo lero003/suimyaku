@@ -76,16 +76,34 @@ struct BandwidthReservations {
   private var applied: [UUID: WorkerLimits] = [:]
   private var pending: [UUID: WorkerLimits] = [:]
   private var seeds = Set<UUID>()
+  private var waitingDown = Set<UUID>(), waitingUp = Set<UUID>()
 
   mutating func remove(_ id: UUID) {
     applied[id] = nil
     pending[id] = nil
     seeds.remove(id)
+    waitingDown.remove(id)
+    waitingUp.remove(id)
   }
 
-  mutating func confirm(_ id: UUID) -> WorkerLimits? {
-    if let next = pending.removeValue(forKey: id) { applied[id] = next }
-    return applied[id]
+  mutating func confirm(_ id: UUID, wake: (UUID) -> Void = { _ in }) -> WorkerLimits? {
+    guard let next = pending.removeValue(forKey: id) else { return applied[id] }
+    let old = applied.updateValue(next, forKey: id)
+    // Zero is unlimited. Only a confirmed reduction frees a finite share.
+    // Wake blocked sessions once, including one still awaiting its own reply.
+    if let old {
+      var ready = Set<UUID>()
+      if next.down > 0 && (old.down == 0 || next.down < old.down) {
+        ready.formUnion(waitingDown)
+        waitingDown.removeAll()
+      }
+      if next.up > 0 && (old.up == 0 || next.up < old.up) {
+        ready.formUnion(waitingUp)
+        waitingUp.removeAll()
+      }
+      for other in ready where other != id { wake(other) }
+    }
+    return next
   }
 
   mutating func reserve(_ id: UUID, target: WorkerLimits, downKiB: Int, upKiB: Int, seed: Bool)
@@ -106,6 +124,8 @@ struct BandwidthReservations {
     guard let down = grant(\.down, global: downKiB), let up = grant(\.up, global: upKiB)
     else { return nil }
     let rates = WorkerLimits(down: down, up: up)
+    if down < target.down { waitingDown.insert(id) } else { waitingDown.remove(id) }
+    if up < target.up { waitingUp.insert(id) } else { waitingUp.remove(id) }
     if seed { seeds.insert(id) }
     if applied[id] == nil { applied[id] = rates }
     else { pending[id] = rates }
@@ -129,6 +149,9 @@ enum ConnectionLoad: String, CaseIterable, Codable, Sendable {
 @MainActor final class WorkerPoll {
   private var requested = false
   private var sleeper: Task<Void, Error>?
+  #if SUIMYAKU_CHECKS || FD_CHECKS
+    var isWaiting: Bool { sleeper != nil }
+  #endif
 
   func request() {
     if let sleeper { sleeper.cancel() }
@@ -161,22 +184,32 @@ struct TransferTicks {
   private var previousDown: Int64 = 0, previousUp: Int64 = 0
   private var start: SuspendingClock.Instant?
   private var pendingDown: Int64 = 0, pendingUp: Int64 = 0
+  private var previousLimits: WorkerLimits?
+  private var sampleLimits: WorkerLimits?
 
   struct Sample {
     let seconds: Double
     let down, up: Int64
+    // A reply confirms rates for the following interval. Don't infer demand
+    // from a combined sample spanning different limits in that direction.
+    let downLimit, upLimit: Int?
     func rate(_ bytes: Int64) -> Int64 {
       Int64(min(Double(Int64.max / 2), Double(bytes) / seconds))
     }
   }
 
-  mutating func record(at now: SuspendingClock.Instant, down: Int64, up: Int64)
+  mutating func record(at now: SuspendingClock.Instant, down: Int64, up: Int64, limits: WorkerLimits? = nil)
     -> (down: Int64, up: Int64, sample: Sample?) {
     let received = max(0, down - previousDown), sent = max(0, up - previousUp)
-    defer { previousDown = down; previousUp = up }
+    defer { previousDown = down; previousUp = up; previousLimits = limits }
     guard let start else {
       self.start = now
+      sampleLimits = limits
       return (received, sent, nil)
+    }
+    if let base = sampleLimits {
+      sampleLimits = WorkerLimits(down: previousLimits?.down == base.down ? base.down : 0,
+        up: previousLimits?.up == base.up ? base.up : 0)
     }
     pendingDown = CapacityForecast.add(pendingDown, received)
     pendingUp = CapacityForecast.add(pendingUp, sent)
@@ -184,7 +217,10 @@ struct TransferTicks {
     guard interval >= .milliseconds(250) else { return (received, sent, nil) }
     let elapsed = interval.components
     let sample = Sample(seconds: Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18,
-      down: pendingDown, up: pendingUp)
+      down: pendingDown, up: pendingUp,
+      downLimit: sampleLimits.flatMap { $0.down > 0 ? $0.down : nil },
+      upLimit: sampleLimits.flatMap { $0.up > 0 ? $0.up : nil })
+    sampleLimits = limits
     self.start = now
     pendingDown = 0
     pendingUp = 0

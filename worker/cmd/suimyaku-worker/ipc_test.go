@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/anacrolix/torrent"
 	"golang.org/x/time/rate"
 )
@@ -175,8 +176,8 @@ func TestPerWorkerConnectionLoad(t *testing.T) {
 }
 
 type recoveryPieces struct {
-	seen, cancelled, wanted []int
-	state                   func(int) torrent.PieceState
+	seen, cancelled, wanted, high, restored []int
+	state                                   func(int) torrent.PieceState
 }
 
 func (p *recoveryPieces) PieceState(i int) torrent.PieceState {
@@ -189,8 +190,19 @@ func (p *recoveryPieces) PieceState(i int) torrent.PieceState {
 	return s
 }
 
-func (p *recoveryPieces) CancelPieces(i, end int)   { p.cancelled = append(p.cancelled, i) }
-func (p *recoveryPieces) DownloadPieces(i, end int) { p.wanted = append(p.wanted, i) }
+func (p *recoveryPieces) skipVerified(i, end int) int { return i }
+func (p *recoveryPieces) CancelPieces(i, end int)     { p.cancelled = append(p.cancelled, i) }
+func (p *recoveryPieces) DownloadPieces(i, end int)   { p.wanted = append(p.wanted, i) }
+
+func (p *recoveryPieces) setHigh(i int, high bool) {
+	if high {
+		p.high = append(p.high, i)
+	} else {
+		p.restored = append(p.restored, i)
+	}
+}
+
+func allAdvertised() *roaring.Bitmap { return nil }
 
 func TestRequestRecoveryDebounce(t *testing.T) {
 	var r requestRecovery
@@ -200,9 +212,9 @@ func TestRequestRecoveryDebounce(t *testing.T) {
 		if eligible {
 			first = 0
 		}
-		return r.poll(start.Add(time.Duration(seconds)*time.Second), bytes, 0, first, []pieceSpan{{0, 1}}, &recoveryPieces{}) != 0
+		return r.poll(start.Add(time.Duration(seconds)*time.Second), bytes, 0, first, []pieceSpan{{0, 1}}, &recoveryPieces{}, allAdvertised) != 0
 	}
-	if at(0, 0, true) || at(10, 0, true) || at(11, 1, true) || at(16, 1, true) || !at(17, 1, true) || at(80, 1, true) {
+	if at(0, 0, true) || at(5, 0, true) || !at(6, 0, true) || at(11, 1, true) || at(16, 1, true) || !at(17, 1, true) || at(80, 1, true) {
 		t.Fatal("early or repeated recovery")
 	}
 	if at(81, 2, true) || at(87, 2, false) || at(88, 2, true) || !at(94, 2, true) {
@@ -228,7 +240,7 @@ func TestRequestRecoveryAfterPrefix(t *testing.T) {
 		return s
 	}}
 	at := func(ms, limit int, bytes int64) int {
-		return r.poll(start.Add(time.Duration(ms)*time.Millisecond), bytes, limit, 10, spans, p)
+		return r.poll(start.Add(time.Duration(ms)*time.Millisecond), bytes, limit, 10, spans, p, allAdvertised)
 	}
 	if at(0, 1, 1)+at(30000, 1, 1)+at(30100, 0, 1)+at(36099, 0, 1) != 0 || len(p.seen) != 0 {
 		t.Fatal("early recovery after low limit")
@@ -246,5 +258,115 @@ func TestRequestRecoveryAfterPrefix(t *testing.T) {
 	}
 	if at(71000, 0, 2) != 0 || r.attempts != 0 || r.piece != 10 {
 		t.Fatal("progress did not reset scan")
+	}
+}
+
+func TestRecoveryAdvertised(t *testing.T) {
+	var r requestRecovery
+	now := time.Now()
+	have := roaring.New()
+	count := 0
+	p := &recoveryPieces{state: func(i int) torrent.PieceState {
+		s := torrent.PieceState{Priority: torrent.PiecePriorityNormal}
+		s.Ok = i != 520
+		s.Complete = i == 521
+		s.Partial = i == 522
+		s.Marking = i == 523
+		s.Hashing = i == 524
+		s.QueuedForHash = i == 525
+		if i == 526 {
+			s.Priority = torrent.PiecePriorityNone
+		}
+		return s
+	}}
+	at := func(seconds, first int, bytes int64) int {
+		return r.poll(now.Add(time.Duration(seconds)*time.Second), bytes, 0, first,
+			[]pieceSpan{{0, 100}, {520, 900}, {1000, 1100}}, p, func() *roaring.Bitmap {
+				count++
+				return have
+			})
+	}
+	if at(0, 0, 0)+at(5, 0, 0) != 0 || count != 0 {
+		t.Fatal("queried peers during normal startup")
+	}
+	if at(6, 0, 0) != 0 || r.attempts != 0 || len(p.seen) != 0 {
+		t.Fatal("no available pieces consumed a retry")
+	}
+	have.AddRange(501, 800)
+	have.AddRange(900, 1001)
+	if at(12, 0, 0) != 248 || p.seen[0] != 520 || p.high[0] != 527 ||
+		len(p.cancelled) != 8 || !slices.Equal(p.cancelled, p.high[:8]) {
+		t.Fatal("wrong advertised selection", len(p.high), p.cancelled)
+	}
+	if at(18, 0, 0) != 26 || p.high[len(p.high)-1] != 1000 ||
+		!slices.Equal(p.restored, p.high[:248]) {
+		t.Fatal("did not rotate advertised candidates")
+	}
+	if at(19, -1, 0) != 0 || !slices.Equal(p.restored, p.high) {
+		t.Fatal("did not restore priorities")
+	}
+	if at(25, 0, 1)+at(30, 0, 2)+at(35, 0, 2) != 0 || count != 3 {
+		t.Fatal("queried peer bitmaps on the transfer path")
+	}
+}
+
+func TestEarlyWindow(t *testing.T) {
+	now := time.Now()
+	for _, n := range []int{0, 256, 385, 448} {
+		have := roaring.New()
+		have.AddRange(0, uint64(n))
+		p := &recoveryPieces{}
+		r := requestRecovery{earlyMax: 448 - 64}
+		at := func(ms int) int {
+			return r.poll(now.Add(time.Duration(ms)*time.Millisecond), 0, 0, 0,
+				[]pieceSpan{{0, 448}}, p, func() *roaring.Bitmap {
+					if n == 448 {
+						return nil
+					}
+					return have
+				})
+		}
+		if at(0)+at(749) != 0 {
+			t.Fatal("did not debounce early scan")
+		}
+		if n == 256 {
+			if at(750) != 256 || at(1500) != 0 || len(p.cancelled) != 8 {
+				t.Fatal("available window did not advance")
+			}
+			continue
+		}
+		if at(750)+at(5999) != 0 || len(p.seen) != 0 || r.attempts != 0 {
+			t.Fatal("early scan without blocking gap", n)
+		}
+		if n > 0 && at(6000) == 0 {
+			t.Fatal("normal recovery skipped", n)
+		}
+	}
+}
+
+func TestRecoveryRetiresCompletedBatch(t *testing.T) {
+	start := time.Now()
+	done := false
+	p := &recoveryPieces{state: func(i int) torrent.PieceState {
+		s := torrent.PieceState{Priority: torrent.PiecePriorityNormal}
+		s.Ok, s.Complete = true, done
+		return s
+	}}
+	have := roaring.BitmapOf(5, 7)
+	r := requestRecovery{earlyMax: 2}
+	at := func(ms int, n int64) int {
+		return r.poll(start.Add(time.Duration(ms)*time.Millisecond), n, 0, 0, []pieceSpan{{0, 100}},
+			p, func() *roaring.Bitmap { return have })
+	}
+	if at(0, 0) != 0 || at(800, 0) != 2 || at(1600, 1) != 0 || len(p.restored) != 0 {
+		t.Fatal("premature restoration")
+	}
+	done = true
+	if at(2400, 2) != 0 || !slices.Equal(p.restored, []int{5, 7}) {
+		t.Fatal("did not retire finished batch")
+	}
+	n := len(p.seen)
+	if at(3200, 3) != 0 || len(p.seen) != n {
+		t.Fatal("inspected retired batch during normal progress")
 	}
 }

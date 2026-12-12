@@ -1674,9 +1674,9 @@ final class TransferQueue {
     if status.result == "checking", oldPhase != .checking { jobs[i].phase = .checking }
     if status.result == "receiving", oldPhase != .downloading { jobs[i].phase = .downloading }
     let now = SuspendingClock.now
-    let applied = reservations.confirm(job.id)
+    let applied = reservations.confirm(job.id) { [polls] in polls[$0]?.request() }
     let (down, up, sample) = lastTick[job.id, default: TransferTicks()].record(
-      at: now, down: status.Downloaded, up: status.Uploaded)
+      at: now, down: status.Downloaded, up: status.Uploaded, limits: applied)
     let downRate = sample.map { $0.rate($0.down) } ?? metrics[job.id]?.down ?? 0
     let upRate = sample.map { $0.rate($0.up) } ?? metrics[job.id]?.up ?? 0
     // Use @Observable's backing storage only here and for export progress.
@@ -1685,10 +1685,14 @@ final class TransferQueue {
     if (status.result == "receiving" || status.result == "seeding"), let sample {
       if let applied, networkJobs.count > 1 {
         if applied.down > 0 {
-          downloadDemand[job.id, default: .init()].observe(bytes: sample.down, seconds: sample.seconds, limit: applied.down)
+          if let limit = sample.downLimit {
+            downloadDemand[job.id, default: .init()].observe(bytes: sample.down, seconds: sample.seconds, limit: limit)
+          }
         } else { downloadDemand[job.id] = nil }
         if applied.up > 0 {
-          uploadDemand[job.id, default: .init()].observe(bytes: sample.up, seconds: sample.seconds, limit: applied.up)
+          if let limit = sample.upLimit {
+            uploadDemand[job.id, default: .init()].observe(bytes: sample.up, seconds: sample.seconds, limit: limit)
+          }
         } else { uploadDemand[job.id] = nil }
       } else {
         downloadDemand[job.id] = nil

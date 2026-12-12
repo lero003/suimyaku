@@ -17,8 +17,8 @@ def replace(path, old, new):
 
 
 def build(which, limits=False, io=False):
-    if which not in ("v0.6.0", "v0.8.0", "v0.9.0", "v0.9.1", "current", "seed"):
-        raise SystemExit("Expected v0.6.0, v0.8.0, v0.9.0, v0.9.1, current or seed")
+    if which not in ("v0.6.0", "v0.8.0", "v0.9.0", "v0.9.1", "v0.9.2", "current", "seed"):
+        raise SystemExit("Expected v0.6.0, v0.8.0, v0.9.0, v0.9.1, v0.9.2, current or seed")
     (ROOT / ".build").mkdir(exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=f"trial-{which}-", dir=ROOT / ".build"))
     if which in ("current", "seed"):
@@ -32,12 +32,14 @@ def build(which, limits=False, io=False):
         (work / "src.tar").unlink()
     src = work / "app/Sources"
     if limits:
-        if which not in ("v0.9.1", "current"):
-            raise SystemExit("Limits trial requires v0.9.1 or current")
+        if which not in ("v0.9.1", "v0.9.2", "current"):
+            raise SystemExit("Limits trial requires v0.9.1, v0.9.2 or current")
         shutil.copy(Path(__file__).with_name("LimitsTrial.swift"), src / "SuimyakuApp.swift")
-        replace(src / "TransferQueue.swift", "    let applied = reservations.confirm(job.id)",
-                """    let applied = reservations.confirm(job.id)
-    if let applied { LimitsTrial.record(job.id, status, applied) }""")
+        queue = src / "TransferQueue.swift"
+        confirm = next(line for line in queue.read_text().splitlines()
+                       if line.startswith("    let applied = reservations.confirm(job.id)"))
+        replace(queue, confirm, "    try await LimitsTrial.delayReduction(job.id)\n" + confirm +
+                "\n    if let applied { LimitsTrial.record(job.id, status, applied) }")
     elif which == "seed":
         shutil.copy(Path(__file__).with_name("SeedTrial.swift"), src / "SuimyakuApp.swift")
     else:
@@ -61,8 +63,8 @@ def build(which, limits=False, io=False):
     makefile.write_text(makefile.read_text().replace("dev.suimyaku.review", bundle))
     go = work / "worker/cmd/suimyaku-worker"
     if io:
-        if which not in ("v0.9.1", "current"):
-            raise SystemExit("I/O trial requires v0.9.1 or current")
+        if which not in ("v0.9.1", "v0.9.2", "current"):
+            raise SystemExit("I/O trial requires v0.9.1, v0.9.2 or current")
         # Only the disposable build records every worker from the first poll.
         replace(go / "download.go", "includePeers := false", "includePeers := true")
         replace(go / "download.go", "includePeers = req.IncludePeers", "includePeers = true")

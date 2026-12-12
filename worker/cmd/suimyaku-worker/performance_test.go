@@ -392,8 +392,8 @@ func TestRequeueOnlyWanted(t *testing.T) {
 		var r requestRecovery
 		now := time.Now()
 		spans := []pieceSpan{{begin, end}}
-		r.poll(now, 1, 0, begin, spans, tr)
-		return r.poll(now.Add(6*time.Second), 1, 0, begin, spans, tr) > 0
+		r.poll(now, 1, 0, begin, spans, recoverySource{Torrent: tr}, allAdvertised)
+		return r.poll(now.Add(6*time.Second), 1, 0, begin, spans, recoverySource{Torrent: tr}, allAdvertised) > 0
 	}
 	if requeueWanted(tr, 0, 1) || !requeueWanted(tr, 0, 3) || tr.PieceState(0).Priority != torrent.PiecePriorityNone ||
 		tr.PieceState(1).Priority != torrent.PiecePriorityNormal || tr.PieceState(2).Priority != torrent.PiecePriorityNone {
@@ -448,7 +448,7 @@ func TestRequeueVerifiedPrefix(t *testing.T) {
 	now := time.Now()
 	var r requestRecovery
 	at := func(seconds int) int {
-		return r.poll(now.Add(time.Duration(seconds)*time.Second), 256*size, 0, 0, spans, tr)
+		return r.poll(now.Add(time.Duration(seconds)*time.Second), 256*size, 0, 0, spans, recoverySource{Torrent: tr}, allAdvertised)
 	}
 	if at(0) != 0 || at(6) != 0 || r.attempts != 0 || at(7) != 2 || r.attempts != 1 ||
 		tr.PieceState(256).Priority != torrent.PiecePriorityNormal ||
@@ -456,5 +456,15 @@ func TestRequeueVerifiedPrefix(t *testing.T) {
 		tr.PieceState(258).Priority != torrent.PiecePriorityNone ||
 		tr.PieceState(259).Priority != torrent.PiecePriorityNormal {
 		t.Fatal("failed to advance past the verified prefix or changed the selection")
+	}
+	// A resumed worker has no new payload yet. The production FD cache can
+	// skip this entire verified prefix without spending a scan page.
+	var resumed requestRecovery
+	source := recoverySource{tr, s}
+	if resumed.poll(now, 0, 0, 0, spans, source, allAdvertised) != 0 ||
+		resumed.poll(now.Add(6*time.Second), 0, 0, 0, spans, source, allAdvertised) != 2 ||
+		tr.PieceState(257).Priority != torrent.PiecePriorityNone ||
+		tr.PieceState(258).Priority != torrent.PiecePriorityNone {
+		t.Fatal("did not skip the verified prefix on resume")
 	}
 }

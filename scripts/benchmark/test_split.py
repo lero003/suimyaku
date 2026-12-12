@@ -8,6 +8,7 @@ import unittest
 
 import limits
 import run
+import window
 
 
 class SplitTests(unittest.TestCase):
@@ -50,6 +51,23 @@ class SplitTests(unittest.TestCase):
 
 
 class LimitsTests(unittest.TestCase):
+    def test_handoff_needs_early_wake_and_confirmed_reduction(self):
+        def row(t, job, rate, mib=0):
+            return (t, "receiving", job, mib * run.MIB, rate * run.MIB)
+
+        before = [row(0, 0, 5), row(0, 1, 5), (3, "set", 0, 0, run.MIB)]
+        after = [row(3.2, 1, 9), row(4.2, 1, 9, 9), row(5.2, 1, 9, 18)]
+        early = row(3.05, 1, 5)
+        confirmed = row(3.1, 0, 1)
+        with redirect_stdout(io.StringIO()):
+            window.check_rebalance(before + [early, confirmed] + after)
+        with self.assertRaisesRegex(SystemExit, "Missing early"):
+            window.check_rebalance(before + [confirmed] + after)
+        with self.assertRaisesRegex(SystemExit, "exceed budget"):
+            window.check_rebalance(before + [early] + after)
+        with self.assertRaisesRegex(SystemExit, "Payload budget"):
+            window.check_rebalance(before + [early, confirmed] + after[:-1] + [row(5.2, 1, 9, 19)])
+
     trace = """down 0 set -1 0 1048576
 down 0.2 receiving 0 0 1048576
 down 5.2 receiving 0 5242880 1048576

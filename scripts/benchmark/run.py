@@ -54,6 +54,8 @@ class Peer(socketserver.StreamRequestHandler):
                 return
             time.sleep(9)
         self.wfile.write(struct.pack(">IB", 1 + COUNT // 8, 5) + getattr(self.server, "bits", b"\xff" * (COUNT // 8)))
+        if getattr(self.server, "trace", False):
+            self.server.advertised = time.monotonic()
         # Stay choked until the 60-second graph contains only idle samples.
         if stop := getattr(self.server, "stop_waiting", None):
             self.server.wait_start = time.monotonic()
@@ -72,6 +74,11 @@ class Peer(socketserver.StreamRequestHandler):
             if size > 65536:
                 return
             message = self.rfile.read(size)
+            if getattr(self.server, "trace", False):
+                if message == b"\x02" and not hasattr(self.server, "interested"):
+                    self.server.interested = time.monotonic()
+                if message.startswith(b"\x06") and not hasattr(self.server, "request"):
+                    self.server.request = time.monotonic()
             if not message.startswith(b"\x06") or len(message) != 13:
                 continue
             index, offset, count = struct.unpack(">III", message[1:])

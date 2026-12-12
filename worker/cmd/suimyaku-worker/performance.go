@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/iplist"
 )
@@ -170,46 +171,147 @@ func (n *observedNetwork) dial(ctx context.Context, network, address string) (ne
 	return c, err
 }
 
-// In v1.66.0 a peer with an empty request queue can miss its turn when
-// other peers fill the unverified window. Its periodic update also skips
-// low queues. Requeue a few pristine wanted pieces to wake independent sources.
-// Never toggle the global download permission or touch partial data.
+// Selected file ranges, merged at shared pieces.
 type pieceSpan struct{ begin, end int }
 
 type requestRecovery struct {
 	lastBytes             int64
 	next                  time.Time
 	span, piece, attempts int
+	boosted               []int
+	earlyMax              int
+	early                 bool
 }
 
 type pieceRequests interface {
 	PieceState(int) torrent.PieceState
 	CancelPieces(int, int)
 	DownloadPieces(int, int)
+	setHigh(int, bool)
+	skipVerified(int, int) int
 }
 
-// Scan each selected piece at most once per stall. A page with no
-// candidates costs no retry. Never let fast control polls accelerate scans.
-func (r *requestRecovery) poll(now time.Time, bytes int64, limit, first int, spans []pieceSpan, t pieceRequests) int {
-	// At very low caps a block may still be waiting on the rate limiter.
-	if first < 0 || bytes == 0 || (limit > 0 && limit < 16<<10) {
+type recoverySource struct {
+	*torrent.Torrent
+	store *fdStore
+}
+
+// Skip long verified prefixes with one bounded cache read, never holding
+// the FD lock across calls into the engine. Every candidate is still
+// checked against the engine's current state.
+func (s recoverySource) skipVerified(i, end int) int {
+	if s.store == nil {
+		return i
+	}
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	end = min(end, len(s.store.pieces), i+8192)
+	for i < end && s.store.pieces[i].Ok && s.store.pieces[i].Complete {
+		i++
+	}
+	return i
+}
+
+func (s recoverySource) setHigh(i int, high bool) {
+	p := torrent.PiecePriorityNormal
+	if high {
+		p = torrent.PiecePriorityHigh
+	}
+	s.Piece(i).SetPriority(p)
+}
+
+// PeerPieces returns a clone. Combine snapshots only on a stalled scan,
+// never in the hot receive path. nil denotes full advertised coverage.
+func (s recoverySource) advertised() *roaring.Bitmap {
+	have := roaring.New()
+	for _, peer := range s.PeerConns() {
+		have.Or(peer.PeerPieces())
+		if have.GetCardinality() == uint64(s.NumPieces()) {
+			return nil
+		}
+	}
+	return have
+}
+
+func (r *requestRecovery) restore(t pieceRequests) {
+	for _, i := range r.boosted {
+		t.setHigh(i, false)
+	}
+	r.boosted = nil
+}
+
+func (r *requestRecovery) batchComplete(t pieceRequests) bool {
+	for i := len(r.boosted) - 1; i >= 0; i-- {
+		if !t.PieceState(r.boosted[i]).Complete {
+			return false
+		}
+	}
+	return len(r.boosted) > 0
+}
+
+func (r *requestRecovery) rewind(first int, spans []pieceSpan) {
+	r.piece = first
+	r.span = sort.Search(len(spans), func(i int) bool { return spans[i].end > first })
+}
+
+// v1.66.0 orders zero-availability pieces first and charges them against
+// MaxUnverifiedBytes even if this peer has no blocks to offer. On a stall,
+// move a bounded batch of advertised pieces ahead of that gap. Keep the
+// engine's unverified window, selection and download permission unchanged.
+func (r *requestRecovery) poll(now time.Time, bytes int64, limit, first int, spans []pieceSpan, t pieceRequests, advertised func() *roaring.Bitmap) int {
+	if first < 0 || (limit > 0 && limit < 16<<10) {
+		r.restore(t)
 		*r = requestRecovery{}
 		return 0
 	}
-	if bytes != r.lastBytes {
-		*r = requestRecovery{lastBytes: bytes, next: now.Add(6 * time.Second), piece: first}
-		// The first unfinished file may be far into a sparse selection.
-		r.span = sort.Search(len(spans), func(i int) bool { return spans[i].end > first })
+	const stall, page = 6 * time.Second, 750 * time.Millisecond
+	if r.next.IsZero() || bytes != r.lastBytes {
+		r.lastBytes, r.attempts, r.next = bytes, 0, now.Add(stall)
+		r.early = bytes == 0 && r.earlyMax > 0
+		if r.early {
+			r.next = now.Add(page)
+		} else if r.batchComplete(t) {
+			// A fast source may finish the entire promoted batch within
+			// one poll. Retire it once instead of rechecking all those
+			// pieces during every subsequent progress report.
+			r.restore(t)
+			r.next = now.Add(page)
+		}
+		r.rewind(first, spans)
 		return 0
 	}
-	if now.Before(r.next) || r.attempts >= 3 || r.span == len(spans) {
+	if now.Before(r.next) {
 		return 0
 	}
-	r.next = now.Add(750 * time.Millisecond)
+	r.restore(t)
+	if r.attempts >= 3 || r.span == len(spans) {
+		return 0
+	}
+	have := advertised()
+	if r.early {
+		r.early = false
+		if have == nil || have.IsEmpty() || int(have.GetCardinality()) > r.earlyMax {
+			r.next = r.next.Add(stall - page)
+			return 0
+		}
+	}
+	r.next = now.Add(page)
+	r.rewind(t.skipVerified(r.piece, spans[r.span].end), spans)
 	refreshed := 0
-	for examined := 0; examined < 256 && refreshed < 8 && r.span < len(spans); examined++ {
+	for examined := 0; examined < 256 && r.span < len(spans); examined++ {
 		span := spans[r.span]
 		i := max(r.piece, span.begin)
+		if have != nil {
+			i = int(have.NextValue(uint32(i)))
+			if i < 0 {
+				r.span = len(spans)
+				break
+			}
+			if i >= span.end {
+				r.rewind(i, spans)
+				continue
+			}
+		}
 		r.piece = i + 1
 		if r.piece == span.end {
 			r.span++
@@ -218,13 +320,30 @@ func (r *requestRecovery) poll(now time.Time, bytes int64, limit, first int, spa
 		if !s.Ok || s.Complete || s.Partial || s.Marking || s.Hashing || s.QueuedForHash || s.Priority != torrent.PiecePriorityNormal {
 			continue
 		}
-		t.CancelPieces(i, i+1)
-		t.DownloadPieces(i, i+1)
+		// Changing the priority of an already pending piece alone does
+		// not wake idle peers. Requeue at most eight as in v0.9.2.
+		if refreshed < 8 {
+			t.CancelPieces(i, i+1)
+		}
+		if have != nil {
+			t.setHigh(i, true)
+			r.boosted = append(r.boosted, i)
+		} else {
+			t.DownloadPieces(i, i+1)
+		}
 		refreshed++
+		if have == nil && refreshed == 8 {
+			break
+		}
 	}
 	if refreshed > 0 {
 		r.attempts++
-		r.next = now.Add(6 * time.Second)
+		r.next = now.Add(stall)
+	}
+	if have != nil && r.span == len(spans) {
+		// A later bitfield/HAVE can expose a previously missing range.
+		r.rewind(first, spans)
+		r.next = now.Add(stall)
 	}
 	return refreshed
 }

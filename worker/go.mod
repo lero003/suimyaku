@@ -3,6 +3,7 @@ module github.com/lero003/suimyaku/worker
 go 1.27.4
 
 require (
+	github.com/RoaringBitmap/roaring/v2 v2.16.0
 	github.com/anacrolix/generics v0.3.0
 	github.com/anacrolix/torrent v1.66.0
 	golang.org/x/net v0.60.0
@@ -11,7 +12,6 @@ require (
 )
 
 require (
-	github.com/RoaringBitmap/roaring/v2 v2.16.0 // indirect
 	github.com/alecthomas/atomic v0.1.0-alpha2 // indirect
 	github.com/anacrolix/btree v0.1.1 // indirect
 	github.com/anacrolix/chansync v0.8.0 // indirect

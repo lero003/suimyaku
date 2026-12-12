@@ -581,6 +581,16 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		}
 	}
 	var recovery requestRecovery
+	source := recoverySource{t, fd}
+	// Even if every completed or advertised piece belongs to our selection,
+	// can the remaining unavailable pieces fill the entire request window?
+	var earlyMax int
+	if cfg.MaxUnverifiedBytes > 0 {
+		for _, span := range spans {
+			earlyMax += span.end - span.begin
+		}
+		earlyMax -= int(1 + (cfg.MaxUnverifiedBytes-1)/t.Info().PieceLength)
+	}
 	var verified chan error
 	if checkOnly || plan.Resume {
 		verified = make(chan error, 1)
@@ -670,7 +680,8 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 			if incomplete != nil && stats.ActivePeers > 0 && stats.PiecesHashing == 0 && stats.PiecesQueuedForHash == 0 {
 				first = incomplete.BeginPieceIndex()
 			}
-			recovery.poll(time.Now(), status.Downloaded, latest.Down, first, spans, t)
+			recovery.earlyMax = earlyMax - stats.PiecesComplete
+			recovery.poll(time.Now(), status.Downloaded, latest.Down, first, spans, source, source.advertised)
 		}
 		// A final tracker error may race the last piece or the next IPC poll.
 		// Give verified selected data precedence over a switch to another client.

@@ -6,6 +6,16 @@ import AppKit
   static var ids: [UUID] = []
   static var start = ContinuousClock.now
   static var upload = false
+  static var delaying: UUID?
+
+  // In this trial only, guarantee the other worker gets a chance to ask
+  // for more before the queue processes the reply that frees its share.
+  static func delayReduction(_ id: UUID) async throws {
+    if delaying == id {
+      delaying = nil
+      try await Task.sleep(for: .milliseconds(100))
+    }
+  }
 
   static func log(_ event: String, _ index: Int, _ bytes: Int64, _ limit: Int) {
     let delta = start.duration(to: .now).components
@@ -22,8 +32,13 @@ import AppKit
     _ = NSApplication.shared
     NSApp.setActivationPolicy(.prohibited)
     umask(0o077)
-    let inputs = CommandLine.arguments.dropFirst()
-    guard Bundle.main.bundleIdentifier == "dev.suimyaku.limitsbench", [1, 3, 8].contains(inputs.count)
+    var inputs = CommandLine.arguments.dropFirst()
+    let mode = inputs.first?.hasPrefix("--") == true ? inputs.removeFirst() : ""
+    let split = ["--front", "--all", "--wide"].contains(mode)
+    let available = mode == "--wide" ? 512 : 256
+    let rebalance = mode == "--rebalance"
+    guard Bundle.main.bundleIdentifier == "dev.suimyaku.limitsbench",
+      split ? inputs.count == 1 : (rebalance ? inputs.count == 2 : mode.isEmpty && [1, 3, 8].contains(inputs.count))
     else { throw ProbeError.request }
     let fm = FileManager.default
     let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -36,13 +51,42 @@ import AppKit
     for (i, encoded) in inputs.enumerated() {
       guard let data = Data(base64Encoded: encoded) else { throw ProbeError.request }
       let meta = try TorrentMetadata(data)
-      guard meta.name == "trial-\(i)", meta.files.count == 1, meta.size == 16 << 20 else { throw ProbeError.request }
+      guard meta.name == "trial-\(i)", meta.files.count == (split ? 2 : 1),
+        meta.size == Int64(split ? available + 192 : rebalance ? 64 : 16) << 20 else { throw ProbeError.request }
       let url = root.appendingPathComponent("\(i).torrent")
       try data.write(to: url)
       ids.append(try await queue.importTorrent(url))
       metadata.append(meta)
     }
     do {
+      if split || rebalance {
+        settings.downKiB = rebalance ? 10 * 1024 : 0
+        try queue.applySettings(settings)
+        start = .now
+        for (i, id) in ids.enumerated() {
+          try await queue.configure(id, metadata: metadata[i], selection: split && mode != "--front" ? [0, 1] : [0],
+            folder: root, up: 0, down: 0)
+        }
+        if rebalance {
+          try await Task.sleep(until: start + .seconds(3), clock: .continuous)
+          delaying = ids[0]
+          log("set", 0, 0, 1 << 20)
+          queue.setLimits(ids[0], down: 1024, up: 0)
+          try await Task.sleep(until: start + .seconds(7), clock: .continuous)
+        } else {
+          while start.duration(to: .now) < .seconds(16) {
+            guard let job = queue.job(ids[0]), job.phase != .failed else { throw ProbeError.content }
+            if mode == "--front" ? job.phase == .complete : job.completed == Int64(available) << 20 { break }
+            try await Task.sleep(for: .milliseconds(50))
+          }
+          guard let job = queue.job(ids[0]), job.phase != .failed else { throw ProbeError.content }
+          log(job.phase == .complete ? "saved" : "partial", 0, job.completed, 0)
+        }
+        queue.pauseAll()
+        await queue.waitForQuit()
+        for id in ids { try await queue.remove(id, staging: true) }
+        return
+      }
       for sending in [false, true] {
         upload = sending
         start = .now

@@ -12,6 +12,23 @@ extension TransferChecks {
       try await task.value
       throw TransferError("cancelled session sent another status poll")
     } catch is CancellationError {}
+    for cancel in [false, true] {
+      for request in [false, true] where cancel || request {
+        let waiting = Task { try await poll.wait() }
+        let deadline = ContinuousClock.now + .milliseconds(600)
+        while !poll.isWaiting && ContinuousClock.now < deadline { await Task.yield() }
+        try require(poll.isWaiting, "timer never started")
+        if request { poll.request() }
+        if cancel { waiting.cancel() }
+        do {
+          try await waiting.value
+          try require(!cancel && ContinuousClock.now < deadline, "missed wake or cancellation")
+        } catch is CancellationError {
+          try require(cancel, "waking cancelled the session")
+        }
+        try require(!poll.isWaiting, "leaked timer")
+      }
+    }
     print("OK: bandwidth poll cancellation")
   }
 
@@ -38,6 +55,17 @@ extension TransferChecks {
     try require(sample.down == 50 && sample.up == 20 && final.down == 10 && final.up == 4, "boundary rate")
     demandAtShortIntervals.observe(bytes: sample.down, seconds: sample.seconds, limit: 200)
     try require(demandAtShortIntervals.average == 200, "short replies distorted bandwidth demand")
+    var changes = TransferTicks()
+    let low = WorkerLimits(down: 500, up: 100), high = WorkerLimits(down: 900, up: 100)
+    _ = changes.record(at: start, down: 0, up: 0, limits: low)
+    let change = changes.record(at: start + .seconds(1), down: 500, up: 100, limits: high)
+    try require(change.sample?.downLimit == 500, "charged old payload against new rate")
+    _ = changes.record(at: start + .milliseconds(1100), down: 590, up: 110, limits: low)
+    let mixed = changes.record(at: start + .seconds(2), down: 1040, up: 200, limits: low)
+    try require(mixed.sample?.down == 540 && mixed.sample?.downLimit == nil && mixed.sample?.upLimit == 100,
+      "mixed rates distorted demand or dropped graph bytes")
+    let stable = changes.record(at: start + .seconds(3), down: 1540, up: 300, limits: low)
+    try require(stable.sample?.downLimit == 500, "stable demand did not recover")
 
     let mib = 1024 * 1024
     var demand = Array(repeating: BandwidthDemand(), count: 3)
@@ -90,8 +118,12 @@ extension TransferChecks {
     try require(reserve(b, 512, 512) != nil, "acknowledged budget not available")
     _ = reserve(b, 128, 256)
     try require(reserve(a, 896, 768) == .init(down: 512, up: 512), "loan sent before ack")
-    _ = pool.confirm(a)
-    _ = pool.confirm(b)
+    var woken: [UUID] = []
+    _ = pool.confirm(a) { woken.append($0) }
+    try require(woken.isEmpty, "woke before reduction")
+    _ = pool.confirm(b) { woken.append($0) }
+    _ = pool.confirm(b) { woken.append($0) }
+    try require(woken == [a], "did not wake blocked worker exactly once")
     try require(reserve(a, 896, 768) == .init(down: 896, up: 768)
       && reserve(b, 512, 512) == .init(down: 128, up: 256), "in-flight increase double spent")
     pool.remove(b)
