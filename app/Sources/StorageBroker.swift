@@ -37,6 +37,16 @@ struct StorageBroker: Sendable {
   }
 
   func connect(_ control: ProbeSocket) throws -> ProbeSocket {
+    try Self.connectPair(control)
+  }
+
+  /// Sends a zero-permission broker endpoint without touching Staging.
+  static func connectEmpty(_ control: ProbeSocket) throws {
+    let channel = try connectPair(control)
+    shutdown(channel.connection, SHUT_RDWR)
+  }
+
+  private static func connectPair(_ control: ProbeSocket) throws -> ProbeSocket {
     var pair: [Int32] = [-1, -1]
     guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { throw OperationFailure("broker.pair") }
     let server = ProbeSocket(connection: pair[0])
@@ -49,7 +59,7 @@ struct StorageBroker: Sendable {
     return server
   }
 
-  private func sendFile(_ fd: Int32?, to socket: Int32) throws {
+  private static func sendFile(_ fd: Int32?, to socket: Int32) throws {
     var denied: UInt8 = 0
     let deadline = ContinuousClock.now + .seconds(3)
     while ContinuousClock.now < deadline {
@@ -77,9 +87,9 @@ struct StorageBroker: Sendable {
         let index = Int(request[1].bigEndian)
         if let payload, let name = approved[index], let file = try? StagingDirectory.openFile(in: payload, name: name, readOnly: readOnly) {
           defer { close(file) }
-          try sendFile(file, to: socket)
+          try Self.sendFile(file, to: socket)
         } else {
-          try sendFile(nil, to: socket)
+          try Self.sendFile(nil, to: socket)
         }
       }
     }

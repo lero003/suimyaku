@@ -41,6 +41,7 @@ struct TransferJob: Identifiable, Codable, Sendable {
   var completed: Int64 = 0, uploaded: Int64 = 0, downloaded: Int64 = 0
   var readyToExport: Bool?
   var stagingCleared: Bool?
+  var exportSummary: ExportSummary?
   var diagnostics: [String]?
   var message: String?
   var canPause: Bool {
@@ -137,6 +138,11 @@ final class TransferQueue {
   var totalUpRate: Int64 { metrics.values.reduce(0) { $0 + min(Int64.max - $0, $1.up) } }
   var canPauseAny: Bool { jobs.contains { $0.canPause } }
   var canResumeAny: Bool { jobs.contains { $0.canResume } }
+  var completedRemovableIDs: Set<UUID> {
+    Set(jobs.lazy.filter {
+      $0.published && $0.phase == .complete && $0.stagingCleared == true && self.running[$0.id] == nil
+    }.map(\.id))
+  }
   private var running: [UUID: Task<Void, Never>] = [:]
   @ObservationIgnored private var ports: [UUID: Int] = [:]
   @ObservationIgnored private var assertions: [UUID: NSObjectProtocol] = [:]
@@ -269,6 +275,23 @@ final class TransferQueue {
       throw TransferError("保存されたメタデータが一致しません。")
     }
     return metadata
+  }
+  func exportReceipt(_ id: UUID) async throws -> ExportReceipt? {
+    guard let item = job(id), item.published else { return nil }
+    let url = ExportReceipt.location(root, id)
+    let receipt = try await BlockingIO.run { _ -> ExportReceipt? in
+      guard let saved = try ExportReceipt.read(url, allowInvalid: true),
+        saved.final != nil, saved.hash == item.hash, saved.selected == item.selected,
+        (saved.outputName ?? item.title) == (item.outputName ?? item.title),
+        Set(saved.digests.keys) == item.selected, saved.digests.values.allSatisfy({
+          $0.utf8.count == 64 && $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+        })
+      else { return nil }
+      return saved
+    }
+    try Task.checkCancellation()
+    guard job(id)?.published == true else { return nil }
+    return receipt
   }
   func isRunning(_ id: UUID) -> Bool { running[id] != nil }
   // Only the primary app has an authoritative queue for this account's Staging.
@@ -737,6 +760,41 @@ final class TransferQueue {
     usageRevision += 1
     save()
   }
+  func clearCompleted(_ confirmed: Set<UUID>) async throws {
+    guard !cleaningStaging, !needsMigration else { throw TransferError("Stagingの整理・移行を完了してください。") }
+    let targetIDs = completedRemovableIDs.intersection(confirmed)
+    guard !targetIDs.isEmpty else { return }
+    let removals = targetIDs.map { PendingRemoval(id: $0, staging: false) }
+    let previousJobs = jobs
+    let previousRemovals = pendingRemovals
+    jobs.removeAll { targetIDs.contains($0.id) }
+    pendingRemovals.append(contentsOf: removals)
+    do { try persist() } catch {
+      jobs = previousJobs
+      pendingRemovals = previousRemovals
+      throw error
+    }
+    for id in targetIDs {
+      metrics.removeValue(forKey: id)
+      speeds.removeValue(forKey: id)
+    }
+    usageRevision += 1
+    let base = root
+    var failed = false
+    for removal in removals {
+      do {
+        try await BlockingIO.run { _ in try Self.deleteJobFiles(removal, root: base) }
+        pendingRemovals.removeAll { $0.id == removal.id }
+      } catch {
+        failed = true
+      }
+    }
+    usageRevision += 1
+    save()
+    if failed {
+      throw TransferError("完了済みジョブを一覧から整理しました。一部の作業ファイルの削除は次回起動時に再試行します。")
+    }
+  }
   nonisolated private static func deleteJobFiles(_ removal: PendingRemoval, root: URL) throws {
     if removal.staging {
       try Self.removeIfPresent(
@@ -1062,7 +1120,7 @@ final class TransferQueue {
     try persist()
     // If a volume vanished across publication, retain Staging until the receipt is checked on remount.
     // Finish this committed transaction even if a pause arrives during cleanup.
-    try await Task {
+    let summary: ExportSummary? = try await Task {
       try await BlockingIO.run { _ in
         let parent = open(dest.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard parent >= 0 else { throw OperationFailure("destination.open") }
@@ -1075,10 +1133,12 @@ final class TransferQueue {
         }
         try DurableFile.syncDirectory(parent)
         try Self.removeIfPresent(stage)
+        return receipt.summary
       }
     }.value
     if let current = index(job.id) {
       jobs[current].stagingCleared = true
+      jobs[current].exportSummary = summary ?? jobs[current].exportSummary
       jobs[current].phase = .complete
       jobs[current].waitingForVolume = nil
       jobs[current].message = nil

@@ -91,10 +91,135 @@ struct FileIdentity: Codable, Sendable {
   }
 }
 
+enum ExportMethod: String, Codable, Sendable, Equatable {
+  case cloned, copied, mixed
+
+  var label: String {
+    switch self {
+    case .cloned: "APFSクローン保存"
+    case .copied: "通常コピー保存"
+    case .mixed: "クローン＋コピー保存"
+    }
+  }
+}
+
+struct ExportSummary: Codable, Sendable, Equatable {
+  let method: ExportMethod
+  let quarantineFlags: String?
+}
+
+struct ChecksumMatch: Sendable, Equatable, Identifiable {
+  let fileID: Int
+  let path: String
+  let digest: String
+  var id: Int { fileID }
+}
+
+enum ChecksumVerification: Sendable, Equatable {
+  case matched([ChecksumMatch])
+  case mismatch(path: String, expected: String, actual: String)
+  case ambiguous(String)
+  case noMatch
+  case invalid
+
+  private struct Entry {
+    let digest: String
+    let name: String?
+  }
+
+  private static func isSHA256(_ token: Substring) -> Bool {
+    token.utf8.count == 64 && token.utf8.allSatisfy {
+      (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
+    }
+  }
+
+  private static func parse(_ line: String) -> Entry? {
+    // BSD / openssl tag format: SHA256 (filename) = <64-hex>
+    if let open = line.firstIndex(of: "("), let close = line.lastIndex(of: ")"), open < close,
+      line[..<open].trimmingCharacters(in: .whitespaces).uppercased() == "SHA256"
+    {
+      let suffix = line[line.index(after: close)...].trimmingCharacters(in: .whitespaces)
+      guard suffix.first == "=" else { return nil }
+      let digest = suffix.dropFirst().trimmingCharacters(in: .whitespaces)
+      let file = String(line[line.index(after: open)..<close])
+      guard !file.isEmpty, isSHA256(digest[...]) else { return nil }
+      return Entry(digest: digest.lowercased(), name: file)
+    }
+    let parts = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+    guard let first = parts.first, isSHA256(first) else { return nil }
+    guard parts.count == 2 else { return Entry(digest: first.lowercased(), name: nil) }
+    // GNU's second separator is a space (text) or '*' (binary).
+    var rest = parts[1]
+    if rest.first == "*" || rest.first == " " { rest = rest.dropFirst() }
+    guard !rest.isEmpty else { return nil }
+    return Entry(digest: first.lowercased(), name: String(rest))
+  }
+
+  static func verify(
+    input: String,
+    receipt: ExportReceipt,
+    files: [TorrentFile],
+    outputName: String? = nil
+  ) -> Self {
+    var entries: [Entry] = []
+    for raw in input.split(whereSeparator: \.isNewline) {
+      let line = raw.trimmingCharacters(in: .whitespaces)
+      if line.isEmpty || line.hasPrefix("#") { continue }
+      guard let entry = parse(line) else { return .invalid }
+      entries.append(entry)
+    }
+    guard !entries.isEmpty else { return .invalid }
+    // Only a standalone digest may be matched by content alone.
+    if entries.count > 1 && entries.contains(where: { $0.name == nil }) { return .invalid }
+    let rawDigest = entries.first?.name == nil
+    var names: [String: Int] = [:]
+    var ambiguous = Set<String>()
+    var exported: [Int: ChecksumMatch] = [:]
+    func register(_ name: String, id: Int) {
+      if let other = names.updateValue(id, forKey: name), other != id { ambiguous.insert(name) }
+    }
+    for file in files where !file.padding && receipt.selected.contains(file.id) {
+      guard let digest = receipt.digests[file.id] else { return .invalid }
+      let match = ChecksumMatch(fileID: file.id, path: file.path, digest: digest.lowercased())
+      if rawDigest {
+        if match.digest == entries[0].digest { exported[file.id] = match }
+        continue
+      }
+      exported[file.id] = match
+      register(match.path, id: file.id)
+      let relative = file.components.dropFirst()
+      if !relative.isEmpty {
+        register(relative.joined(separator: "/"), id: file.id)
+        if let leaf = relative.last { register(leaf, id: file.id) }
+      }
+      if let root = outputName ?? receipt.outputName {
+        register(([root] + relative).joined(separator: "/"), id: file.id)
+      }
+    }
+    if rawDigest {
+      return exported.isEmpty ? .noMatch : .matched(exported.values.sorted { $0.fileID < $1.fileID })
+    }
+
+    var matches: [ChecksumMatch] = []
+    var seen = Set<Int>()
+    for entry in entries {
+      guard var name = entry.name else { return .invalid }
+      if name.hasPrefix("./") { name.removeFirst(2) }
+      if ambiguous.contains(name) { return .ambiguous(name) }
+      guard let id = names[name], let file = exported[id] else { continue }
+      guard file.digest == entry.digest else {
+        return .mismatch(path: file.path, expected: entry.digest, actual: file.digest)
+      }
+      if seen.insert(id).inserted { matches.append(file) }
+    }
+    return matches.isEmpty ? .noMatch : .matched(matches)
+  }
+}
+
 /// The receipt is in the controller's container. Record the verified object
 /// before the exclusive rename, so a crash cannot turn a successful publish
 /// into either an overwrite or deletion of the last verified copy.
-struct ExportReceipt: Codable {
+struct ExportReceipt: Codable, Sendable {
   let token: UUID
   let hash: String
   let selected: Set<Int>
@@ -103,7 +228,25 @@ struct ExportReceipt: Codable {
   var temporary: FileIdentity?
   var final: FileIdentity?
   var digests: [Int: String] = [:]
+  var cloneCount: Int?
+  var copyCount: Int?
+  var quarantineFlags: String?
   var tempName: String { ".suimyaku-" + token.uuidString }
+
+  var summary: ExportSummary? {
+    guard cloneCount != nil || copyCount != nil else { return nil }
+    let clones = cloneCount ?? 0
+    let copies = copyCount ?? 0
+    let method: ExportMethod
+    if clones > 0 && copies > 0 {
+      method = .mixed
+    } else if clones > 0 {
+      method = .cloned
+    } else {
+      method = .copied
+    }
+    return ExportSummary(method: method, quarantineFlags: quarantineFlags)
+  }
 
   static func location(_ root: URL, _ id: UUID) -> URL {
     root.appendingPathComponent(id.uuidString + ".export.json")

@@ -4,6 +4,7 @@ import SwiftUI
 struct TransferRowView: View {
   let job: TransferJob
   let metrics: TransferMetrics?
+  var speedSeries: SpeedSeries? = nil
   let isRunning: Bool
   let isSelected: Bool
   let onPrimaryAction: () -> Void
@@ -11,11 +12,17 @@ struct TransferRowView: View {
   let onReveal: () -> Void
 
   @Environment(\.uiFontScale) private var fontScale
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var hoveringAction = false
 
   private var accentColor: Color { SuimyakuTheme.tint(for: job.phase) }
 
   private var iconBoxSize: CGFloat {
     (34 * (1 + (fontScale - 1) * 0.4)).rounded()
+  }
+
+  private var actionCircleSize: CGFloat {
+    (28 * (1 + (fontScale - 1) * 0.35)).rounded()
   }
 
   private var progressFraction: Double {
@@ -87,9 +94,7 @@ struct TransferRowView: View {
         RoundedRectangle(cornerRadius: 8, style: .continuous)
           .fill(accentColor.opacity(0.13))
           .frame(width: iconBoxSize, height: iconBoxSize)
-        Image(systemName: SuimyakuTheme.symbol(for: job.phase))
-          .uiFont(size: 15, weight: .semibold)
-          .foregroundStyle(accentColor)
+        phaseIcon
       }
 
       VStack(alignment: .leading, spacing: 6) {
@@ -99,12 +104,13 @@ struct TransferRowView: View {
             .lineLimit(1)
             .truncationMode(.middle)
           Spacer(minLength: 8)
-          PhaseBadge(job: job, metrics: metrics)
+          PhaseBadge(job: job, metrics: metrics, isActive: isRunning)
         }
 
         SlimProgressBar(
           progress: progressFraction,
           color: accentColor,
+          gradient: SuimyakuTheme.gradient(for: job.phase),
           indeterminate: isIndeterminate
         )
 
@@ -114,22 +120,30 @@ struct TransferRowView: View {
             .foregroundStyle(job.phase == .failed ? Color.red : Color.secondary)
             .lineLimit(1)
             .truncationMode(.tail)
+            .contentTransition(.numericText())
 
           Spacer(minLength: 8)
 
           if showsRates, let m = metrics {
             HStack(spacing: 8) {
+              if let speedSeries, speedSeries.samples.count >= 2, job.phase == .downloading {
+                MiniSparkline(samples: speedSeries.samples)
+              }
               Label(UIFormat.rate(m.down), systemImage: "arrow.down")
                 .foregroundStyle(m.down > 0 ? SuimyakuTheme.stream : .secondary)
+                .contentTransition(.numericText())
               Label(UIFormat.rate(m.up), systemImage: "arrow.up")
                 .foregroundStyle(m.up > 0 ? Color.primary : Color.secondary)
+                .contentTransition(.numericText())
               if m.peers > 0 {
                 Text("\(m.peers)ピア")
                   .foregroundStyle(.secondary)
+                  .contentTransition(.numericText())
               }
             }
             .labelStyle(.titleAndIcon)
             .uiFont(.caption, monospacedDigit: true)
+            .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: m.down)
           } else if job.phase == .complete, let msg = job.message, !msg.isEmpty {
             Text(msg)
               .uiFont(.caption)
@@ -140,11 +154,27 @@ struct TransferRowView: View {
       }
 
       quickAction
-        .frame(minWidth: (84 * (1 + (fontScale - 1) * 0.45)).rounded(), alignment: .trailing)
+        .frame(minWidth: (74 * (1 + (fontScale - 1) * 0.4)).rounded(), alignment: .trailing)
     }
     .padding(.vertical, 8)
     .padding(.horizontal, 4)
     .contentShape(Rectangle())
+  }
+
+  @ViewBuilder
+  private var phaseIcon: some View {
+    let icon = Image(systemName: SuimyakuTheme.symbol(for: job.phase))
+      .uiFont(size: 15, weight: .semibold)
+      .foregroundStyle(accentColor)
+    if [.downloading, .metadata, .seeding].contains(job.phase) {
+      icon.symbolEffect(.pulse.byLayer, options: .repeating, isActive: isRunning && !reduceMotion)
+    } else if [.verifying, .checking, .cleanup].contains(job.phase) {
+      icon.symbolEffect(.breathe, options: .repeating, isActive: isRunning && !reduceMotion)
+    } else if job.phase == .complete {
+      icon.symbolEffect(.bounce, value: job.phase == .complete && !reduceMotion)
+    } else {
+      icon
+    }
   }
 
   @ViewBuilder
@@ -175,27 +205,35 @@ struct TransferRowView: View {
       }
     } else if job.canPause || (job.canStart && !isRunning) {
       let isOn = job.canPause
-      HStack(spacing: 5) {
-        Text(isOn ? "ON" : "OFF")
-          .uiFont(.caption2, weight: .semibold)
-          .foregroundStyle(isOn ? SuimyakuTheme.stream : .secondary)
-          .frame(minWidth: (24 * fontScale).rounded(), alignment: .trailing)
-        Toggle(
-          "転送を有効にする",
-          isOn: Binding(
-            get: { isOn },
-            set: { newValue in
-              guard newValue != isOn else { return }
-              onPrimaryAction()
-            }
-          )
-        )
-        .labelsHidden()
-        .toggleStyle(.switch)
-        .controlSize(.small)
-        .tint(SuimyakuTheme.stream)
+      Button {
+        onPrimaryAction()
+      } label: {
+        ZStack {
+          Circle()
+            .fill(
+              isOn
+                ? SuimyakuTheme.stream.opacity(hoveringAction ? 0.24 : 0.14)
+                : Color.primary.opacity(hoveringAction ? 0.14 : 0.08)
+            )
+            .overlay(
+              Circle()
+                .strokeBorder(
+                  isOn ? SuimyakuTheme.stream.opacity(0.35) : Color.primary.opacity(0.12),
+                  lineWidth: 1
+                )
+            )
+          Image(systemName: isOn ? "pause.fill" : "play.fill")
+            .uiFont(size: 11, weight: .semibold)
+            .foregroundStyle(isOn ? SuimyakuTheme.stream : Color.primary)
+            .offset(x: isOn ? 0 : 0.5)
+        }
+        .frame(width: actionCircleSize, height: actionCircleSize)
+        .contentShape(Circle())
       }
-      .help(isOn ? "ON（クリックで一時停止）" : "OFF（クリックで開始・再開）")
+      .buttonStyle(.plain)
+      .onHover { hoveringAction = $0 }
+      .accessibilityLabel(isOn ? "一時停止" : "開始・再開")
+      .help(isOn ? "一時停止 (Space)" : "開始・再開 (Space)")
     } else {
       Color.clear.frame(width: 24, height: 24)
     }

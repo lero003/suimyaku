@@ -2,9 +2,12 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"time"
@@ -99,6 +102,13 @@ func session() error {
 			return err
 		}
 		conn.SetDeadline(time.Time{})
+	} else if first.Op == "checkProxy" {
+		conn.SetDeadline(time.Now().Add(10 * time.Second))
+		input, err = readInput(r, first)
+		if err != nil {
+			return err
+		}
+		conn.SetDeadline(time.Time{})
 	} else {
 		conn.SetDeadline(time.Now().Add(60 * time.Second))
 	}
@@ -114,7 +124,7 @@ func session() error {
 		}()
 		for {
 			req, err := readRequest(r)
-			if err != nil || req.PlanBytes != 0 || req.JobID != first.JobID || (transfer && req.Op != "status") {
+			if err != nil || req.PlanBytes != 0 || req.JobID != first.JobID || first.Op == "checkProxy" || (transfer && req.Op != "status") {
 				return
 			}
 			select {
@@ -130,5 +140,47 @@ func session() error {
 	if transfer {
 		return downloadSession(ctx, first.JobID, filepath.Join(shared, first.JobID), ops, conn, first.Op == "rehash", input)
 	}
+	if first.Op == "checkProxy" {
+		return checkProxySession(ctx, first.JobID, conn, input.plan, nil)
+	}
 	return probeSession(ctx, first, home, shared, ops, conn)
+}
+
+func checkProxySession(ctx context.Context, id string, conn net.Conn, raw []byte, factory func(uint16) (*socksNetwork, error)) error {
+	reply := func(result string) error {
+		conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		line, err := json.Marshal(response{Version: 1, JobID: id, Result: result})
+		if err != nil || len(line) >= maxFrame {
+			return errProtocol
+		}
+		_, err = conn.Write(append(line, '\n'))
+		return err
+	}
+	var spec struct {
+		Socks5Port *uint16 `json:"socks5Port"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&spec) != nil || dec.Decode(new(any)) != io.EOF || spec.Socks5Port == nil || *spec.Socks5Port == 0 {
+		return reply("invalid")
+	}
+	var proxy *socksNetwork
+	var err error
+	if factory != nil {
+		proxy, err = factory(*spec.Socks5Port)
+	} else {
+		policy, pErr := newPolicy()
+		if pErr != nil {
+			return reply("proxyFailed")
+		}
+		endpoint := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), *spec.Socks5Port)
+		proxy, err = newSocksNetwork(policy, endpoint, defaultDoHResolvers()...)
+	}
+	if err != nil {
+		return reply("proxyFailed")
+	}
+	if err := proxy.probe(ctx); err != nil {
+		return reply("proxyFailed")
+	}
+	return reply("proxyOK")
 }

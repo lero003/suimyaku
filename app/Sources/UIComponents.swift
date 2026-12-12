@@ -3,11 +3,43 @@ import Observation
 import SwiftUI
 
 enum SuimyakuTheme {
-  static let stream = Color(red: 0.07, green: 0.58, blue: 0.76)
+  static let stream = Color(
+    nsColor: NSColor(name: nil) { appearance in
+      appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        ? NSColor(srgbRed: 0.22, green: 0.77, blue: 0.94, alpha: 1)
+        : NSColor(srgbRed: 0.05, green: 0.54, blue: 0.74, alpha: 1)
+    }
+  )
+  static let streamHighlight = Color(
+    nsColor: NSColor(name: nil) { appearance in
+      appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        ? NSColor(srgbRed: 0.46, green: 0.89, blue: 1.0, alpha: 1)
+        : NSColor(srgbRed: 0.14, green: 0.71, blue: 0.87, alpha: 1)
+    }
+  )
   static let verify = Color.blue
+  static let verifyHighlight = Color(
+    nsColor: NSColor(name: nil) { appearance in
+      appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        ? NSColor(srgbRed: 0.45, green: 0.68, blue: 1.0, alpha: 1)
+        : NSColor(srgbRed: 0.28, green: 0.56, blue: 0.98, alpha: 1)
+    }
+  )
   static let complete = Color.green
   static let attention = Color.orange
   static let failure = Color.red
+
+  static func gradient(for phase: JobPhase) -> LinearGradient {
+    switch phase {
+    case .downloading, .metadata, .seeding:
+      return LinearGradient(colors: [stream, streamHighlight], startPoint: .leading, endPoint: .trailing)
+    case .verifying, .checking, .cleanup:
+      return LinearGradient(colors: [verify, verifyHighlight], startPoint: .leading, endPoint: .trailing)
+    default:
+      let base = tint(for: phase)
+      return LinearGradient(colors: [base, base], startPoint: .leading, endPoint: .trailing)
+    }
+  }
 
   static func tint(for phase: JobPhase) -> Color {
     switch phase {
@@ -333,10 +365,13 @@ final class AppCommandsState {
     requestBandwidthSelectedCount += 1
   }
 
+  static let suggestClipboardKey = "suimyaku.suggestClipboardMagnet"
+
   func clipboardMagnet() -> String? {
-    guard let raw = NSPasteboard.general.string(forType: .string)?
-      .trimmingCharacters(in: .whitespacesAndNewlines),
-      raw.lowercased().hasPrefix("magnet:?")
+    guard let text = NSPasteboard.general.string(forType: .string), text.utf8.count <= 16 * 1024
+    else { return nil }
+    let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard raw.prefix(8).lowercased() == "magnet:?"
     else { return nil }
     return raw
   }
@@ -345,6 +380,8 @@ final class AppCommandsState {
 struct PhaseBadge: View {
   let job: TransferJob
   let metrics: TransferMetrics?
+  var isActive: Bool = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
     let color = SuimyakuTheme.tint(for: job.phase)
@@ -353,20 +390,26 @@ struct PhaseBadge: View {
       Circle()
         .fill(color)
         .frame(width: 6, height: 6)
+        .opacity(isActive ? 1 : 0.85)
+        .shadow(color: isActive ? color.opacity(0.6) : .clear, radius: isActive ? 3 : 0)
       Text(label)
         .uiFont(.caption2, weight: .medium, monospacedDigit: true)
+        .contentTransition(.numericText())
     }
     .foregroundStyle(color)
     .padding(.horizontal, 7)
     .padding(.vertical, 2.5)
     .background(color.opacity(0.12), in: Capsule())
+    .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: label)
   }
 }
 
 struct SlimProgressBar: View {
   let progress: Double
   let color: Color
+  var gradient: LinearGradient? = nil
   var indeterminate: Bool = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
     if indeterminate {
@@ -378,13 +421,18 @@ struct SlimProgressBar: View {
     } else {
       GeometryReader { proxy in
         let clamped = min(max(progress, 0), 1)
+        let fill = gradient ?? LinearGradient(colors: [color, color], startPoint: .leading, endPoint: .trailing)
         ZStack(alignment: .leading) {
           Capsule()
             .fill(Color.primary.opacity(0.09))
           Capsule()
-            .fill(color)
+            .fill(fill)
             .frame(width: clamped > 0 ? max(5, proxy.size.width * clamped) : 0)
-            .animation(.easeOut(duration: 0.2), value: clamped)
+            .shadow(
+              color: clamped > 0 && clamped < 1 ? color.opacity(0.28) : .clear,
+              radius: 3, x: 0, y: 0
+            )
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: clamped)
         }
       }
       .frame(height: 5)
@@ -422,6 +470,8 @@ struct CopyFeedbackButton: View {
 struct SecurityPipelineView: View {
   let job: TransferJob
   let exportStage: ExportStage?
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var haloExpanded = false
 
   private struct Stage: Identifiable {
     let id: Int
@@ -455,6 +505,10 @@ struct SecurityPipelineView: View {
     }
   }
 
+  private var isLive: Bool {
+    [.downloading, .verifying, .cleanup, .checking, .seeding].contains(job.phase)
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       HStack(alignment: .top, spacing: 0) {
@@ -469,6 +523,12 @@ struct SecurityPipelineView: View {
 
           VStack(spacing: 4) {
             ZStack {
+              if current && !failedHere && isLive && !reduceMotion {
+                Circle()
+                  .stroke(color.opacity(haloExpanded ? 0 : 0.45), lineWidth: 1.5)
+                  .frame(width: 24, height: 24)
+                  .scaleEffect(haloExpanded ? 1.48 : 1.0)
+              }
               Circle()
                 .fill(color.opacity(done || current ? 0.16 : 0.08))
                 .frame(width: 24, height: 24)
@@ -488,16 +548,42 @@ struct SecurityPipelineView: View {
           .frame(maxWidth: .infinity)
 
           if stage.id < stages.count - 1 {
-            Rectangle()
-              .fill(done ? Color.green.opacity(0.55) : Color.secondary.opacity(0.2))
-              .frame(height: 1.5)
-              .frame(maxWidth: 16)
+            let nextCurrent = (stage.id + 1) == activeIndex && isLive
+            Capsule()
+              .fill(
+                done
+                  ? AnyShapeStyle(
+                    nextCurrent
+                      ? LinearGradient(colors: [.green.opacity(0.65), SuimyakuTheme.stream.opacity(0.85)], startPoint: .leading, endPoint: .trailing)
+                      : LinearGradient(colors: [.green.opacity(0.6), .green.opacity(0.6)], startPoint: .leading, endPoint: .trailing)
+                  )
+                  : AnyShapeStyle(Color.secondary.opacity(0.2))
+              )
+              .frame(height: 2)
+              .frame(maxWidth: 18)
               .padding(.top, 11)
           }
         }
       }
     }
     .padding(.vertical, 4)
+    .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: activeIndex)
+    .onAppear {
+      guard isLive && !reduceMotion else { return }
+      withAnimation(.easeOut(duration: 1.6).repeatForever(autoreverses: false)) {
+        haloExpanded = true
+      }
+    }
+    .onChange(of: isLive) { _, live in
+      if live && !reduceMotion {
+        haloExpanded = false
+        withAnimation(.easeOut(duration: 1.6).repeatForever(autoreverses: false)) {
+          haloExpanded = true
+        }
+      } else {
+        haloExpanded = false
+      }
+    }
   }
 }
 

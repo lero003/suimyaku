@@ -16,12 +16,15 @@ struct MenuBarLabelView: View {
         if down > 0 {
           Text("↓ \(UIFormat.compactRate(down))")
             .font(.system(size: 11, weight: .medium).monospacedDigit())
+            .contentTransition(.numericText())
         } else if up > 0 {
           Text("↑ \(UIFormat.compactRate(up))")
             .font(.system(size: 11, weight: .medium).monospacedDigit())
+            .contentTransition(.numericText())
         } else {
           Text("\(queue.jobs.filter { TransferFilter.active.matches($0) }.count)")
             .font(.system(size: 11, weight: .medium).monospacedDigit())
+            .contentTransition(.numericText())
         }
       }
     }
@@ -69,6 +72,7 @@ struct MenuBarPopoverView: View {
               .foregroundStyle(.secondary)
           }
           .uiFont(.caption, monospacedDigit: true)
+          .contentTransition(.numericText())
         } else {
           Text("待機中")
             .uiFont(.caption)
@@ -99,6 +103,10 @@ struct MenuBarPopoverView: View {
         }
         .padding(10)
       }
+
+      Divider()
+
+      bandwidthPresetStrip
 
       Divider()
 
@@ -218,6 +226,7 @@ struct MenuBarPopoverView: View {
       SlimProgressBar(
         progress: progress,
         color: SuimyakuTheme.tint(for: job.phase),
+        gradient: SuimyakuTheme.gradient(for: job.phase),
         indeterminate: job.phase == .metadata || job.phase == .cleanup
       )
 
@@ -228,6 +237,7 @@ struct MenuBarPopoverView: View {
         if queue.isRunning(job.id), let m, m.down > 0 || m.up > 0 {
           Text("↓ \(UIFormat.rate(m.down)) · ↑ \(UIFormat.rate(m.up))")
             .foregroundStyle(.secondary)
+            .contentTransition(.numericText())
         } else {
           Text(UIFormat.bytes(job.total))
             .foregroundStyle(.secondary)
@@ -237,6 +247,61 @@ struct MenuBarPopoverView: View {
     }
     .padding(8)
     .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
+  }
+
+  private var bandwidthPresetStrip: some View {
+    let presets: [(title: String, down: Int, up: Int)] = [
+      ("無制限", 0, 0),
+      ("5 MiB/s", 5120, 1024),
+      ("1 MiB/s", 1024, 256),
+    ]
+    let current = (queue.settings.downKiB, queue.settings.upKiB)
+    let isCustom = !presets.contains { $0.down == current.0 && $0.up == current.1 }
+    return HStack(spacing: 6) {
+      Label("帯域", systemImage: "speedometer")
+        .uiFont(.caption2)
+        .foregroundStyle(.secondary)
+      if isCustom {
+        Text("カスタム")
+          .uiFont(.caption2)
+          .foregroundStyle(SuimyakuTheme.stream)
+          .help("下り \(current.0 == 0 ? "無制限" : "\(current.0) KiB/s") · 上り \(current.1 == 0 ? "無制限" : "\(current.1) KiB/s")")
+      }
+      Spacer(minLength: 4)
+      ForEach(presets, id: \.title) { preset in
+        let active = current.0 == preset.down && current.1 == preset.up
+        Button {
+          applyBandwidthPreset(down: preset.down, up: preset.up)
+        } label: {
+          Text(preset.title)
+            .uiFont(.caption2, weight: active ? .semibold : .regular)
+            .foregroundStyle(active ? Color.white : Color.primary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(
+              active ? SuimyakuTheme.stream : Color.primary.opacity(0.06),
+              in: Capsule()
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .help(preset.down == 0 ? "上下とも無制限" : "下り \(preset.down) KiB/s・上り \(preset.up) KiB/s")
+      }
+    }
+    .padding(.horizontal, 12)
+    .padding(.vertical, 7)
+  }
+
+  private func applyBandwidthPreset(down: Int, up: Int) {
+    var updated = queue.settings
+    updated.downKiB = down
+    updated.upKiB = up
+    guard updated != queue.settings else { return }
+    do {
+      try queue.applySettings(updated)
+    } catch {
+      queue.notice = error.localizedDescription
+    }
   }
 
   private func bringMainWindow() {

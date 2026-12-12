@@ -29,6 +29,7 @@ struct QueuePreferencesView: View {
 
   @AppStorage("suimyaku.showMenuBar") private var showMenuBar = true
   @AppStorage(UIFontScale.storageKey) private var fontScale = 1.0
+  @AppStorage(AppCommandsState.suggestClipboardKey) private var suggestClipboardMagnet = false
   @State private var concurrency = 3
   @State private var down = "0"
   @State private var up = "0"
@@ -37,8 +38,17 @@ struct QueuePreferencesView: View {
   @State private var discovery = true
   @State private var proxyEnabled = false
   @State private var proxyPort = "1080"
+  @State private var proxyCheckState: ProxyCheckState = .idle
+  @State private var proxyCheckTask: Task<Void, Never>?
   @State private var saveError: String?
   @State private var peerEncryption: PeerEncryption = .enabled
+
+  private enum ProxyCheckState: Equatable {
+    case idle
+    case checking
+    case ok(UInt16)
+    case failed(String)
+  }
 
   private var validPort: Int? {
     if proxyEnabled { return queue.settings.basePort ?? 0 }
@@ -111,6 +121,11 @@ struct QueuePreferencesView: View {
     )
     .uiFont(.callout)
     .onAppear { syncFromQueue() }
+    .onDisappear { cancelProxyCheck() }
+    .onChange(of: proxyPort) { _, _ in cancelProxyCheck() }
+    .onChange(of: proxyEnabled) { _, _ in cancelProxyCheck() }
+    .onChange(of: queue.settings.downKiB) { _, value in down = String(value) }
+    .onChange(of: queue.settings.upKiB) { _, value in up = String(value) }
     .alert("設定を変更できません", isPresented: Binding(
       get: { saveError != nil }, set: { if !$0 { saveError = nil } }
     )) {
@@ -158,6 +173,11 @@ struct QueuePreferencesView: View {
 
       Section("動作・常駐") {
         NotificationPreference()
+        Toggle("クリップボードのMagnetリンクを提案", isOn: $suggestClipboardMagnet)
+        Text("メインウィンドウがアクティブになるとクリップボードのテキストを確認します。提案だけでは通信しません。")
+          .uiFont(.caption)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
         Toggle("メニューバーに常駐してライブ速度を表示", isOn: $showMenuBar)
         Text("ウィンドウを閉じてもメニューバーに残ります。アプリを終了（⌘Q）すると一緒に終了します。")
           .uiFont(.caption)
@@ -231,7 +251,41 @@ struct QueuePreferencesView: View {
           Toggle("転送にローカルプロキシを使う", isOn: $proxyEnabled)
           if proxyEnabled {
             TextField("127.0.0.1 のポート", text: $proxyPort)
-            Text("認証不要のSOCKS5サーバーが必要です。トラッカーの名前はプロキシ経由でCloudflareのDNS over HTTPSに問い合わせます。")
+            HStack(spacing: 8) {
+              Button {
+                if let checkedPort = validProxyPort {
+                  runProxyCheck(port: checkedPort)
+                }
+              } label: {
+                if proxyCheckState == .checking {
+                  HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("確認中…")
+                  }
+                } else {
+                  Label("接続テスト", systemImage: "bolt.shield")
+                }
+              }
+              .disabled(validProxyPort == nil || proxyCheckState == .checking)
+              Spacer()
+              if case .idle = proxyCheckState {
+                Text("プロキシ経由でDoH（1.1.1.1 / 1.0.0.1）疎通を確認")
+                  .uiFont(.caption)
+                  .foregroundStyle(.secondary)
+              }
+            }
+            if case .ok(let checkedPort) = proxyCheckState {
+              Label("127.0.0.1:\(checkedPort) 経由でDoH応答を確認しました。", systemImage: "checkmark.circle.fill")
+                .uiFont(.caption)
+                .foregroundStyle(.green)
+                .fixedSize(horizontal: false, vertical: true)
+            } else if case .failed(let message) = proxyCheckState {
+              Label(message, systemImage: "exclamationmark.triangle.fill")
+                .uiFont(.caption)
+                .foregroundStyle(.red)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            Text("認証不要のSOCKS5サーバーが必要です。トラッカーの名前はプロキシ経由でCloudflareのDNS over HTTPS（1.1.1.1 / 1.0.0.1）に問い合わせます。")
               .uiFont(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Text("HTTP(S)トラッカーと発信TCPのみ。UDP・DHT・PEX・着信は停止します。失敗時は直接接続に戻りません。匿名性は保証されません。")
               .uiFont(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -411,6 +465,29 @@ struct QueuePreferencesView: View {
     proxyPort = String(s.socks5Port)
     discovery = s.discovery
     peerEncryption = s.peerEncryption
+  }
+
+  private func runProxyCheck(port: UInt16) {
+    proxyCheckTask?.cancel()
+    proxyCheckState = .checking
+    proxyCheckTask = Task {
+      do {
+        try await TransferSession.checkProxy(port: port)
+        guard !Task.isCancelled else { return }
+        proxyCheckState = .ok(port)
+      } catch is CancellationError {
+        return
+      } catch {
+        guard !Task.isCancelled else { return }
+        proxyCheckState = .failed(error.localizedDescription)
+      }
+    }
+  }
+
+  private func cancelProxyCheck() {
+    proxyCheckTask?.cancel()
+    proxyCheckTask = nil
+    proxyCheckState = .idle
   }
 
 }

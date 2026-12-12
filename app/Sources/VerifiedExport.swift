@@ -291,6 +291,9 @@ enum VerifiedExport {
     receipt.temporary = try FileIdentity(fd: base)
     try OperationFailure.performing("export.save-receipt") { try receipt.save(receiptURL) }
     var untilSpaceCheck: Int64 = 0
+    var cloneCount = 0
+    var copyCount = 0
+    var observedQuarantine = Set<UInt16>()
     var ioUnits = 0.0
     var nextReport = ContinuousClock.now
     var reported = Set<ExportStage>()
@@ -315,7 +318,7 @@ enum VerifiedExport {
         guard child >= 0 else { throw OperationFailure("export.open-directory") }
         close(parent)
         parent = child
-        if created { try autoreleasepool { try quarantine(child) } }
+        if created { _ = try autoreleasepool { try quarantine(child) } }
       }
       let leaf = f.components.last!
       let reader: FileHandle?
@@ -377,10 +380,14 @@ enum VerifiedExport {
       }
       try check()
       report(.synchronizing)
-      try autoreleasepool { try quarantine(output) }
+      let flags = try autoreleasepool { try quarantine(output) }
+      observedQuarantine.insert(flags)
       if cloned {
+        cloneCount += 1
         try requireSpace(free(), bytes: 0, reserved: reserved)
         untilSpaceCheck = 0
+      } else {
+        copyCount += 1
       }
       try DurableFile.flush(output)
       try OperationFailure.performing("export.seek") { try writer.seek(toOffset: 0) }
@@ -410,6 +417,9 @@ enum VerifiedExport {
     }
     progress(.init(stage: .publishing, fraction: 0.99))
     receipt.final = final
+    receipt.cloneCount = cloneCount
+    receipt.copyCount = copyCount
+    receipt.quarantineFlags = observedQuarantine.sorted().map { String(format: "%04x", $0) }.joined(separator: " / ")
     try OperationFailure.performing("export.save-receipt") { try receipt.save(receiptURL) }
     try check()
     try requireSpace(free(), bytes: 0, reserved: reserved)
@@ -427,14 +437,14 @@ enum VerifiedExport {
     TransferError("保存先に同名の項目があります（\(step), errno \(EEXIST)）。別の名前または保存先を選択してください。")
   }
 
-  static func quarantine(_ fd: Int32) throws {
-    func present() -> Bool {
-      Quarantine.flags(fd: fd).map(Quarantine.protected) == true
+  @discardableResult
+  static func quarantine(_ fd: Int32) throws -> UInt16 {
+    if let flags = Quarantine.flags(fd: fd) {
+      guard flags & 0x0040 == 0 else {
+        throw TransferError("検疫属性が承認済みのため保存を中止しました。")
+      }
+      if Quarantine.protected(flags) { return flags }
     }
-    if let flags = Quarantine.flags(fd: fd), flags & 0x0040 != 0 {
-      throw TransferError("検疫属性が承認済みのため保存を中止しました。")
-    }
-    if present() { return }
     var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
     var original = stat()
     var target = stat()
@@ -455,6 +465,9 @@ enum VerifiedExport {
     try OperationFailure.performing("export.quarantine") {
       try url.setResourceValue(properties, forKey: .quarantinePropertiesKey)
     }
-    guard present() else { throw TransferError("保存先の検疫属性を確認できません。") }
+    guard let flags = Quarantine.flags(fd: fd), Quarantine.protected(flags) else {
+      throw TransferError("保存先の検疫属性を確認できません。")
+    }
+    return flags
   }
 }

@@ -68,6 +68,10 @@ func readRequest(reader *bufio.Reader) (request, error) {
 			req.TorrentBytes > maxTorrent || (req.Op == "rehash" && req.TorrentBytes == 0) {
 			return request{}, errProtocol
 		}
+	} else if req.Op == "checkProxy" {
+		if req.PlanBytes < 1 || req.PlanBytes > 256 || req.TorrentBytes != 0 {
+			return request{}, errProtocol
+		}
 	} else if req.PlanBytes != 0 || req.TorrentBytes != 0 {
 		return request{}, errProtocol
 	}

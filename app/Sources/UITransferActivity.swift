@@ -4,36 +4,92 @@ import SwiftUI
 struct SpeedGraph: View {
   let series: SpeedSeries
   @Environment(\.uiFontScale) private var fontScale
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
     if let last = series.samples.last {
+      let peakDown = series.samples.reduce(Int64(0)) { max($0, $1.down) }
       VStack(spacing: 8) {
-        HStack {
+        HStack(spacing: 8) {
           Label(UIFormat.rate(last.down), systemImage: "arrow.down")
             .foregroundStyle(SuimyakuTheme.stream)
+            .contentTransition(.numericText())
+          if peakDown > 0 {
+            Text("最大 \(UIFormat.rate(peakDown))")
+              .uiFont(.caption2, monospacedDigit: true)
+              .foregroundStyle(.tertiary)
+          }
           Spacer()
           Label(UIFormat.rate(last.up), systemImage: "arrow.up")
             .foregroundStyle(.indigo)
+            .contentTransition(.numericText())
         }
         .uiFont(.caption, monospacedDigit: true)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: last.id)
+
         if series.samples.count >= 2 {
-          Chart(series.samples) { sample in
-            LineMark(x: .value("時刻", sample.time), y: .value("下り", Double(sample.down)),
-              series: .value("方向", "下り"))
-              .foregroundStyle(SuimyakuTheme.stream)
+          Chart {
+            ForEach(series.samples) { sample in
+              AreaMark(
+                x: .value("時刻", sample.time),
+                yStart: .value("基準", 0.0),
+                yEnd: .value("下り", Double(sample.down)),
+                series: .value("方向", "下り面")
+              )
+              .interpolationMethod(.catmullRom)
+              .foregroundStyle(
+                LinearGradient(
+                  colors: [SuimyakuTheme.stream.opacity(0.28), SuimyakuTheme.stream.opacity(0.02)],
+                  startPoint: .top, endPoint: .bottom
+                )
+              )
+
+              LineMark(
+                x: .value("時刻", sample.time),
+                y: .value("下り", Double(sample.down)),
+                series: .value("方向", "下り")
+              )
+              .interpolationMethod(.catmullRom)
+              .foregroundStyle(
+                LinearGradient(
+                  colors: [SuimyakuTheme.stream, SuimyakuTheme.streamHighlight],
+                  startPoint: .leading, endPoint: .trailing
+                )
+              )
+              .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round))
               .accessibilityValue("下り \(UIFormat.rate(sample.down))")
-            LineMark(x: .value("時刻", sample.time), y: .value("上り", Double(sample.up)),
-              series: .value("方向", "上り"))
-              .foregroundStyle(.indigo)
-              .lineStyle(StrokeStyle(lineWidth: 2, dash: [4, 3]))
+
+              LineMark(
+                x: .value("時刻", sample.time),
+                y: .value("上り", Double(sample.up)),
+                series: .value("方向", "上り")
+              )
+              .interpolationMethod(.catmullRom)
+              .foregroundStyle(.indigo.opacity(0.85))
+              .lineStyle(StrokeStyle(lineWidth: 1.75, lineCap: .round, dash: [4, 3]))
               .accessibilityValue("上り \(UIFormat.rate(sample.up))")
+            }
+
+            PointMark(
+              x: .value("時刻", last.time),
+              y: .value("下り", Double(last.down))
+            )
+            .symbolSize(84)
+            .foregroundStyle(SuimyakuTheme.stream.opacity(0.24))
+
+            PointMark(
+              x: .value("時刻", last.time),
+              y: .value("下り", Double(last.down))
+            )
+            .symbolSize(26)
+            .foregroundStyle(SuimyakuTheme.streamHighlight)
           }
           .chartYScale(domain: series.rateDomain)
           .chartXScale(domain: last.time.addingTimeInterval(-60)...last.time)
           .chartXAxis(.hidden)
           .chartYAxis {
             AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) { tick in
-              AxisGridLine()
+              AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 3]))
               AxisValueLabel {
                 if let value = tick.as(Double.self), value >= 0, let n = Int64(exactly: value.rounded()) {
                   Text(UIFormat.rate(n)).uiFont(.caption2, monospacedDigit: true)
@@ -41,10 +97,58 @@ struct SpeedGraph: View {
               }
             }
           }
-          .frame(height: 94 * fontScale)
+          .frame(height: 98 * fontScale)
           .accessibilityLabel("直近60秒の転送速度")
         }
       }
+    }
+  }
+}
+
+/// Lightweight inline waveform for active rows without Swift Charts per-row layout overhead.
+struct MiniSparkline: View {
+  let samples: [SpeedSeries.Sample]
+
+  var body: some View {
+    let recent = Array(samples.suffix(28))
+    if recent.count >= 2 {
+      Canvas { context, size in
+        let peak = max(Double(recent.reduce(Int64(1024)) { max($0, $1.down) }), 1)
+        let step = size.width / CGFloat(recent.count - 1)
+        var line = Path()
+        var area = Path()
+        for (idx, sample) in recent.enumerated() {
+          let x = CGFloat(idx) * step
+          let ratio = min(max(Double(sample.down) / peak, 0), 1)
+          let y = size.height - max(1.5, CGFloat(ratio) * (size.height - 2))
+          if idx == 0 {
+            line.move(to: CGPoint(x: x, y: y))
+            area.move(to: CGPoint(x: x, y: size.height))
+            area.addLine(to: CGPoint(x: x, y: y))
+          } else {
+            line.addLine(to: CGPoint(x: x, y: y))
+            area.addLine(to: CGPoint(x: x, y: y))
+          }
+        }
+        area.addLine(to: CGPoint(x: size.width, y: size.height))
+        area.closeSubpath()
+
+        context.fill(
+          area,
+          with: .linearGradient(
+            Gradient(colors: [SuimyakuTheme.stream.opacity(0.28), SuimyakuTheme.stream.opacity(0.02)]),
+            startPoint: .zero,
+            endPoint: CGPoint(x: 0, y: size.height)
+          )
+        )
+        context.stroke(
+          line,
+          with: .color(SuimyakuTheme.stream),
+          style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
+        )
+      }
+      .frame(width: 48, height: 14)
+      .accessibilityHidden(true)
     }
   }
 }

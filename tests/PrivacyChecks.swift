@@ -202,4 +202,83 @@ extension TransferChecks {
     print("OK: Magnet folder, timeout, same-hash fallback and interrupted verification diagnostics")
     print("OK: legacy migration, protected Staging cleanup and private Magnet diagnostics after retry/restart")
   }
+
+  @MainActor static func checkClearCompletedAndProxyIPC() async throws {
+    // 1. Validate checkProxy rejects port 0 before spawning a worker and fails closed
+    // through the signed sandboxed worker on an unused local port.
+    do {
+      try await TransferSession.checkProxy(port: 0)
+      throw TransferError("checkProxy accepted port 0")
+    } catch let failure as TransferError where failure.message.contains("ポートが不正") {}
+
+    do {
+      try await TransferSession.checkProxy(port: 1)
+      throw TransferError("checkProxy succeeded against closed port 1")
+    } catch let failure as TransferError {
+      try require(failure.message.contains("127.0.0.1:1"), "unexpected checkProxy message: \(failure.message)")
+    }
+
+    // 2. Validate exportReceipt(_:), exportSummary persistence, and clearCompleted().
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("clear-completed-" + UUID().uuidString)
+    try fm.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? fm.removeItem(at: root) }
+    let journal = root.appendingPathComponent("journal")
+    let output = root.appendingPathComponent("output")
+    try fm.createDirectory(at: output, withIntermediateDirectories: false)
+
+    let dataA = Data("completed payload".utf8)
+    let rawA = Self.encoded("DoneItem", [("done.txt", dataA)])
+    let metaA = try TorrentMetadata(rawA)
+    let torrentA = root.appendingPathComponent("done.torrent")
+    try rawA.write(to: torrentA)
+
+    let dataB = Data("paused payload".utf8)
+    let rawB = Self.encoded("KeepItem", [("keep.txt", dataB)])
+    let torrentB = root.appendingPathComponent("keep.torrent")
+    try rawB.write(to: torrentB)
+
+    let queue = TransferQueue(root: journal)
+    queue.load()
+    var settings = QueueSettings()
+    settings.concurrency = 1
+    settings.discovery = false
+    try queue.applySettings(settings)
+
+    let idA = try await queue.importTorrent(torrentA)
+    let idB = try await queue.importTorrent(torrentB)
+    let stageA = try TransferSession.shared.appendingPathComponent(idA.uuidString.lowercased())
+    defer { try? fm.removeItem(at: stageA) }
+    let payloadA = stageA.appendingPathComponent("payload")
+    try fm.createDirectory(at: payloadA, withIntermediateDirectories: true)
+    let stagedFileA = payloadA.appendingPathComponent(metaA.files[0].storageName)
+    try dataA.write(to: stagedFileA)
+    try require(chmod(stagedFileA.path, 0o600) == 0, "staging mode")
+
+    try await queue.configure(idA, metadata: metaA, selection: [0], folder: output, up: 0, down: 0)
+    try await wait(queue, id: idA) { $0.phase == .complete && !queue.isRunning(idA) }
+
+    try require(queue.completedRemovableIDs.count == 1, "expected 1 removable completed job")
+    guard let summary = queue.job(idA)?.exportSummary else {
+      throw TransferError("completed job missing exportSummary")
+    }
+    guard let receipt = try await queue.exportReceipt(idA) else {
+      throw TransferError("exportReceipt returned nil for completed job")
+    }
+    try require(receipt.summary == summary && receipt.digests.count == 1, "receipt summary mismatch")
+
+    try await queue.clearCompleted([idB])
+    try require(queue.job(idA) != nil && queue.job(idB) != nil, "removed an unconfirmed or unfinished job")
+    try await queue.clearCompleted(queue.completedRemovableIDs)
+    try require(queue.completedRemovableIDs.count == 0, "clearCompleted left removable jobs")
+    try require(queue.job(idA) == nil && queue.job(idB) != nil, "clearCompleted removed wrong job")
+    try require(queue.history.contains { $0.id == idA }, "clearCompleted erased download history")
+    let savedFile = output.appendingPathComponent("DoneItem/done.txt")
+    try require(try Data(contentsOf: savedFile) == dataA, "clearCompleted touched saved output")
+    try require(
+      !fm.fileExists(atPath: ExportReceipt.location(journal, idA).path),
+      "clearCompleted left orphaned export receipt"
+    )
+    print("OK: checkProxy worker IPC fail-closed, exportReceipt provenance, and clearCompleted")
+  }
 }

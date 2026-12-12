@@ -119,9 +119,10 @@ extension TransferChecks {
     } catch is CancellationError {}
     try require(!fm.fileExists(atPath: destination.appendingPathComponent("cancel-copy.bin").path),
       "cancelled copy published")
+    let copyID = UUID()
     let copyProgress = OSAllocatedUnfairLock(initialState: Set<ExportStage>())
     try VerifiedExport.run(metadata: metadata, selected: [0], staging: staging, privateRoot: folder,
-      destination: destination, outputName: "copy.bin") { update in
+      destination: destination, id: copyID, outputName: "copy.bin") { update in
       copyProgress.withLock { _ = $0.insert(update.stage) }
     }
     let copy = destination.appendingPathComponent("copy.bin")
@@ -129,8 +130,16 @@ extension TransferChecks {
       && Data(contentsOf: copy) == bytes
       && getxattr(copy.path, "org.suimyaku.test", nil, 0, 0, 0) < 0 && errno == ENOATTR,
       "unexpected attribute propagated")
+    guard let copyReceipt = try ExportReceipt.read(ExportReceipt.location(folder, copyID)) else {
+      throw TransferError("missing fallback copy receipt")
+    }
+    try require(
+      copyReceipt.cloneCount == 0 && copyReceipt.copyCount == 1
+        && copyReceipt.summary?.method == .copied && copyReceipt.quarantineFlags != nil,
+      "copy export provenance not recorded")
     try require(removexattr(original.path, "org.suimyaku.test", 0) == 0, "remove fixture xattr")
     try fm.removeItem(at: copy)
+    try? fm.removeItem(at: ExportReceipt.location(folder, copyID))
     let alternate = "renamed.bin"
     let aliasID = UUID()
     let progress = OSAllocatedUnfairLock(initialState: [ExportProgress]())
@@ -147,6 +156,10 @@ extension TransferChecks {
       throw TransferError("missing alternate-name receipt")
     }
     try require(alias.outputName == alternate, "alternate name not recorded")
+    try require(
+      alias.cloneCount == 1 && alias.copyCount == 0
+        && alias.summary?.method == .cloned && alias.quarantineFlags != nil,
+      "clone export provenance not recorded")
     let wrongFolder = folder.appendingPathComponent("other-volume-or-directory")
     try fm.createDirectory(at: wrongFolder, withIntermediateDirectories: false)
     let expected = try DestinationVolume.identity(destination)
@@ -243,5 +256,91 @@ extension TransferChecks {
     try require(
       values.first == 0 && values.last == 1 && values == values.sorted() && values.count > 2,
       "saved-file rehash progress is not monotonic")
+
+    try checkChecksumVerification(destination: destination)
+  }
+
+  static func checkChecksumVerification(destination: URL) throws {
+    let digestA = String(repeating: "a1", count: 32)
+    let digestB = String(repeating: "b2", count: 32)
+    let otherDigest = String(repeating: "c3", count: 32)
+    let destID = try DestinationVolume.identity(destination)
+    let meta = try TorrentMetadata(encoded("Release", [
+      ("ubuntu-24.04.iso", Data(repeating: 1, count: 16)),
+      ("readme.txt", Data(repeating: 2, count: 8)),
+    ]))
+    let fileA = meta.files[0]
+    let fileB = meta.files[1]
+    let receipt = ExportReceipt(
+      token: UUID(), hash: meta.hash, selected: [fileA.id, fileB.id],
+      destination: destID, outputName: "Release", temporary: destID, final: destID,
+      digests: [fileA.id: digestA, fileB.id: digestB],
+      cloneCount: 1, copyCount: 1, quarantineFlags: "0083"
+    )
+    let matchA = ChecksumMatch(fileID: fileA.id, path: fileA.path, digest: digestA)
+    let matchB = ChecksumMatch(fileID: fileB.id, path: fileB.path, digest: digestB)
+
+    try require(receipt.summary == ExportSummary(method: .mixed, quarantineFlags: "0083"), "mixed summary")
+    try require(
+      ChecksumVerification.verify(input: "   \n ", receipt: receipt, files: meta.files) == .invalid,
+      "empty checksum")
+    try require(
+      ChecksumVerification.verify(input: "not-a-valid-hash", receipt: receipt, files: meta.files) == .invalid,
+      "invalid checksum")
+    try require(
+      ChecksumVerification.verify(input: digestA, receipt: receipt, files: meta.files) == .matched([matchA]),
+      "raw lowercase checksum")
+    try require(
+      ChecksumVerification.verify(input: "  \(digestB.uppercased())\n", receipt: receipt, files: meta.files)
+        == .matched([matchB]),
+      "raw uppercase checksum")
+
+    let gnuMulti = """
+      \(otherDigest)  unrelated.tar.gz
+      \(digestA)  ubuntu-24.04.iso
+      \(digestB) *./readme.txt
+      """
+    try require(
+      ChecksumVerification.verify(input: gnuMulti, receipt: receipt, files: meta.files)
+        == .matched([matchA, matchB]),
+      "GNU multi-line SHA256SUMS"
+    )
+
+    let bsd = "SHA256 (ubuntu-24.04.iso) = \(digestA.uppercased())"
+    try require(
+      ChecksumVerification.verify(input: bsd, receipt: receipt, files: meta.files) == .matched([matchA]),
+      "BSD SHA256 line")
+
+    let mismatch = "\(otherDigest)  ubuntu-24.04.iso"
+    try require(
+      ChecksumVerification.verify(input: mismatch, receipt: receipt, files: meta.files)
+        == .mismatch(path: fileA.path, expected: otherDigest, actual: digestA),
+      "filename match with wrong digest must report mismatch"
+    )
+    try require(
+      ChecksumVerification.verify(input: otherDigest, receipt: receipt, files: meta.files) == .noMatch,
+      "unrelated 64-hex must report noMatch"
+    )
+    for input in ["\(digestB)  ubuntu-24.04.iso", "\(digestB)  readme.txt\n\(digestB)  ubuntu-24.04.iso"] {
+      try require(ChecksumVerification.verify(input: input, receipt: receipt, files: meta.files)
+        == .mismatch(path: fileA.path, expected: digestB, actual: digestA),
+        "a matching digest for another file hid a mismatch")
+    }
+    try require(ChecksumVerification.verify(input: "\(digestA)  other/ubuntu-24.04.iso",
+      receipt: receipt, files: meta.files) == .noMatch, "wrong path accepted")
+    try require(ChecksumVerification.verify(input: "\(bsd)\ninvalid  readme.txt",
+      receipt: receipt, files: meta.files) == .invalid, "malformed line ignored")
+    let nested = ["a", "b"].enumerated().map { id, folder in
+      TorrentFile(id: id, components: ["Release", folder, "same.txt"], offset: 0, length: 1, padding: false)
+    }
+    try require(ChecksumVerification.verify(input: "\(digestA)  same.txt",
+      receipt: receipt, files: nested) == .ambiguous("same.txt"), "ambiguous basename accepted")
+    try require(ChecksumVerification.verify(input: "\(digestB)  a/same.txt",
+      receipt: receipt, files: nested) == .mismatch(path: nested[0].path, expected: digestB, actual: digestA),
+      "relative path ignored")
+    try require(ChecksumVerification.verify(input: "\(digestB) *./New/b/same.txt",
+      receipt: receipt, files: nested, outputName: "New")
+      == .matched([ChecksumMatch(fileID: 1, path: nested[1].path, digest: digestB)]), "renamed root")
+    print("OK: export provenance metadata and saved-file SHA-256 verification (raw/GNU/BSD)")
   }
 }

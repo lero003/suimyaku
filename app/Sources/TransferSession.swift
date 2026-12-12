@@ -150,6 +150,44 @@ enum TransferSession {
       }
     }
   }
+
+  /// Verifies local SOCKS5 + DoH reachability through the sandboxed worker without opening sockets in the main app.
+  static func checkProxy(port: UInt16) async throws {
+    guard port > 0 else { throw TransferError("SOCKS5のポートが不正です。") }
+    struct Command: Encodable {
+      let version = 1
+      let op, jobID: String
+      let planBytes: Int
+    }
+    struct Payload: Encodable {
+      let socks5Port: UInt16
+    }
+    struct Reply: Decodable, Sendable {
+      let version: Int
+      let jobID, result: String
+    }
+    let endpoint = try ipc
+    try FileManager.default.createDirectory(at: endpoint, withIntermediateDirectories: true,
+      attributes: [.posixPermissions: 0o700])
+    let key = UUID().uuidString.lowercased()
+    let encoded = try JSONEncoder().encode(Payload(socks5Port: port))
+    try await WorkerProbe.withWorker(shared: endpoint) { socket, _ in
+      try StorageBroker.connectEmpty(socket)
+      let command = Command(op: "checkProxy", jobID: key, planBytes: encoded.count)
+      let (reply, _): (Reply, Data) = try await socket.exchange(command, sending: [encoded]) { r in
+        guard r.version == 1, r.jobID == key else { throw ProbeError.reply }
+        return 0
+      }
+      switch reply.result {
+      case "proxyOK":
+        return
+      case "proxyFailed":
+        throw TransferError("127.0.0.1:\(port) 経由でDoHサーバー（1.1.1.1 / 1.0.0.1:443）に接続できません。プロキシの起動状態とポートを確認してください。")
+      default:
+        throw ProbeError.reply
+      }
+    }
+  }
 }
 
 struct MagnetInput {

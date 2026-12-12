@@ -7,22 +7,42 @@ struct TransfersView: View {
   @Bindable var commands: AppCommandsState
 
   @Environment(\.openWindow) private var openWindow
+  @Environment(\.openSettings) private var openSettings
   @Environment(\.controlActiveState) private var windowState
   @Environment(\.uiFontScale) private var fontScale
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @AppStorage(AppCommandsState.suggestClipboardKey) private var suggestClipboardMagnet = false
   @State private var filter: TransferFilter = .all
   @State private var searchText = ""
   @FocusState private var searchFocused: Bool
   @State private var setup: TransferJob?
   @State private var bandwidth: TransferJob?
   @State private var deletionTarget: TransferJob?
+  @State private var confirmingClearCompleted = false
+  @State private var clearCandidates = Set<UUID>()
   @State private var comparingHash = ""
+  @State private var comparingChecksum = ""
   @State private var stagingBytes: Int64 = 0
   @State private var detailMetadata: TorrentMetadata?
   @State private var detailFiles: [TorrentFile] = []
+  @State private var detailReceipt: ExportReceipt?
   @State private var metadataError: String?
   @State private var dropTargeted = false
   @State private var mainViewVisible = false
   @State private var pendingMagnetSetup: UUID?
+  @State private var clipboardMagnet: ClipboardMagnet?
+  @State private var dismissedClipboardHash: String?
+
+  private struct ClipboardMagnet: Equatable {
+    let hash: String
+    let name: String
+    let raw: String
+  }
+
+  private struct InspectorLoadKey: Equatable {
+    let id: UUID?
+    let published: Bool
+  }
 
   private var selectedJob: TransferJob? {
     queue.job(commands.selectedJobID)
@@ -112,6 +132,10 @@ struct TransfersView: View {
         filterBar
         Divider()
       }
+      if let candidate = clipboardMagnet, !commands.showMagnetSheet {
+        clipboardMagnetBanner(candidate)
+        Divider()
+      }
 
       contentArea
 
@@ -129,9 +153,25 @@ struct TransfersView: View {
       }
     }
     .toolbar { toolbarContent }
-    .onAppear { mainViewVisible = true }
+    .onAppear {
+      mainViewVisible = true
+      if windowState == .key { refreshClipboardMagnet() }
+    }
+    .onChange(of: windowState) { _, state in
+      if mainViewVisible && state == .key { refreshClipboardMagnet() }
+    }
+    .onChange(of: suggestClipboardMagnet) {
+      if !suggestClipboardMagnet { clipboardMagnet = nil }
+      else if mainViewVisible && windowState == .key { refreshClipboardMagnet() }
+    }
+    .onChange(of: queue.jobs.map(\.hash)) { _, hashes in
+      if let candidate = clipboardMagnet, hashes.contains(candidate.hash) {
+        clipboardMagnet = nil
+      }
+    }
     .onDisappear {
       mainViewVisible = false
+      clipboardMagnet = nil
       pendingMagnetSetup = nil
       commands.selectedJobID = nil
       deletionTarget = nil
@@ -146,38 +186,63 @@ struct TransfersView: View {
           job: selectedJob,
           metadata: detailMetadata,
           files: detailFiles,
+          receipt: detailReceipt?.hash == selectedJob?.hash ? detailReceipt : nil,
           metadataError: metadataError,
           tab: $commands.inspectorTab,
           comparingHash: $comparingHash,
+          comparingChecksum: $comparingChecksum,
           onConfigure: configure,
           onOpenBandwidth: { bandwidth = $0 }
         )
       }
-      .task(id: inspectorJobID) { await loadInspectorMetadata() }
+      .task(id: inspectorLoadKey) { await loadInspectorMetadata() }
   }
 
-  private var inspectorJobID: UUID? {
-    commands.showInspector && selectedJob?.magnet == nil ? commands.selectedJobID : nil
+  private var inspectorLoadKey: InspectorLoadKey {
+    guard commands.showInspector, let job = selectedJob, job.magnet == nil else {
+      return InspectorLoadKey(id: nil, published: false)
+    }
+    return InspectorLoadKey(id: job.id, published: job.published)
   }
 
   private func loadInspectorMetadata() async {
-    detailMetadata = nil
-    detailFiles = []
-    metadataError = nil
-    comparingHash = ""
-    guard commands.showInspector, let id = commands.selectedJobID, queue.job(id)?.magnet == nil
-    else { return }
-    do {
-      let parsed = try await queue.metadata(id)
-      guard !Task.isCancelled else { return }
-      if parsed.hash == selectedJob?.hash {
-        detailMetadata = parsed
-        detailFiles = parsed.files.filter { !$0.padding }
-      } else {
-        metadataError = "保存されたメタデータのInfoHashが一致しません。"
+    guard commands.showInspector, let id = commands.selectedJobID, let job = queue.job(id), job.magnet == nil else {
+      detailMetadata = nil
+      detailFiles = []
+      detailReceipt = nil
+      metadataError = nil
+      comparingHash = ""
+      comparingChecksum = ""
+      return
+    }
+    let switchingJob = detailMetadata?.hash != job.hash
+    if switchingJob {
+      detailMetadata = nil
+      detailFiles = []
+      detailReceipt = nil
+      metadataError = nil
+      comparingHash = ""
+      comparingChecksum = ""
+      do {
+        let parsed = try await queue.metadata(id)
+        guard !Task.isCancelled else { return }
+        if parsed.hash == selectedJob?.hash {
+          detailMetadata = parsed
+          detailFiles = parsed.files.filter { !$0.padding }
+        } else {
+          metadataError = "保存されたメタデータのInfoHashが一致しません。"
+        }
+      } catch {
+        if !Task.isCancelled { metadataError = error.localizedDescription }
       }
-    } catch {
-      if !Task.isCancelled { metadataError = error.localizedDescription }
+    }
+    if job.published {
+      let loaded = try? await queue.exportReceipt(id)
+      if !Task.isCancelled, selectedJob?.id == id {
+        detailReceipt = loaded
+      }
+    } else {
+      detailReceipt = nil
     }
   }
 
@@ -239,10 +304,17 @@ struct TransfersView: View {
         }
       } message: { job in
         if job.published && queue.history.contains(where: { $0.id == job.id }) {
-          Text("「\(job.title)」を一覧から削除します。保存先のファイルとダウンロード履歴は残ります。")
+          Text("「\(job.title)」を一覧から削除します。対象のSHA-256記録と診断履歴も削除します。保存先のファイルとダウンロード履歴は残ります。")
         } else {
           Text("「\(job.title)」を削除します。書き出したファイルは保存先に残ります。")
         }
+      }
+      .confirmationDialog("完了済みを整理", isPresented: $confirmingClearCompleted) {
+        Button("一覧から\(clearCandidates.count)件を外す", role: .destructive) {
+          clearCompletedJobs()
+        }
+      } message: {
+        Text("完了してStagingの整理が終わった \(clearCandidates.count) 件を一覧から外します。対象のSHA-256記録と診断履歴も削除します。保存先のファイルとダウンロード履歴は残ります。")
       }
       .alert(
         "Suimyaku",
@@ -283,6 +355,7 @@ struct TransfersView: View {
               if count > 0 || item == .all {
                 Text("\(count)")
                   .uiFont(.caption2, monospacedDigit: true)
+                  .contentTransition(.numericText())
                   .foregroundStyle(active ? Color.white.opacity(0.85) : Color.secondary)
               }
             }
@@ -299,8 +372,23 @@ struct TransfersView: View {
           .accessibilityAddTraits(active ? .isSelected : [])
         }
       }
+      .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: filter)
 
       Spacer(minLength: 12)
+
+      if queue.completedRemovableIDs.count > 0 {
+        Button {
+          clearCandidates = queue.completedRemovableIDs
+          confirmingClearCompleted = true
+        } label: {
+          Label("完了済みを整理", systemImage: "archivebox")
+            .uiFont(.caption)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .disabled(queue.cleaningStaging || queue.needsMigration)
+        .help("完了・Staging整理済みの \(queue.completedRemovableIDs.count) 件を一覧から外します（保存済みファイルと履歴は残ります）")
+      }
 
       HStack(spacing: 6) {
         Image(systemName: "magnifyingglass")
@@ -333,7 +421,45 @@ struct TransfersView: View {
     }
     .padding(.horizontal, 14)
     .padding(.vertical, 8)
-    .background(Color(nsColor: .windowBackgroundColor))
+    .background(.bar)
+  }
+
+  private func clipboardMagnetBanner(_ candidate: ClipboardMagnet) -> some View {
+    HStack(spacing: 10) {
+      Image(systemName: "link.badge.plus")
+        .foregroundStyle(SuimyakuTheme.stream)
+      VStack(alignment: .leading, spacing: 1) {
+        Text("クリップボードのMagnetリンクを検出")
+          .uiFont(.caption, weight: .semibold)
+        Text(candidate.name)
+          .uiFont(.caption)
+          .foregroundStyle(.secondary)
+          .lineLimit(1)
+          .truncationMode(.middle)
+      }
+      Spacer(minLength: 8)
+      Button("追加…") {
+        dismissedClipboardHash = candidate.hash
+        clipboardMagnet = nil
+        commands.openMagnetSheet(prefill: candidate.raw)
+      }
+      .buttonStyle(.borderedProminent)
+      .tint(SuimyakuTheme.stream)
+      .controlSize(.small)
+      Button {
+        dismissedClipboardHash = candidate.hash
+        clipboardMagnet = nil
+      } label: {
+        Image(systemName: "xmark")
+          .uiFont(.caption)
+          .foregroundStyle(.secondary)
+      }
+      .buttonStyle(.borderless)
+      .accessibilityLabel("提案を閉じる")
+    }
+    .padding(.horizontal, 14)
+    .padding(.vertical, 8)
+    .background(SuimyakuTheme.stream.opacity(0.08))
   }
 
   @ViewBuilder
@@ -358,6 +484,7 @@ struct TransfersView: View {
           TransferRowView(
             job: row,
             metrics: queue.metrics[row.id],
+            speedSeries: queue.speeds[row.id],
             isRunning: queue.isRunning(row.id),
             isSelected: commands.selectedJobID == row.id,
             onPrimaryAction: { toggleRunState(row) },
@@ -531,9 +658,14 @@ struct TransfersView: View {
             Spacer()
             Text(UIFormat.percent(progress))
               .uiFont(.caption, monospacedDigit: true)
+              .contentTransition(.numericText())
               .foregroundStyle(.secondary)
           }
-          SlimProgressBar(progress: progress, color: SuimyakuTheme.verify)
+          SlimProgressBar(
+            progress: progress,
+            color: SuimyakuTheme.verify,
+            gradient: SuimyakuTheme.gradient(for: row.phase)
+          )
         }
         if row.canPause {
           Button("中止") { queue.pause(row.id) }
@@ -560,20 +692,42 @@ struct TransfersView: View {
 
   private var statusBar: some View {
     HStack(spacing: 12) {
-      HStack(spacing: 10) {
+      HStack(spacing: 8) {
         Label("Sandbox隔離 · UPnPオフ", systemImage: "shield.lefthalf.filled")
           .foregroundStyle(SuimyakuTheme.stream)
+          .help("通信ワーカーには担当ジョブで許可した受信ファイルだけを渡します。UPnP・LPD・Webseedは無効です。")
         Text("·").foregroundStyle(.tertiary)
-        Label(queue.settings.socks5Enabled ? "SOCKS5（実験）" : "通常接続（IP公開）", systemImage: "network")
-          .foregroundStyle(.secondary)
+        Button {
+          openSettings()
+        } label: {
+          HStack(spacing: 4) {
+            Image(systemName: queue.settings.socks5Enabled ? "lock.shield" : "network")
+            Text(queue.settings.socks5Enabled ? "SOCKS5（実験）" : "通常接続（IP公開）")
+          }
+          .foregroundStyle(queue.settings.socks5Enabled ? SuimyakuTheme.stream : .secondary)
+          .padding(.horizontal, 7)
+          .padding(.vertical, 2)
+          .background(
+            queue.settings.socks5Enabled
+              ? SuimyakuTheme.stream.opacity(0.11)
+              : Color.primary.opacity(0.05),
+            in: Capsule()
+          )
+        }
+        .buttonStyle(.plain)
+        .help(
+          queue.settings.socks5Enabled
+            ? "SOCKS5経由の発信TCPのみ。プロキシ障害時は直接接続しません。匿名性は保証されません。（クリックして設定を開く）"
+            : "通常接続のため接続先には自分のIPアドレスが公開されます。（クリックして設定を開く）"
+        )
       }
-      .help(queue.settings.socks5Enabled ? "SOCKS5経由の発信TCPのみ。プロキシ障害時は直接接続しません。匿名性は保証されません。" : "通信ワーカーには担当ジョブで許可した受信ファイルだけを渡します。UPnP・LPD・Webseedは無効です。通常接続のため接続先には自分のIPアドレスが公開されます。")
 
       Spacer()
 
       Label("稼働 \(queue.activeWorkerCount) / \(queue.settings.slots) 枠", systemImage: "bolt.horizontal.circle")
         .foregroundStyle(queue.activeWorkerCount > 0 ? SuimyakuTheme.stream : .secondary)
         .monospacedDigit()
+        .contentTransition(.numericText())
       Text("·").foregroundStyle(.tertiary)
 
       if queue.hasWorkers {
@@ -584,6 +738,7 @@ struct TransfersView: View {
             .foregroundStyle(.secondary)
         }
         .monospacedDigit()
+        .contentTransition(.numericText())
         Text("·").foregroundStyle(.tertiary)
       }
 
@@ -592,7 +747,7 @@ struct TransfersView: View {
     .uiFont(.caption)
     .padding(.horizontal, 14)
     .padding(.vertical, 7)
-    .background(Color(nsColor: .windowBackgroundColor))
+    .background(.bar)
   }
 
   private var canReorder: Bool {
@@ -601,25 +756,40 @@ struct TransfersView: View {
 
   private var dropOverlay: some View {
     ZStack {
-      Color(nsColor: .windowBackgroundColor).opacity(0.82)
+      Rectangle()
+        .fill(.ultraThinMaterial)
       RoundedRectangle(cornerRadius: 14, style: .continuous)
         .strokeBorder(
           SuimyakuTheme.stream,
           style: StrokeStyle(lineWidth: 2.5, dash: [8, 6])
         )
         .padding(16)
-      VStack(spacing: 10) {
-        Image(systemName: "arrow.down.doc.fill")
-          .font(.system(size: 38))
-          .foregroundStyle(SuimyakuTheme.stream)
-        Text("ここにドロップしてTorrentを追加")
-          .uiFont(.title3)
-        Text("メタデータを検証してからファイル選択画面を開きます")
-          .uiFont(.caption)
-          .foregroundStyle(.secondary)
-      }
+      dropOverlayCard
     }
     .allowsHitTesting(false)
+  }
+
+  @ViewBuilder
+  private var dropOverlayCard: some View {
+    let content = VStack(spacing: 10) {
+      Image(systemName: "arrow.down.doc.fill")
+        .font(.system(size: 38))
+        .foregroundStyle(SuimyakuTheme.stream)
+        .symbolEffect(.bounce, value: reduceMotion ? false : dropTargeted)
+      Text("ここにドロップしてTorrentを追加")
+        .uiFont(.title3)
+      Text("メタデータを検証してからファイル選択画面を開きます")
+        .uiFont(.caption)
+        .foregroundStyle(.secondary)
+    }
+    .padding(.horizontal, 28)
+    .padding(.vertical, 22)
+
+    if #available(macOS 26, *) {
+      content.glassEffect(.regular, in: .rect(cornerRadius: 18))
+    } else {
+      content.background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
   }
 
   @ToolbarContentBuilder
@@ -828,5 +998,37 @@ struct TransfersView: View {
         queue.notice = error.localizedDescription
       }
     }
+  }
+
+  private func clearCompletedJobs() {
+    Task { [clearCandidates] in
+      do {
+        try await queue.clearCompleted(clearCandidates)
+        if let id = commands.selectedJobID, queue.job(id) == nil {
+          commands.selectedJobID = nil
+        }
+      } catch {
+        queue.notice = error.localizedDescription
+      }
+    }
+  }
+
+  private func refreshClipboardMagnet() {
+    guard suggestClipboardMagnet,
+      NSPasteboard.general.availableType(from: [
+        .init("org.nspasteboard.ConcealedType"), .init("org.nspasteboard.TransientType")
+      ]) == nil,
+      let raw = commands.clipboardMagnet(), let parsed = try? MagnetInput(raw)
+    else {
+      clipboardMagnet = nil
+      return
+    }
+    guard parsed.hash != dismissedClipboardHash,
+      !queue.jobs.contains(where: { $0.hash == parsed.hash })
+    else {
+      clipboardMagnet = nil
+      return
+    }
+    clipboardMagnet = ClipboardMagnet(hash: parsed.hash, name: parsed.name, raw: raw)
   }
 }

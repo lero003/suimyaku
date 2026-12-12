@@ -23,12 +23,21 @@ import (
 type socksNetwork struct {
 	transferNetwork
 	tunnel proxy.ContextDialer
-	doh    *http.Client
+	doh    []*http.Client
 }
 
-func newSocksNetwork(policy transferNetwork, endpoint netip.AddrPort, resolver netip.Addr) (*socksNetwork, error) {
-	if !endpoint.Addr().IsLoopback() || endpoint.Addr().Zone() != "" || endpoint.Port() == 0 || !policy.allowed(resolver) {
+func defaultDoHResolvers() []netip.Addr {
+	return []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("1.0.0.1")}
+}
+
+func newSocksNetwork(policy transferNetwork, endpoint netip.AddrPort, resolvers ...netip.Addr) (*socksNetwork, error) {
+	if !endpoint.Addr().IsLoopback() || endpoint.Addr().Zone() != "" || endpoint.Port() == 0 || len(resolvers) == 0 {
 		return nil, deniedAddress
+	}
+	for _, resolver := range resolvers {
+		if !policy.allowed(resolver) {
+			return nil, deniedAddress
+		}
 	}
 	d, err := proxy.SOCKS5("tcp", endpoint.String(), nil, &net.Dialer{Timeout: 3 * time.Second})
 	if err != nil {
@@ -38,19 +47,44 @@ func newSocksNetwork(policy transferNetwork, endpoint netip.AddrPort, resolver n
 	if !ok {
 		return nil, deniedAddress
 	}
-	dns := netip.AddrPortFrom(resolver.Unmap(), 443)
-	transport := &http.Transport{
-		Proxy: nil, DisableKeepAlives: true, DisableCompression: true,
-		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			if address != "cloudflare-dns.com:443" || !policy.allowed(dns.Addr()) {
-				return nil, deniedAddress
-			}
-			return tunnel.DialContext(ctx, "tcp", dns.String())
-		},
-		MaxResponseHeaderBytes: 16384,
+	clients := make([]*http.Client, 0, len(resolvers))
+	for _, resolver := range resolvers {
+		dns := netip.AddrPortFrom(resolver.Unmap(), 443)
+		transport := &http.Transport{
+			Proxy: nil, DisableKeepAlives: true, DisableCompression: true,
+			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+				if address != "cloudflare-dns.com:443" || !policy.allowed(dns.Addr()) {
+					return nil, deniedAddress
+				}
+				return tunnel.DialContext(ctx, "tcp", dns.String())
+			},
+			MaxResponseHeaderBytes: 16384,
+		}
+		clients = append(clients, &http.Client{
+			Transport:     transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return deniedAddress },
+		})
 	}
-	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return deniedAddress }}
-	return &socksNetwork{policy, tunnel, client}, nil
+	return &socksNetwork{policy, tunnel, clients}, nil
+}
+
+// Verify both local SOCKS5 reachability and TLS-verified DoH resolution over the proxy.
+func (p *socksNetwork) probe(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	ips, err := p.lookup(ctx, "cloudflare-dns.com", dnsmessage.TypeA)
+	if err != nil {
+		return err
+	}
+	if len(ips) == 0 {
+		return unavailableDNS
+	}
+	for _, ip := range ips {
+		if !p.allowed(ip) {
+			return deniedAddress
+		}
+	}
+	return nil
 }
 
 func (*socksNetwork) proxyOnly() bool                               { return true }
@@ -270,6 +304,32 @@ func (p *socksNetwork) question(ctx context.Context, host string, kind dnsmessag
 	if err != nil {
 		return nil, deniedAddress
 	}
+	var last error = unavailableDNS
+	for i, client := range p.doh {
+		attemptCtx := ctx
+		var cancel context.CancelFunc
+		if i+1 < len(p.doh) {
+			attemptCtx, cancel = context.WithTimeout(ctx, 2500*time.Millisecond)
+		}
+		msg, err := askDoH(attemptCtx, client, q, req.ID, data)
+		if cancel != nil {
+			cancel()
+		}
+		if err == nil {
+			return msg, nil
+		}
+		if errors.Is(err, deniedAddress) {
+			return nil, deniedAddress
+		}
+		last = err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	return nil, last
+}
+
+func askDoH(ctx context.Context, client *http.Client, q dnsmessage.Question, id uint16, data []byte) (*dnsmessage.Message, error) {
 	const mimeType = "application/dns-message"
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://cloudflare-dns.com/dns-query", bytes.NewReader(data))
 	if err != nil {
@@ -277,7 +337,7 @@ func (p *socksNetwork) question(ctx context.Context, host string, kind dnsmessag
 	}
 	request.Header.Set("Content-Type", mimeType)
 	request.Header.Set("Accept", mimeType)
-	response, err := p.doh.Do(request)
+	response, err := client.Do(request)
 	if err != nil {
 		return nil, err
 	}
@@ -294,7 +354,7 @@ func (p *socksNetwork) question(ctx context.Context, host string, kind dnsmessag
 		return nil, err
 	}
 	var msg dnsmessage.Message
-	if len(buf) > 65535 || msg.Unpack(buf) != nil || !msg.Response || msg.Truncated || msg.ID != req.ID || msg.OpCode != 0 || len(msg.Questions) != 1 || len(msg.Answers) > 64 {
+	if len(buf) > 65535 || msg.Unpack(buf) != nil || !msg.Response || msg.Truncated || msg.ID != id || msg.OpCode != 0 || len(msg.Questions) != 1 || len(msg.Answers) > 64 {
 		return nil, deniedAddress
 	}
 	reply := msg.Questions[0]

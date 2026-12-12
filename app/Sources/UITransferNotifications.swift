@@ -27,6 +27,9 @@ final class TransferNotifications: NSObject, UNUserNotificationCenterDelegate {
 
   private func post(_ id: UUID, _ event: TransferEvent) {
     guard UserDefaults.standard.bool(forKey: Self.preference) else { return }
+    if event == .saved, !NSApp.isActive, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+      NSApp.requestUserAttention(.informationalRequest)
+    }
     let content = UNMutableNotificationContent()
     content.title = "Suimyaku"
     content.categoryIdentifier = "transfer"

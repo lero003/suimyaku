@@ -29,15 +29,16 @@ import (
 // A loopback SOCKS server with a synthetic resolver. It can only forward
 // to the exact sockets created by checkSwarm.
 type testRelay struct {
-	bootstrap  atomic.Int32
-	listener   net.Listener
-	resolver   *httptest.Server
-	workers    sync.WaitGroup
-	mode       atomic.Int32
-	mu         sync.Mutex
-	routes     map[string]int
-	dnsQueries int
-	unexpected int
+	bootstrap         atomic.Int32
+	fallbackBootstrap atomic.Int32
+	listener          net.Listener
+	resolver          *httptest.Server
+	workers           sync.WaitGroup
+	mode              atomic.Int32
+	mu                sync.Mutex
+	routes            map[string]int
+	dnsQueries        int
+	unexpected        int
 }
 
 const (
@@ -51,6 +52,7 @@ const (
 	stallAAAA
 	cnameDNS
 	cnameCycle
+	failPrimaryDoH
 )
 
 func newTestRelay(t *testing.T) *testRelay {
@@ -85,7 +87,9 @@ func (r *testRelay) network(t *testing.T) *socksNetwork {
 func (r *testRelay) trustFixture(p *socksNetwork) {
 	roots := x509.NewCertPool()
 	roots.AddCert(r.resolver.Certificate())
-	p.doh.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: roots, ServerName: "example.com"}
+	for _, client := range p.doh {
+		client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: roots, ServerName: "example.com"}
+	}
 }
 
 func (r *testRelay) resolve(w http.ResponseWriter, req *http.Request) {
@@ -108,7 +112,7 @@ func (r *testRelay) resolve(w http.ResponseWriter, req *http.Request) {
 		<-req.Context().Done()
 		return
 	}
-	if q.Name.String() != "tracker.example.net." && q.Name.String() != "example.com." && q.Name.String() != "mismatch.example.net." {
+	if q.Name.String() != "tracker.example.net." && q.Name.String() != "example.com." && q.Name.String() != "mismatch.example.net." && q.Name.String() != "cloudflare-dns.com." {
 		http.Error(w, "unexpected name", 400)
 		return
 	}
@@ -125,7 +129,11 @@ func (r *testRelay) resolve(w http.ResponseWriter, req *http.Request) {
 		header.Name = dnsmessage.MustNewName("edge.EXAMPLE.net.")
 	}
 	if q.Type == dnsmessage.TypeA {
-		msg.Answers = append(msg.Answers, dnsmessage.Resource{Header: header, Body: &dnsmessage.AResource{A: [4]byte{127, 0, 0, 1}}})
+		ip := [4]byte{127, 0, 0, 1}
+		if strings.EqualFold(q.Name.String(), "cloudflare-dns.com.") {
+			ip = [4]byte{104, 16, 248, 249}
+		}
+		msg.Answers = append(msg.Answers, dnsmessage.Resource{Header: header, Body: &dnsmessage.AResource{A: ip}})
 	} else if mode == mixedDNS {
 		msg.Answers = []dnsmessage.Resource{{Header: header, Body: &dnsmessage.AAAAResource{AAAA: netip.MustParseAddr("fd00::1").As16()}}}
 	} else if mode == noAAAA {
@@ -204,6 +212,13 @@ func (r *testRelay) handle(c net.Conn) {
 	okReply := []byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 1}
 	if target == "127.0.0.2:443" || target == "1.1.1.1:443" {
 		r.bootstrap.Add(1)
+		if mode == failPrimaryDoH && target == "1.1.1.1:443" {
+			c.Write([]byte{5, 2, 0, 1, 0, 0, 0, 0, 0, 0})
+			return
+		}
+		target = r.resolver.Listener.Addr().String()
+	} else if target == "1.0.0.1:443" {
+		r.fallbackBootstrap.Add(1)
 		target = r.resolver.Listener.Addr().String()
 	} else {
 		r.mu.Lock()
@@ -540,5 +555,96 @@ func TestSOCKS5WorkerPlan(t *testing.T) {
 	defer r.mu.Unlock()
 	if r.dnsQueries != 0 || r.unexpected != 0 {
 		t.Fatal("untrusted server used")
+	}
+}
+
+func TestSOCKS5DoHFailover(t *testing.T) {
+	trapLocalDNS(t)
+	policy, err := newPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newTestRelay(t)
+	endpoint := r.listener.Addr().(*net.TCPAddr).AddrPort()
+	p, err := newSocksNetwork(policy, endpoint, defaultDoHResolvers()...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.trustFixture(p)
+	r.mode.Store(failPrimaryDoH)
+	if err := p.probe(t.Context()); err != nil {
+		t.Fatalf("expected failover to 1.0.0.1: %v", err)
+	}
+	if r.bootstrap.Load() == 0 || r.fallbackBootstrap.Load() == 0 {
+		t.Fatalf("expected primary and fallback attempts, got primary=%d fallback=%d",
+			r.bootstrap.Load(), r.fallbackBootstrap.Load())
+	}
+	// Policy violations on the primary resolver must not fail over to the secondary.
+	r.bootstrap.Store(0)
+	r.fallbackBootstrap.Store(0)
+	r.mode.Store(cnameCycle)
+	if _, err := p.lookup(t.Context(), "tracker.example.net", dnsmessage.TypeA); !errors.Is(err, deniedAddress) {
+		t.Fatalf("expected deniedAddress on cycle, got %v", err)
+	}
+	if r.fallbackBootstrap.Load() != 0 {
+		t.Fatalf("policy violation triggered fallback: %d", r.fallbackBootstrap.Load())
+	}
+}
+
+func TestCheckProxySession(t *testing.T) {
+	trapLocalDNS(t)
+	policy, err := newPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newTestRelay(t)
+	endpoint := r.listener.Addr().(*net.TCPAddr).AddrPort()
+	port := endpoint.Port()
+	factory := func(requested uint16) (*socksNetwork, error) {
+		if requested != port {
+			t.Errorf("unexpected requested port %d != %d", requested, port)
+		}
+		p, err := newSocksNetwork(policy, endpoint, defaultDoHResolvers()...)
+		if err != nil {
+			return nil, err
+		}
+		r.trustFixture(p)
+		return p, nil
+	}
+	run := func(raw string, f func(uint16) (*socksNetwork, error)) response {
+		server, client := net.Pipe()
+		done := make(chan error, 1)
+		go func() {
+			defer server.Close()
+			done <- checkProxySession(t.Context(), "job", server, []byte(raw), f)
+		}()
+		var out response
+		client.SetReadDeadline(time.Now().Add(4 * time.Second))
+		if err := json.NewDecoder(client).Decode(&out); err != nil {
+			t.Fatalf("decode reply for %s: %v", raw, err)
+		}
+		client.Close()
+		if err := <-done; err != nil {
+			t.Fatalf("checkProxySession(%s): %v", raw, err)
+		}
+		return out
+	}
+
+	valid := `{"socks5Port":` + strconv.Itoa(int(port)) + `}`
+	if got := run(valid, factory); got.Version != 1 || got.JobID != "job" || got.Result != "proxyOK" {
+		t.Fatalf("expected proxyOK, got %+v", got)
+	}
+	r.mode.Store(failPrimaryDoH)
+	if got := run(valid, factory); got.Result != "proxyOK" {
+		t.Fatalf("expected proxyOK on DoH failover, got %+v", got)
+	}
+	r.mode.Store(denyConnect)
+	if got := run(valid, factory); got.Result != "proxyFailed" {
+		t.Fatalf("expected proxyFailed on denied proxy, got %+v", got)
+	}
+	for _, bad := range []string{`{}`, `{"socks5Port":0}`, `{"socks5Port":1080,"extra":1}`, `not-json`} {
+		if got := run(bad, factory); got.Result != "invalid" {
+			t.Fatalf("expected invalid for %s, got %+v", bad, got)
+		}
 	}
 }

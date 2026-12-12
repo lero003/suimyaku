@@ -565,6 +565,7 @@ import Foundation
       try MetadataChecks.run()
       try checkPrivateStorage()
       try await checkStagingPrivacy()
+      try await checkClearCompletedAndProxyIPC()
       try await checkBulkQueueControls()
       try await checkWorkerStartup()
       try await checkSocketCancellation()

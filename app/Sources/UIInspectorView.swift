@@ -6,9 +6,17 @@ struct TransferInspectorView: View {
   let job: TransferJob?
   let metadata: TorrentMetadata?
   let files: [TorrentFile]
+  let receipt: ExportReceipt?
   let metadataError: String?
   @Binding var tab: InspectorTab
   @Binding var comparingHash: String
+  @Binding var comparingChecksum: String
+  private struct ChecksumRequest: Equatable {
+    let token: UUID
+    let input: String
+  }
+  @State private var verifiedRequest: ChecksumRequest?
+  @State private var verification: ChecksumVerification = .invalid
   let onConfigure: (TransferJob) -> Void
   let onOpenBandwidth: (TransferJob) -> Void
 
@@ -108,15 +116,19 @@ struct TransferInspectorView: View {
       }
       if job.published {
         Divider()
-        HStack(alignment: .top, spacing: 6) {
-          Image(systemName: "checkmark.seal.fill")
-            .foregroundStyle(.green)
-            .font(.caption)
-            .padding(.top, 1)
-          Text("保存時にTorrentのハッシュと一致。配布元の署名・無害性は未確認です。")
-            .uiFont(.caption)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
+        let summary = job.exportSummary ?? receipt?.summary
+        VStack(alignment: .leading, spacing: 6) {
+          provenanceBadges(summary: summary)
+          HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "checkmark.seal.fill")
+              .foregroundStyle(.green)
+              .font(.caption)
+              .padding(.top, 1)
+            Text("保存時にTorrentのハッシュと一致。配布元の署名・無害性は未確認です。")
+              .uiFont(.caption)
+              .foregroundStyle(.secondary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
         }
       }
     }
@@ -214,6 +226,149 @@ struct TransferInspectorView: View {
         }
       }
     }
+
+    if job.published {
+      checksumCard(for: job)
+    }
+  }
+
+  @ViewBuilder
+  private func provenanceBadges(summary: ExportSummary?) -> some View {
+    if let summary {
+      VStack(alignment: .leading, spacing: 4) {
+        provenanceChip(
+          summary.method.label,
+          symbol: summary.method == .cloned ? "doc.on.doc.fill" : "arrow.right.doc.on.clipboard",
+          color: summary.method == .cloned ? SuimyakuTheme.stream : .secondary
+        )
+        if let flags = summary.quarantineFlags {
+          provenanceChip("保存時の検疫 \(flags)", symbol: "checkmark.shield.fill", color: .green)
+        }
+      }
+    }
+    if let receipt, !receipt.digests.isEmpty {
+      provenanceChip("保存時のSHA-256読み戻し一致", symbol: "checkmark.seal.fill", color: .green)
+    }
+  }
+
+  private func provenanceChip(_ text: String, symbol: String, color: Color) -> some View {
+    Label(text, systemImage: symbol)
+      .uiFont(.caption2, weight: .medium, monospacedDigit: true)
+      .foregroundStyle(color)
+      .padding(.horizontal, 6)
+      .padding(.vertical, 2.5)
+      .background(color.opacity(0.11), in: Capsule())
+  }
+
+  @ViewBuilder
+  private func checksumCard(for job: TransferJob) -> some View {
+    InspectorCard(title: "出力ファイル SHA-256 照合") {
+      if let receipt, !receipt.digests.isEmpty {
+        VStack(alignment: .leading, spacing: 6) {
+          if receipt.digests.count == 1, let entry = receipt.digests.first {
+            HStack {
+              Text("保存時 SHA-256")
+                .uiFont(.caption2, weight: .semibold)
+                .foregroundStyle(.secondary)
+              Spacer()
+              CopyFeedbackButton(title: "コピー", value: entry.value, compact: true)
+            }
+            Text(entry.value)
+              .uiFont(.monoSmall)
+              .textSelection(.enabled)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .padding(6)
+              .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+          } else {
+            HStack {
+              Text("\(receipt.digests.count)ファイルの SHA-256 を記録済")
+                .uiFont(.caption)
+                .foregroundStyle(.secondary)
+              Spacer()
+              Button("ファイル一覧で見る") { tab = .files }
+                .buttonStyle(.borderless)
+                .uiFont(.caption)
+            }
+          }
+
+          Divider().padding(.vertical, 2)
+
+          let request = ChecksumRequest(token: receipt.token, input: comparingChecksum)
+          TextField("配布元のSHA-256またはSHA256SUMSを貼り付け", text: $comparingChecksum, axis: .vertical)
+            .lineLimit(1...5)
+            .textFieldStyle(.roundedBorder)
+            .uiFont(.monoSmall)
+            .task(id: request) {
+              verifiedRequest = nil
+              guard !request.input.isEmpty else { return }
+              do {
+                try await Task.sleep(for: .milliseconds(150))
+                let result = try await BlockingIO.run { [files] _ in
+                  ChecksumVerification.verify(input: request.input, receipt: receipt, files: files,
+                    outputName: job.outputName)
+                }
+                try Task.checkCancellation()
+                verification = result
+                verifiedRequest = request
+              } catch { return }
+            }
+          Text("保存時の記録と照合します。現在のファイルの確認には「再ハッシュ」を使ってください。")
+            .uiFont(.caption2)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+          if verifiedRequest == request {
+            switch verification {
+            case .matched(let hits):
+              VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                  Image(systemName: "checkmark.circle.fill")
+                  Text("保存した\(receipt.digests.count)件のうち\(hits.count)件で一致")
+                }
+                .uiFont(.caption, weight: .medium)
+                .foregroundStyle(.green)
+                ForEach(hits.prefix(3)) { hit in
+                  Text(hit.path)
+                    .uiFont(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                }
+              }
+            case .mismatch(let path, _, _):
+              HStack(alignment: .top, spacing: 5) {
+                Image(systemName: "xmark.octagon.fill")
+                Text("\(path) の SHA-256 が一致しません")
+                  .fixedSize(horizontal: false, vertical: true)
+              }
+              .uiFont(.caption, weight: .medium)
+              .foregroundStyle(.red)
+            case .ambiguous(let name):
+              Text("「\(name)」は複数あります。フォルダを含むパスで照合してください。")
+                .uiFont(.caption)
+                .foregroundStyle(.orange)
+            case .noMatch:
+              HStack(spacing: 5) {
+                Image(systemName: "xmark.circle.fill")
+                Text("該当する保存ファイルがありません。ファイル名やSHA-256を確認してください。")
+              }
+              .uiFont(.caption, weight: .medium)
+              .foregroundStyle(.red)
+            case .invalid:
+              HStack(spacing: 5) {
+                Image(systemName: "exclamationmark.circle")
+                Text("64桁のSHA-256、または SHA256SUMS の行を貼り付けてください")
+              }
+              .uiFont(.caption)
+              .foregroundStyle(.orange)
+            }
+          }
+        }
+      } else {
+        Text("保存時の検証記録を読み込めないため照合できません。")
+          .uiFont(.caption)
+          .foregroundStyle(.secondary)
+      }
+    }
   }
 
   @ViewBuilder
@@ -244,6 +399,9 @@ struct TransferInspectorView: View {
                 }
               }
               Spacer(minLength: 4)
+              if let digest = receipt?.digests[file.id] {
+                CopyFeedbackButton(title: "SHA-256", value: digest, compact: true)
+              }
               Text(UIFormat.bytes(file.length))
                 .uiFont(.caption2, monospacedDigit: true)
                 .foregroundStyle(.secondary)

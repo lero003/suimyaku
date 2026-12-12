@@ -186,7 +186,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	}
 	if port := *plan.Socks5Port; port != 0 && !checkOnly {
 		endpoint := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port)
-		proxy, err := newSocksNetwork(policy, endpoint, netip.MustParseAddr("1.1.1.1"))
+		proxy, err := newSocksNetwork(policy, endpoint, defaultDoHResolvers()...)
 		if err != nil {
 			return failed("proxyFailed")
 		}
