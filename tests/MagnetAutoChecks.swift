@@ -3,6 +3,22 @@ import Foundation
 
 extension TransferChecks {
   @MainActor static func checkMagnetRetry(_ root: URL) async throws {
+    // Simulate a day with a free slot, full three-minute timeouts and no teardown delay.
+    var trial = TransferJob(hash: "trial", title: "trial", magnet: "trial")
+    let epoch = Date(timeIntervalSince1970: 0)
+    var next = epoch
+    var searches = 0
+    while next < epoch.addingTimeInterval(86_400) {
+      let timeout = next.addingTimeInterval(180)
+      trial.scheduleMagnetRetry(after: trial.magnetRetryMinutes, now: timeout)
+      guard let due = trial.magnetRetryAt else { throw TransferError("missing simulated retry") }
+      let minutes = [10, 20, 40, 60][min(searches, 3)]
+      try require(due.timeIntervalSince(timeout) == Double(minutes * 60), "incorrect Magnet backoff")
+      next = due
+      searches += 1
+    }
+    try require(searches == 25, "unexpected number of searches per day")
+
     let journal = root.appendingPathComponent("magnet-retry")
     let file = journal.appendingPathComponent("queue.json")
     let data = encoded("retry", [("a", Data([1]))])
@@ -29,10 +45,10 @@ extension TransferChecks {
     queue = TransferQueue(root: journal)
     queue.simulateMetadataTimeout = true
     queue.load()
-    try require(queue.job(id)?.magnetRetryAt == due && !queue.hasWorkers, "early retry on restart")
+    try require(queue.job(id)?.magnetRetryAt == due && queue.job(id)?.magnetRetryMinutes == 10 && !queue.hasWorkers, "early retry on restart")
     queue.pause(id)
     queue.retryMagnetNow(id)
-    try require(queue.job(id)?.phase == .paused && queue.job(id)?.magnetRetryAt == nil
+    try require(queue.job(id)?.phase == .paused && queue.job(id)?.magnetRetryAt == nil && queue.job(id)?.magnetRetryMinutes == nil
       && !queue.hasWorkers, "stale retry resumed a paused Magnet")
     queue.start(id)
     try await wait(queue, id: id) { $0.magnetRetryAt != nil && !queue.hasWorkers }
@@ -57,13 +73,32 @@ extension TransferChecks {
     try await wait(queue, id: id) {
       ($0.magnetRetryAt ?? .distantPast) > due && !queue.hasWorkers
     }
+    try require(queue.job(id)?.magnetRetryMinutes == 20, "automatic retry lost previous delay")
+    queue.retryMagnetNow(id)
+    try await wait(queue, id: id) { $0.magnetRetryMinutes == 10 && !queue.hasWorkers }
     queue.simulateMetadataTimeout = false
     queue.magnetFixture = data
     queue.retryMagnetNow(id)
     try await wait(queue, id: id) { $0.phase == .configure && !queue.hasWorkers }
     try require(queue.job(id)?.magnet == nil && queue.job(id)?.magnetRetryAt == nil
       && queue.job(id)?.bookmark != nil, "successful retry bypassed manual selection")
-    print("OK: Magnet retry delay, free slot, restart, pause, fallback, timer and manual retry")
+    queue.prepareToQuit()
+    queue = nil
+
+    // Two expired timers and two free slots. Inspect before either task can start.
+    var first = jobs[i]
+    first.magnetRetryAt = epoch
+    let secondJob = TransferJob(hash: try TorrentMetadata(other).hash,
+      title: "second", magnet: second, magnetRetryAt: epoch.addingTimeInterval(1), phase: .queued)
+    try JournalWriter(root: journal).commit(Journal(jobs: [secondJob, first],
+      settings: QueueSettings(concurrency: 2, discovery: false), pendingRemovals: nil,
+      active: nil, privateStaging: true, history: nil))
+    queue = TransferQueue(root: journal)
+    queue.simulateMetadataTimeout = true
+    queue.load()
+    try require(queue.isRunning(id) && !queue.isRunning(secondJob.id), "parallel automatic searches")
+    try await wait(queue, id: secondJob.id) { $0.magnetRetryMinutes == 10 && !queue.hasWorkers }
+    print("OK: Magnet backoff, 25 searches/day, serial retries, pause, fallback, restart and manual retry")
   }
 
   @MainActor static func checkMagnetAutoReceive(_ root: URL) async throws {

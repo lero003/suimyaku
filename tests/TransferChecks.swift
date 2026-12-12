@@ -650,7 +650,8 @@ import os
         return
       }
       if args.count == 2, args[1] == "--idle-poll" {
-        try await checkIdlePoll()
+        try await checkIdlePoll(upKiB: 0)
+        try await checkIdlePoll(upKiB: 128)
         return
       }
       if args.count == 4, args[1] == "--soak", let seconds = Int(args[2]), let idle = Int(args[3]) {

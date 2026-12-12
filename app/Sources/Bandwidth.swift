@@ -153,8 +153,12 @@ enum ConnectionLoad: String, CaseIterable, Codable, Sendable {
 
   // Only the controller sleeps longer. Peer discovery and network I/O
   // continue independently. A control request always interrupts the wait.
-  func updateIdleWait(hidden: Bool, metrics: TransferMetrics, progressed: Bool, unlimited: Bool) {
-    relaxed = hidden && unlimited && !progressed && metrics.peers == 0
+  func updateIdleWait(hidden: Bool, metrics: TransferMetrics, progressed: Bool,
+    limits: WorkerLimits?, scheduled: Bool, networkJobs: Int) {
+    // A lone upload cap has no other job waiting for its budget.
+    // Joining a shared pool wakes existing workers via refreshSharedLimits().
+    let stable = !scheduled && limits?.down == 0 && (limits?.up == 0 || networkJobs == 1)
+    relaxed = hidden && stable && !progressed && metrics.peers == 0
       && (metrics.waitingSeconds ?? 0) >= 30 && metrics.trackerState != "retrying"
   }
 

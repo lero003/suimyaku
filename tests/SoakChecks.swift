@@ -1,13 +1,13 @@
 import Foundation
 
 extension TransferChecks {
-  @MainActor static func checkIdlePoll() async throws {
+  @MainActor static func checkIdlePoll(upKiB: Int) async throws {
     let fm = FileManager.default
     let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try fm.createDirectory(at: root, withIntermediateDirectories: false)
     defer { try? fm.removeItem(at: root) }
     let queue = TransferQueue(root: root.appendingPathComponent("journal"))
-    try queue.applySettings(QueueSettings(discovery: false))
+    try queue.applySettings(QueueSettings(upKiB: upKiB, discovery: false))
     queue.setPresentation(visible: false, peerDetail: nil)
     let input = root.appendingPathComponent("idle.torrent")
     let data = hybrid(Data([1, 2, 3]))
@@ -26,7 +26,7 @@ extension TransferChecks {
     queue.pause(id)
     try await wait(queue, id: id) { _ in !queue.hasWorkers }
     try await queue.remove(id, staging: true)
-    print("OK: hidden peerless polling seconds", initial.reduce(0, +) / 10, idle.reduce(0, +) / 3)
+    print("OK: hidden peerless polling up KiB/s", upKiB, "seconds", initial.reduce(0, +) / 10, idle.reduce(0, +) / 3)
   }
 
   // One long-lived queue, no tracker or discovery. Supply the missing bytes

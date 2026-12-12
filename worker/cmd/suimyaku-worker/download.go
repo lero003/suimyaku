@@ -687,7 +687,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 			}
 			recovery.earlyMax = earlyMax - stats.PiecesComplete
 			now := time.Now()
-			if cfg.SuimyakuPipeline && stats.ActivePeers > 1 && stats.PiecesComplete > refreshedComplete &&
+			if plan.ConnectionLoad != "low" && latest.Down == 0 && stats.ActivePeers > 1 && stats.PiecesComplete > refreshedComplete &&
 				status.Downloaded > 0 && now.Sub(lastRefresh) >= 750*time.Millisecond {
 				t.SuimyakuRefreshIdle()
 				lastRefresh, refreshedComplete = now, stats.PiecesComplete

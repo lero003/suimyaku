@@ -22,6 +22,22 @@ struct TransferJob: Identifiable, Codable, Sendable {
   var title: String
   var magnet: String?
   var magnetRetryAt: Date?
+  var magnetRetryMinutes: Int?
+
+  // Only a scheduled retry carries the previous delay into the next search.
+  mutating func scheduleMagnetRetry(after previousMinutes: Int?, now: Date = Date()) {
+    let minutes = switch previousMinutes {
+    case 10: 20
+    case 20: 40
+    case 40, 60: 60
+    default: 10
+    }
+    phase = .queued
+    magnetRetryMinutes = minutes
+    magnetRetryAt = now.addingTimeInterval(TimeInterval(minutes * 60))
+    message = nil
+  }
+
   var publicMagnet: Bool?
   var autoReceiveAll: Bool? // Missing on older Magnets: keep manual selection.
   var offlineCheck: Bool?
@@ -43,6 +59,7 @@ struct TransferJob: Identifiable, Codable, Sendable {
     didSet {
       if phase != .failed { failureStage = nil }
       magnetRetryAt = nil
+      magnetRetryMinutes = nil
     }
   }
   var failureStage: FailureStage?
@@ -262,6 +279,7 @@ final class TransferQueue {
     }.map(\.id))
   }
   private var running: [UUID: Task<Void, Never>] = [:]
+  @ObservationIgnored private var automaticMagnet: UUID?
   @ObservationIgnored private var magnetWake: Task<Void, Never>?
   private var networkJobs = Set<UUID>()
   @ObservationIgnored private var reservations = BandwidthReservations()
@@ -783,6 +801,7 @@ final class TransferQueue {
     guard let i = index(id), running[id] == nil, jobs[i].phase == .queued,
       jobs[i].magnet != nil, jobs[i].magnetRetryAt != nil else { return }
     jobs[i].magnetRetryAt = nil
+    jobs[i].magnetRetryMinutes = nil
     save()
     schedule()
   }
@@ -1196,31 +1215,28 @@ final class TransferQueue {
         if running.count == settings.slots { break }
       }
     }
-    // Background searches only use spare slots. A full queue is rescheduled
-    // when a worker exits. Otherwise one wake serves all waiting Magnets.
-    guard running.count < settings.slots else { return }
-    let now = Date()
-    let pending = jobs.compactMap { item -> (UUID, Date)? in
+    // Start at most one automatic metadata search. Its teardown schedules
+    // the next one. Manual retries and new jobs still use the normal queue.
+    guard running.count < settings.slots, automaticMagnet == nil else { return }
+    let pending = jobs.lazy.compactMap { item -> (UUID, Date)? in
       guard item.phase == .queued, item.magnet != nil, let date = item.magnetRetryAt,
-        running[item.id] == nil else { return nil }
+        self.running[item.id] == nil else { return nil }
       return (item.id, date)
-    }.sorted { $0.1 < $1.1 }
-    for (id, date) in pending {
-      guard running.count < settings.slots else { break }
-      if date > now {
-        magnetWake = Task { [weak self] in
-          do { try await Task.sleep(for: .seconds(max(0, date.timeIntervalSinceNow))) }
-          catch { return }
-          guard !Task.isCancelled else { return }
-          self?.schedule()
-        }
-        break
+    }.min { $0.1 < $1.1 }
+    guard let (id, date) = pending, let i = index(id) else { return }
+    if date > Date() {
+      magnetWake = Task { [weak self] in
+        do { try await Task.sleep(for: .seconds(max(0, date.timeIntervalSinceNow))) }
+        catch { return }
+        guard !Task.isCancelled else { return }
+        self?.schedule()
       }
-      guard let i = index(id) else { continue }
-      jobs[i].magnetRetryAt = nil
-      let item = jobs[i]
-      running[id] = Task { await execute(item) }
+      return
     }
+    automaticMagnet = id
+    jobs[i].magnetRetryAt = nil
+    let item = jobs[i]
+    running[id] = Task { await execute(item) }
   }
   private func execute(_ job: TransferJob, checkOnly: Bool = false, seedLimit: SeedLimit? = nil) async {
     var seedFolder: URL?
@@ -1240,6 +1256,7 @@ final class TransferQueue {
       lastTick.removeValue(forKey: job.id)
       metrics.removeValue(forKey: job.id)
       if let i = index(job.id) { jobs[i].offlineCheck = nil }
+      if automaticMagnet == job.id { automaticMagnet = nil }
       running.removeValue(forKey: job.id)
       if running.isEmpty { flushDisplay() }
       usageRevision += 1
@@ -1407,9 +1424,7 @@ final class TransferQueue {
       guard let i = index(job.id) else { return }
       if error is TransferSession.MetadataTimeout, !Task.isCancelled, !terminating,
         job.magnet != nil, jobs[i].magnet == job.magnet, jobs[i].phase == .metadata {
-        jobs[i].phase = .queued
-        jobs[i].magnetRetryAt = Date().addingTimeInterval(10 * 60)
-        jobs[i].message = nil
+        jobs[i].scheduleMagnetRetry(after: job.magnetRetryMinutes)
         return
       }
       if seedLimit != nil {
@@ -1778,7 +1793,7 @@ final class TransferQueue {
     let completed = retrying ? jobs[i].completed : (session != nil ? job.total : status.Completed)
     let jobsChanged = jobs[i].completed != completed || down != 0 || up != 0
     polls[job.id]?.updateIdleWait(hidden: !windowVisible, metrics: next, progressed: jobsChanged,
-      unlimited: applied?.down == 0 && applied?.up == 0 && settings.daily == nil)
+      limits: applied, scheduled: settings.daily != nil, networkJobs: networkJobs.count)
     if recovery.shouldReconnect(job.id, progressed: jobsChanged, peers: status.Peers,
       tracker: retrying ? "retrying" : status.TrackerState, now: now) {
       // Normal teardown waits for the worker before reusing its port and slot.

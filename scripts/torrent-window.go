@@ -76,13 +76,16 @@ func (t *Torrent) SuimyakuAvailable() (*roaring.Bitmap, bool) {
 		}
 		target.Or(c.newPeerPieces())
 	}
-	ready.AndNot(&t._completedPieces.Bitmap)
+	// In a partial download an unchoked peer may only own unselected
+	// files. It must not hide the selected pieces of a choked peer.
+	wanted := &t._pendingPieces.Bitmap
+	ready.And(wanted)
 	permitted := !ready.IsEmpty()
 	if !permitted {
-		other.AndNot(&t._completedPieces.Bitmap)
+		other.And(wanted)
 		ready = other
 	}
-	if ready.GetCardinality()+t._completedPieces.GetCardinality() == uint64(t.numPieces()) {
+	if ready.GetCardinality() == wanted.GetCardinality() {
 		return nil, permitted
 	}
 	return ready, permitted
@@ -93,7 +96,7 @@ func (t *Torrent) SuimyakuAvailable() (*roaring.Bitmap, bool) {
 func (t *Torrent) SuimyakuRefreshIdle() {
 	t.lockDomain()
 	defer t.unlockDomain()
-	if !t.cl.config.SuimyakuPipeline || t.closed.IsSet() || t.dataDownloadDisallowed.Bool() || t.suimyakuFreeBlocks() <= 0 ||
+	if t.closed.IsSet() || t.dataDownloadDisallowed.Bool() || t.suimyakuFreeBlocks() <= 0 ||
 		limiting(t.cl.config.DownloadRateLimiter) != nil {
 		return
 	}

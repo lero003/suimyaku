@@ -730,7 +730,7 @@ struct TransfersView: View {
         VStack(alignment: .leading, spacing: 2) {
           if let date = row.magnetRetryAt {
             Text(UIFormat.magnetRetrySummary(date)).uiFont(.caption, weight: .medium)
-            Text("転送枠が空き次第、再検索します。一時停止すると自動検索も止まります。")
+            Text("予定時刻以降、空き枠で順番に再検索します。一時停止すると自動検索も止まります。")
               .uiFont(.caption).foregroundStyle(.secondary)
           } else {
             Text(row.phase == .paused ? "メタデータ取得を一時停止中" :
@@ -739,7 +739,7 @@ struct TransfersView: View {
             let nextStep = row.autoReceiveAll == true
               ? "取得後に全ファイルを自動受信します。" : "取得後にファイルを選んで受信を開始します。"
             Text(UIFormat.waitingReason(row, queue.metrics[row.id]) ??
-              (row.phase == .metadata ? "3分間で取得できなければ、10分待って再検索します。" : nextStep))
+              (row.phase == .metadata ? "3分間で取得できなければ、10〜60分後に再検索します。" : nextStep))
               .uiFont(.caption).foregroundStyle(.secondary)
           }
         }

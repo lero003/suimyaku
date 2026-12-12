@@ -9,7 +9,8 @@ extension TransferChecks {
           for capped in [false, true] {
             for progress in [false, true] {
               let metrics = TransferMetrics(peers: peers, waitingSeconds: Int64(seconds))
-              poll.updateIdleWait(hidden: hidden, metrics: metrics, progressed: progress, unlimited: !capped)
+              poll.updateIdleWait(hidden: hidden, metrics: metrics, progressed: progress,
+                limits: WorkerLimits(down: capped ? 1024 : 0, up: 0), scheduled: false, networkJobs: 1)
               try require(poll.relaxed == (seconds == 30 && peers == 0 && hidden && !progress && !capped),
                 "wrong status polling interval")
             }
@@ -17,7 +18,15 @@ extension TransferChecks {
         }
       }
     }
-    poll.updateIdleWait(hidden: true, metrics: TransferMetrics(waitingSeconds: 30), progressed: false, unlimited: true)
+    for count in [1, 2] {
+      for daily in [true, false] {
+        poll.updateIdleWait(hidden: true, metrics: TransferMetrics(waitingSeconds: 30), progressed: false,
+          limits: WorkerLimits(down: 0, up: 1024), scheduled: daily, networkJobs: count)
+        try require(poll.relaxed == (count == 1 && !daily), "shared or scheduled upload limit")
+      }
+    }
+    poll.updateIdleWait(hidden: true, metrics: TransferMetrics(waitingSeconds: 30), progressed: false,
+      limits: WorkerLimits(down: 0, up: 0), scheduled: false, networkJobs: 1)
     poll.resumePolling()
     try require(!poll.relaxed, "foreground did not reset polling")
     try await poll.wait()
@@ -32,7 +41,8 @@ extension TransferChecks {
     } catch is CancellationError {}
     for cancel in [false, true] {
       for request in [false, true] where cancel || request {
-        poll.updateIdleWait(hidden: true, metrics: TransferMetrics(waitingSeconds: 30), progressed: false, unlimited: true)
+        poll.updateIdleWait(hidden: true, metrics: TransferMetrics(waitingSeconds: 30), progressed: false,
+          limits: WorkerLimits(down: 0, up: 0), scheduled: false, networkJobs: 1)
         let waiting = Task { try await poll.wait() }
         let deadline = ContinuousClock.now + .milliseconds(600)
         while !poll.isWaiting && ContinuousClock.now < deadline { await Task.yield() }

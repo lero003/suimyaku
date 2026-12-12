@@ -331,6 +331,30 @@ func TestLateUnchokeSameRange(t *testing.T) {
 	windowWait(t, func() bool { s := tr.Stats(); return s.BytesReadUsefulData.Int64() == 16<<10 })
 }
 
+func TestLateSelectedPermission(t *testing.T) {
+	tr, _, _ := windowReceiver(t, 192)
+	tr.DownloadPieces(0, 192)
+	windowPeer(t, tr, 0, 64, true)
+	windowWait(t, func() bool {
+		h, permitted := tr.SuimyakuAvailable()
+		return permitted && h != nil && h.GetCardinality() == 64
+	})
+	tr.CancelPieces(0, 64)
+	conn, _ := windowPeer(t, tr, 64, 128, false)
+	for _, unchoked := range []bool{false, true} {
+		if unchoked {
+			if _, err := conn.Write((pp.Message{Type: pp.Unchoke}).MustMarshalBinary()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		windowWait(t, func() bool {
+			have, permitted := tr.SuimyakuAvailable()
+			return permitted == unchoked && have != nil && have.GetCardinality() == 64 &&
+				have.Contains(64) && have.Contains(127) && !have.Contains(0)
+		})
+	}
+}
+
 // v1.66.0 starts with one request and doubles its next batch after each
 // drained queue. At 128 outstanding the nominal ceiling reaches 250.
 func TestPipeline(t *testing.T) {
@@ -387,7 +411,13 @@ func TestPipeline(t *testing.T) {
 // The second half is initially outside the 64 MiB window. Verifying a piece
 // in the first half makes piece 64 requestable without any new HAVE or Unchoke message.
 func TestPipelineIdlePeer(t *testing.T) {
-	tr, _, _ := loadReceiver(t, 128, "high", 0)
+	for _, mode := range []string{"standard", "high"} {
+		t.Run(mode, func(t *testing.T) { checkIdlePeer(t, mode) })
+	}
+}
+
+func checkIdlePeer(t *testing.T, mode string) {
+	tr, _, _ := loadReceiver(t, 128, mode, 0)
 	tr.DownloadPieces(0, 128)
 	back, reader := windowPeer(t, tr, 64, 128, true)
 	windowWait(t, func() bool {
