@@ -204,7 +204,12 @@ func (p *recoveryPieces) setHigh(i int, high bool) {
 	}
 }
 
-func allAdvertised() (*roaring.Bitmap, bool) { return nil, true }
+// One stable, synthetic connection across snapshots.
+func fixedSource() torrent.SuimyakuSources { return torrent.SuimyakuSources{{}: {}} }
+
+func allAdvertised() (*roaring.Bitmap, torrent.SuimyakuSources) {
+	return nil, fixedSource()
+}
 
 func TestRequestRecoveryDebounce(t *testing.T) {
 	var r requestRecovery
@@ -283,9 +288,9 @@ func TestRecoveryAdvertised(t *testing.T) {
 	}}
 	at := func(seconds, first int, bytes int64) int {
 		return r.poll(now.Add(time.Duration(seconds)*time.Second), bytes, 0, first,
-			[]pieceSpan{{0, 100}, {520, 900}, {1000, 1100}}, p, func() (*roaring.Bitmap, bool) {
+			[]pieceSpan{{0, 100}, {520, 900}, {1000, 1100}}, p, func() (*roaring.Bitmap, torrent.SuimyakuSources) {
 				count++
-				return have, true
+				return have, fixedSource()
 			})
 	}
 	if at(0, 0, 0)+at(5, 0, 0) != 0 || count != 0 {
@@ -321,11 +326,11 @@ func TestEarlyWindow(t *testing.T) {
 		r := requestRecovery{earlyMax: 448 - 64}
 		at := func(ms int) int {
 			return r.poll(now.Add(time.Duration(ms)*time.Millisecond), 0, 0, 0,
-				[]pieceSpan{{0, 448}}, p, func() (*roaring.Bitmap, bool) {
+				[]pieceSpan{{0, 448}}, p, func() (*roaring.Bitmap, torrent.SuimyakuSources) {
 					if n == 448 {
-						return nil, true
+						return nil, fixedSource()
 					}
-					return have, true
+					return have, fixedSource()
 				})
 		}
 		if at(0)+at(749) != 0 {
@@ -358,7 +363,7 @@ func TestRecoveryRetiresCompletedBatch(t *testing.T) {
 	r := requestRecovery{earlyMax: 2}
 	at := func(ms int, n int64) int {
 		return r.poll(start.Add(time.Duration(ms)*time.Millisecond), n, 0, 0, []pieceSpan{{0, 100}},
-			p, func() (*roaring.Bitmap, bool) { return have, true })
+			p, func() (*roaring.Bitmap, torrent.SuimyakuSources) { return have, fixedSource() })
 	}
 	if at(0, 0) != 0 || at(800, 0) != 2 || at(1600, 1) != 0 || len(p.restored) != 0 {
 		t.Fatal("premature restoration")

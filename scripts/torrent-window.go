@@ -2,7 +2,11 @@
 // Compiled in the build-local copy of anacrolix/torrent.
 package torrent
 
-import "github.com/RoaringBitmap/roaring/v2"
+import (
+	"weak"
+
+	"github.com/RoaringBitmap/roaring/v2"
+)
 
 // Start replenishing a busy connection before the last blocks arrive.
 // Keep the engine's ramp-up, remote queue, cancellation and storage limits.
@@ -61,35 +65,51 @@ func (t *Torrent) suimyakuFits(req RequestIndex, free int64) bool {
 	return false
 }
 
+// Weak keys distinguish even reconnects with the same peer ID, without
+// retaining disconnected peers or storing addresses during backoff.
+type SuimyakuSources map[weak.Pointer[PeerConn]]struct{}
+
+func (sources SuimyakuSources) HasNew(previous SuimyakuSources) bool {
+	for c := range sources {
+		if _, ok := previous[c]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
 // Only used on stalled scans. Prefer peers currently permitting requests.
 // If all are choking, retain advertised pieces to allow expressing interest.
-func (t *Torrent) SuimyakuAvailable() (*roaring.Bitmap, bool) {
+func (t *Torrent) SuimyakuAvailable() (*roaring.Bitmap, SuimyakuSources) {
 	t.rLockDomain()
 	defer t.rUnlockDomain()
+	wanted := &t._pendingPieces.Bitmap
 	ready, other := roaring.New(), roaring.New()
+	sources := make(SuimyakuSources)
 	for c := range t.conns {
 		if c.wireState == nil {
 			continue
 		}
-		target := ready
 		if c.wireState.PeerChoking() {
-			target = other
+			if len(sources) == 0 {
+				other.Or(c.newPeerPieces())
+			}
+			continue
 		}
-		target.Or(c.newPeerPieces())
+		pieces := c.newPeerPieces()
+		if pieces.Intersects(wanted) {
+			sources[weak.Make(c)] = struct{}{}
+			ready.Or(pieces)
+		}
 	}
-	// In a partial download an unchoked peer may only own unselected
-	// files. It must not hide the selected pieces of a choked peer.
-	wanted := &t._pendingPieces.Bitmap
-	ready.And(wanted)
-	permitted := !ready.IsEmpty()
-	if !permitted {
-		other.And(wanted)
+	if len(sources) == 0 {
 		ready = other
 	}
+	ready.And(wanted)
 	if ready.GetCardinality() == wanted.GetCardinality() {
-		return nil, permitted
+		return nil, sources
 	}
-	return ready, permitted
+	return ready, sources
 }
 
 // A verification can move previously unreachable pieces into the window.

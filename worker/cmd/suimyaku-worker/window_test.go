@@ -286,30 +286,45 @@ func TestLatePeerAfterChoke(t *testing.T) {
 // Unchoking can make a previously useless range actionable without changing
 // its bitmap. Keep the same TCP connection through the retry limit.
 func TestLateUnchokeSameRange(t *testing.T) {
+	checkLateSource(t, false)
+}
+
+// The first connection permits requests but sends no data. Its replacement
+// advertises the same pieces and even uses the same wire peer ID.
+func TestLateReplacementSameRange(t *testing.T) {
+	checkLateSource(t, true)
+}
+
+func checkLateSource(t *testing.T, replacement bool) {
+	t.Helper()
 	tr, _, _ := windowReceiver(t, 128)
 	tr.DownloadPieces(0, 128)
-	conn, decoder := windowPeer(t, tr, 0, 64, false)
+	conn, decoder := windowPeer(t, tr, 0, 64, replacement)
 	waitPermission := func(want bool) {
 		t.Helper()
 		windowWait(t, func() bool {
-			h, permitted := tr.SuimyakuAvailable()
-			return permitted == want && h != nil && h.GetCardinality() == 64 && h.Contains(0)
+			h, sources := tr.SuimyakuAvailable()
+			return (len(sources) > 0) == want && h != nil && h.GetCardinality() == 64 && h.Contains(0)
 		})
 	}
-	waitPermission(false)
+	waitPermission(replacement)
 	r := requestRecovery{earlyMax: 64}
 	at := func(sec int) int {
 		return r.poll(time.Unix(int64(sec), 0), 0, 0, 0, []pieceSpan{{0, 128}}, recoverySource{Torrent: tr}, tr.SuimyakuAvailable)
 	}
 	if at(0) != 0 || at(1) != 64 || at(7) != 64 || at(13) != 64 || at(19) != 0 || len(r.boosted) != 0 {
-		t.Fatal("unexpected recovery before unchoke")
+		t.Fatal("unexpected recovery before source change")
 	}
-	if _, err := conn.Write((pp.Message{Type: pp.Unchoke}).MustMarshalBinary()); err != nil {
+	if replacement {
+		conn.Close()
+		windowWait(t, func() bool { return tr.Stats().ActivePeers == 0 })
+		conn, decoder = windowPeer(t, tr, 0, 64, true)
+	} else if _, err := conn.Write((pp.Message{Type: pp.Unchoke}).MustMarshalBinary()); err != nil {
 		t.Fatal(err)
 	}
 	waitPermission(true)
 	if at(48) != 0 || at(49) != 64 || r.attempts != 1 {
-		t.Fatal("missed late unchoke or skipped backoff")
+		t.Fatal("missed new source or skipped backoff")
 	}
 	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 	for {
@@ -331,13 +346,53 @@ func TestLateUnchokeSameRange(t *testing.T) {
 	windowWait(t, func() bool { s := tr.Stats(); return s.BytesReadUsefulData.Int64() == 16<<10 })
 }
 
+// A peer with only unselected pieces and a disappearing redundant source
+// must not restart the exhausted scan. A fresh unchoke should.
+func TestRecoverySourceLoss(t *testing.T) {
+	tr, _, _ := windowReceiver(t, 192)
+	tr.DownloadPieces(0, 128)
+	windowPeer(t, tr, 0, 64, true)
+	second, _ := windowPeer(t, tr, 16, 64, true)
+	waitSources := func(n int) {
+		t.Helper()
+		windowWait(t, func() bool {
+			h, sources := tr.SuimyakuAvailable()
+			return len(sources) == n && h != nil && h.GetCardinality() == 64 && h.Contains(0)
+		})
+	}
+	waitSources(2)
+	var r requestRecovery
+	at := func(sec int) int {
+		return r.poll(time.Unix(int64(sec), 0), 0, 0, 0, []pieceSpan{{0, 128}}, recoverySource{Torrent: tr}, tr.SuimyakuAvailable)
+	}
+	if at(0) != 0 || at(6) != 64 || at(12) != 64 || at(18) != 64 || at(24) != 0 {
+		t.Fatal("failed to exhaust recovery")
+	}
+	windowPeer(t, tr, 128, 192, true)
+	windowWait(t, func() bool { return tr.Stats().ActivePeers == 3 })
+	if _, err := second.Write((pp.Message{Type: pp.Choke}).MustMarshalBinary()); err != nil {
+		t.Fatal(err)
+	}
+	waitSources(1)
+	if at(54) != 0 || r.attempts != 3 {
+		t.Fatal("retried without a new selected source")
+	}
+	if _, err := second.Write((pp.Message{Type: pp.Unchoke}).MustMarshalBinary()); err != nil {
+		t.Fatal(err)
+	}
+	waitSources(2)
+	if at(83) != 0 || at(84) != 64 || r.attempts != 1 {
+		t.Fatal("missed returning source")
+	}
+}
+
 func TestLateSelectedPermission(t *testing.T) {
 	tr, _, _ := windowReceiver(t, 192)
 	tr.DownloadPieces(0, 192)
 	windowPeer(t, tr, 0, 64, true)
 	windowWait(t, func() bool {
-		h, permitted := tr.SuimyakuAvailable()
-		return permitted && h != nil && h.GetCardinality() == 64
+		h, sources := tr.SuimyakuAvailable()
+		return len(sources) == 1 && h != nil && h.GetCardinality() == 64
 	})
 	tr.CancelPieces(0, 64)
 	conn, _ := windowPeer(t, tr, 64, 128, false)
@@ -348,8 +403,8 @@ func TestLateSelectedPermission(t *testing.T) {
 			}
 		}
 		windowWait(t, func() bool {
-			have, permitted := tr.SuimyakuAvailable()
-			return permitted == unchoked && have != nil && have.GetCardinality() == 64 &&
+			have, sources := tr.SuimyakuAvailable()
+			return (len(sources) > 0) == unchoked && have != nil && have.GetCardinality() == 64 &&
 				have.Contains(64) && have.Contains(127) && !have.Contains(0)
 		})
 	}
@@ -421,8 +476,8 @@ func checkIdlePeer(t *testing.T, mode string) {
 	tr.DownloadPieces(0, 128)
 	back, reader := windowPeer(t, tr, 64, 128, true)
 	windowWait(t, func() bool {
-		h, ready := tr.SuimyakuAvailable()
-		return ready && h != nil && h.GetCardinality() == 64
+		h, sources := tr.SuimyakuAvailable()
+		return len(sources) == 1 && h != nil && h.GetCardinality() == 64
 	})
 	front, requests := windowPeer(t, tr, 0, 64, true)
 	data := make([]byte, 16<<10)

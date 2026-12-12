@@ -183,7 +183,7 @@ type requestRecovery struct {
 	earlyMax              int
 	early                 bool
 	exhausted             *roaring.Bitmap
-	wasPermitted          bool
+	sources               torrent.SuimyakuSources
 }
 
 type pieceRequests interface {
@@ -248,7 +248,7 @@ func (r *requestRecovery) rewind(first int, spans []pieceSpan) {
 // MaxUnverifiedBytes even if this peer has no blocks to offer. On a stall,
 // move a bounded batch of advertised pieces ahead of that gap. Keep the
 // engine's unverified window, selection and download permission unchanged.
-func (r *requestRecovery) poll(now time.Time, bytes int64, limit, first int, spans []pieceSpan, t pieceRequests, advertised func() (*roaring.Bitmap, bool)) int {
+func (r *requestRecovery) poll(now time.Time, bytes int64, limit, first int, spans []pieceSpan, t pieceRequests, advertised func() (*roaring.Bitmap, torrent.SuimyakuSources)) int {
 	if first < 0 || (limit > 0 && limit < 16<<10) {
 		r.restore(t)
 		*r = requestRecovery{}
@@ -257,7 +257,7 @@ func (r *requestRecovery) poll(now time.Time, bytes int64, limit, first int, spa
 	const stall, page = 6 * time.Second, 750 * time.Millisecond
 	if r.next.IsZero() || bytes != r.lastBytes {
 		r.lastBytes, r.attempts, r.next = bytes, 0, now.Add(stall)
-		r.exhausted = nil
+		r.exhausted, r.sources = nil, nil
 		r.early = bytes == 0 && r.earlyMax > 0
 		if r.early {
 			r.next = now.Add(page)
@@ -278,20 +278,19 @@ func (r *requestRecovery) poll(now time.Time, bytes int64, limit, first int, spa
 	if len(spans) == 0 {
 		return 0
 	}
-	have, permitted := advertised()
-	// A late unchoke can make the same advertised pieces usable. Remember
-	// the transition even if an unchanged stall is in its 30-second backoff.
-	justPermitted := permitted && !r.wasPermitted
-	r.wasPermitted = permitted
+	have, sources := advertised()
 	if r.attempts >= 3 || r.span == len(spans) {
 		// Don't continually retry an unchanged stall. Check the actual
 		// ranges, not just the count: peers can swap equally sized sets.
 		same := have == r.exhausted || (have != nil && r.exhausted != nil && have.Equals(r.exhausted))
-		if same && !justPermitted {
+		// A new sender may unblock the same range. Losing a sender alone
+		// is not a reason to spend another three attempts.
+		if same && !sources.HasNew(r.sources) {
+			r.sources = sources
 			r.next = now.Add(30 * time.Second)
 			return 0
 		}
-		r.attempts, r.exhausted = 0, nil
+		r.attempts, r.exhausted, r.sources = 0, nil, nil
 		r.rewind(first, spans)
 		if r.span == len(spans) {
 			return 0
@@ -356,7 +355,7 @@ func (r *requestRecovery) poll(now time.Time, bytes int64, limit, first int, spa
 		r.next = now.Add(stall)
 	}
 	if r.attempts >= 3 || r.span == len(spans) {
-		r.exhausted = have
+		r.exhausted, r.sources = have, sources
 	}
 	return refreshed
 }
