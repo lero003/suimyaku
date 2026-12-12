@@ -172,6 +172,64 @@ func (n *observedNetwork) dial(ctx context.Context, network, address string) (ne
 	return c, err
 }
 
+// A burst of completed pieces needs one scan, not one per piece. The worker
+// owns the timer. A status request can interrupt the wait without resetting
+// it, and ending the attempt leaves no goroutine or callback behind.
+type idleRefresh struct {
+	signal         chan struct{}
+	wake           <-chan struct{}
+	due            <-chan time.Time
+	last           time.Time
+	polledComplete int
+}
+
+func (r *idleRefresh) enable(cfg *torrent.ClientConfig) {
+	r.signal = make(chan struct{}, 1)
+	cfg.SuimyakuIdle = r.signal
+	r.wake = r.signal
+}
+
+func (r *idleRefresh) schedule() {
+	r.wake = nil
+	r.due = time.After(50 * time.Millisecond)
+}
+
+// Clear just the current batch. A signal arriving after the drain is
+// preserved, even if it races the start of a scan.
+func (r *idleRefresh) reset() {
+	select {
+	case <-r.signal:
+	default:
+	}
+	r.wake, r.due = r.signal, nil
+}
+
+func (r *idleRefresh) run(t *torrent.Torrent) {
+	r.reset()
+	r.last = time.Now()
+	t.SuimyakuRefreshIdle()
+}
+
+func (r *idleRefresh) poll(t *torrent.Torrent, stats *torrent.TorrentStats, down int, startupGap bool) {
+	if r.signal == nil || down != 0 || stats.ActivePeers < 2 {
+		return
+	}
+	if stats.BytesReadUsefulData.Int64() == 0 {
+		// When the prefix peer arrived first, the later bitfield can
+		// unblock it without waking it. Try once before stall recovery.
+		if startupGap && r.last.IsZero() {
+			r.run(t)
+		}
+		return
+	}
+	// Fallback for peers becoming idle after verification or a cap
+	// being lifted. Don't repeat a scan on every status request.
+	if stats.PiecesComplete > r.polledComplete && time.Since(r.last) >= 750*time.Millisecond {
+		r.run(t)
+		r.polledComplete = stats.PiecesComplete
+	}
+}
+
 // Selected file ranges, merged at shared pieces.
 type pieceSpan struct{ begin, end int }
 

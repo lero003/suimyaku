@@ -296,12 +296,21 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	}
 	var spaceTick <-chan time.Time
 	var stopForSpace func()
+	var t *torrent.Torrent
+	var idle idleRefresh
+	if !metadataOnly && !input.seed && !checkOnly && plan.ConnectionLoad != "low" {
+		idle.enable(cfg)
+	}
 	includePeers := false
 	waitStatus := func() error {
 		for {
 			select {
 			case <-spaceTick:
 				stopForSpace()
+			case <-idle.wake:
+				idle.schedule()
+			case <-idle.due:
+				idle.run(t)
 			case <-ctx.Done():
 				return ctx.Err()
 			case req := <-ops:
@@ -314,6 +323,9 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 						return errProtocol
 					}
 					latest.update(cfg, *req.Limits)
+					if latest.Down != 0 {
+						idle.reset()
+					}
 				}
 				return nil
 			}
@@ -324,6 +336,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 			return failed("trackerFailed")
 		}
 		status.Result = "retryTracker"
+		idle = idleRefresh{} // Stop servicing the old client's notifications.
 		if err := send(); err != nil {
 			return err
 		}
@@ -422,7 +435,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		}
 		cl.AddDialer(peers)
 	}
-	t, _, err := cl.AddTorrentSpec(&spec)
+	t, _, err = cl.AddTorrentSpec(&spec)
 	if err != nil {
 		return failed("invalid")
 	}
@@ -584,8 +597,6 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		}
 	}
 	var recovery requestRecovery
-	var lastRefresh time.Time
-	var refreshedComplete int
 	source := recoverySource{t, fd}
 	// Even if every completed or advertised piece belongs to our selection,
 	// can the remaining unavailable pieces fill the entire request window?
@@ -687,11 +698,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 			}
 			recovery.earlyMax = earlyMax - stats.PiecesComplete
 			now := time.Now()
-			if plan.ConnectionLoad != "low" && latest.Down == 0 && stats.ActivePeers > 1 && stats.PiecesComplete > refreshedComplete &&
-				status.Downloaded > 0 && now.Sub(lastRefresh) >= 750*time.Millisecond {
-				t.SuimyakuRefreshIdle()
-				lastRefresh, refreshedComplete = now, stats.PiecesComplete
-			}
+			idle.poll(t, &stats, latest.Down, first >= 0 && recovery.earlyMax > 0)
 			recovery.poll(now, status.Downloaded, latest.Down, first, spans, source, t.SuimyakuAvailable)
 		}
 		// A final tracker error may race the last piece or the next IPC poll.

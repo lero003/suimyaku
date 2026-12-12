@@ -58,7 +58,10 @@ def main():
         engine = work / "torrent"
         (work / f"{MODULE}@{VERSION}").rename(engine)
         patch(engine / "config.go", "9e3d4809ff869304e610f3781e969366977899d93adda8a31669e9d476616148",
-              "MaxUnverifiedBytes int64", "MaxUnverifiedBytes int64\n\tSuimyakuPipeline bool")
+              "MaxUnverifiedBytes int64",
+              "MaxUnverifiedBytes int64\n\tSuimyakuPipeline bool\n\tSuimyakuIdle chan<- struct{}")
+        patch(engine / "torrent.go", "ea6aeddee3aea25f1130b57ccdb60f158e78f4e0504f4ab1bf8848ed550fa80d",
+              "t.onPieceCompleted(piece)", "t.onPieceCompleted(piece)\n\t\tt.suimyakuNotifyIdle()")
         patch(engine / "peerconn.go", "9755ce4e6889097f7ccf0c9b419e36207b095180f3ad76e16ccb1b07a73a0841",
               'if c.isLowOnRequests() {\n\t\t\t\tc.onNeedUpdateRequests("Peer.receiveChunk deleted request")',
               'if c.isLowOnRequests() || (requested && c.suimyakuRefill()) {\n\t\t\t\tc.onNeedUpdateRequests("Peer.receiveChunk deleted request")')

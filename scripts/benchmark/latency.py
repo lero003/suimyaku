@@ -29,6 +29,11 @@ class DelayedPeer(run.Peer):
                     if size > 65536:
                         raise ValueError
                     msg = self.rfile.read(size)
+                    if getattr(self.server, "watch_window", False):
+                        if msg.startswith(b"\x04") and not hasattr(self.server, "first_have"):
+                            self.server.first_have = time.monotonic()
+                        if msg.startswith(b"\x06") and not hasattr(self.server, "first_request"):
+                            self.server.first_request = time.monotonic()
                     if not msg.startswith(b"\x06"):
                         continue
                     index, offset, count = struct.unpack(">III", msg[1:])
@@ -76,7 +81,11 @@ if __name__ == "__main__":
     parser.add_argument("--delay-ms", type=int, default=50, choices=range(0, 151), metavar="MS")
     parser.add_argument("--rate", type=int, default=48, choices=range(4, 257), metavar="MIB/S")
     parser.add_argument("--sources", type=int, default=1, choices=(1, 2, 4))
+    parser.add_argument("--window", action="store_true",
+                        help="split at the 64 MiB request window and time the second peer's first request")
     args = parser.parse_args()
+    if args.window and args.sources != 2:
+        parser.error("--window requires --sources 2")
     app = args.app.resolve()
     with (app / "Contents/Info.plist").open("rb") as f:
         if plistlib.load(f)["CFBundleIdentifier"] != "dev.suimyaku.localbench":
@@ -87,4 +96,14 @@ if __name__ == "__main__":
     with ExitStack() as stack:
         fixtures, peers = run.swarm(stack, 1, options, args.sources, peer_class=DelayedPeer)
         stack.callback(DelayedPeer.stop.set)
+        if args.window:
+            front, back = peers
+            front.bits = b"\xff" * 8 + bytes(run.COUNT // 8 - 8)
+            back.bits = bytes(8) + b"\xff" * (run.COUNT // 8 - 8)
+            back.watch_window = True
         run.sample(app, fixtures, peers, True, options)
+        if args.window:
+            if (back.connections != 1 or not hasattr(back, "first_have")
+                    or not hasattr(back, "first_request") or back.first_request < back.first_have):
+                raise SystemExit("Second peer was not waiting for verification")
+            print("first HAVE to first request ms", round((back.first_request - back.first_have) * 1000, 3))

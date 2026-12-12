@@ -112,18 +112,41 @@ func (t *Torrent) SuimyakuAvailable() (*roaring.Bitmap, SuimyakuSources) {
 	return ready, sources
 }
 
+func (c *PeerConn) suimyakuIdle() bool {
+	return c.wireState != nil && c.isLowOnRequests() && !c.wireState.PeerChoking() && c.peerHasWantedPieces()
+}
+
+// Called with the domain lock held after the pending set has been updated.
+// Never wait for the worker or issue requests on the verifier's stack.
+func (t *Torrent) suimyakuNotifyIdle() {
+	ch := t.cl.config.SuimyakuIdle
+	if ch == nil || len(ch) != 0 || len(t.conns) < 2 || t.connStats.BytesReadUsefulData.Int64() == 0 ||
+		t.dataDownloadDisallowed.Bool() || limiting(t.cl.config.DownloadRateLimiter) != nil {
+		return
+	}
+	for c := range t.conns {
+		if c.suimyakuIdle() {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+			return
+		}
+	}
+}
+
 // A verification can move previously unreachable pieces into the window.
 // Only reconsider idle peers, leaving outstanding requests untouched.
 func (t *Torrent) SuimyakuRefreshIdle() {
 	t.lockDomain()
 	defer t.unlockDomain()
-	if t.closed.IsSet() || t.dataDownloadDisallowed.Bool() || t.suimyakuFreeBlocks() <= 0 ||
+	if t.closed.IsSet() || len(t.conns) < 2 || t.dataDownloadDisallowed.Bool() || t.suimyakuFreeBlocks() <= 0 ||
 		limiting(t.cl.config.DownloadRateLimiter) != nil {
 		return
 	}
 	left := 8
 	for c := range t.conns {
-		if c.wireState == nil || !c.isLowOnRequests() || c.wireState.PeerChoking() || !c.peerHasWantedPieces() {
+		if !c.suimyakuIdle() {
 			continue
 		}
 		// Use the engine’s no-steal path for this opportunistic refill.

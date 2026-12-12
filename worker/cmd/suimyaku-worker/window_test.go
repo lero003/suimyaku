@@ -28,7 +28,10 @@ func windowReceiver(t *testing.T, pieces int) (*torrent.Torrent, *atomic.Int64, 
 }
 
 func loadReceiver(t *testing.T, pieces int, load string, down int) (*torrent.Torrent, *atomic.Int64, *atomic.Int64) {
-	cfg := fixtureConfig(t.TempDir(), false)
+	return configuredReceiver(t, fixtureConfig(t.TempDir(), false), pieces, load, down)
+}
+
+func configuredReceiver(t *testing.T, cfg *torrent.ClientConfig, pieces int, load string, down int) (*torrent.Torrent, *atomic.Int64, *atomic.Int64) {
 	if !configureLoad(cfg, load, true) {
 		t.Fatal(load)
 	}
@@ -467,12 +470,16 @@ func TestPipeline(t *testing.T) {
 // in the first half makes piece 64 requestable without any new HAVE or Unchoke message.
 func TestPipelineIdlePeer(t *testing.T) {
 	for _, mode := range []string{"standard", "high"} {
-		t.Run(mode, func(t *testing.T) { checkIdlePeer(t, mode) })
+		t.Run(mode, func(t *testing.T) { checkIdlePeer(t, mode, false) })
 	}
+	t.Run("limit-during-delay", func(t *testing.T) { checkIdlePeer(t, "high", true) })
 }
 
-func checkIdlePeer(t *testing.T, mode string) {
-	tr, _, _ := loadReceiver(t, 128, mode, 0)
+func checkIdlePeer(t *testing.T, mode string, limitDuringDelay bool) {
+	cfg := fixtureConfig(t.TempDir(), false)
+	var idle idleRefresh
+	idle.enable(cfg)
+	tr, _, _ := configuredReceiver(t, cfg, 128, mode, 0)
 	tr.DownloadPieces(0, 128)
 	back, reader := windowPeer(t, tr, 64, 128, true)
 	windowWait(t, func() bool {
@@ -501,8 +508,46 @@ func checkIdlePeer(t *testing.T, mode string) {
 			break
 		}
 	}
-	windowWait(t, func() bool { return tr.Stats().PiecesComplete >= 1 })
-	tr.SuimyakuRefreshIdle()
+	select {
+	case <-idle.wake:
+		idle.schedule()
+	case <-time.After(3 * time.Second):
+		t.Fatal("verification did not signal the idle peer")
+	}
+	start := time.Now()
+	if tr.Stats().PiecesComplete != 1 || idle.wake != nil {
+		t.Fatal("signal before completion or repeated wake during batch")
+	}
+	// Simulate another completion before the deadline.
+	select {
+	case cfg.SuimyakuIdle <- struct{}{}:
+	default:
+		t.Fatal("unexpected pending completion")
+	}
+	if limitDuringDelay {
+		cfg.DownloadRateLimiter.SetLimit(bytesRate(1 << 20))
+	}
+	<-idle.due
+	idle.run(tr)
+	if idle.due != nil || idle.wake == nil || len(idle.signal) != 0 {
+		t.Fatal("batch not drained or timer still armed")
+	}
+	if limitDuringDelay {
+		back.SetReadDeadline(time.Now().Add(120 * time.Millisecond))
+		for {
+			var m pp.Message
+			if err := reader.Decode(&m); errors.Is(err, os.ErrDeadlineExceeded) {
+				break
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if m.Type == pp.Request {
+				t.Fatal("refreshed a peer after a download cap was applied")
+			}
+		}
+		cfg.DownloadRateLimiter.SetLimit(bytesRate(0))
+		idle.run(tr) // Existing polling fallback after the cap is lifted.
+	}
 	back.SetReadDeadline(time.Now().Add(3 * time.Second))
 	for {
 		var m pp.Message
@@ -513,7 +558,61 @@ func checkIdlePeer(t *testing.T, mode string) {
 			if m.Index < 64 || m.Length != 16<<10 {
 				t.Fatal(m)
 			}
+			t.Logf("completion signal to next TCP request: %.3f ms", time.Since(start).Seconds()*1000)
 			break
 		}
 	}
+}
+
+// If the prefix arrives first, the unavailable tail fills the request
+// window. The second bitfield changes the order but only wakes its owner.
+func TestIdlePrefixFirst(t *testing.T) {
+	cfg := fixtureConfig(t.TempDir(), false)
+	var idle idleRefresh
+	idle.enable(cfg)
+	tr, held, _ := configuredReceiver(t, cfg, 192, "standard", 0)
+	tr.DownloadPieces(0, 192)
+	front, reader := windowPeer(t, tr, 0, 64, true)
+	windowWait(t, func() bool {
+		h, sources := tr.SuimyakuAvailable()
+		return len(sources) == 1 && h != nil && h.GetCardinality() == 64
+	})
+	windowPeer(t, tr, 64, 192, true)
+	windowWait(t, func() bool {
+		h, sources := tr.SuimyakuAvailable()
+		return len(sources) == 2 && h == nil
+	})
+	if held.Load() != 0 {
+		t.Fatal("fixture did not reproduce idle prefix")
+	}
+	stats := tr.Stats()
+	idle.poll(tr, &stats, 1024, true)
+	idle.poll(tr, &stats, 0, false)
+	if !idle.last.IsZero() {
+		t.Fatal("early scan while capped or without a blocking gap")
+	}
+	idle.poll(tr, &stats, 0, true)
+	first := idle.last
+	idle.poll(tr, &stats, 0, true)
+	if first.IsZero() || first != idle.last {
+		t.Fatal("expected one startup scan")
+	}
+	front.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		var m pp.Message
+		if err := reader.Decode(&m); err != nil {
+			t.Fatal(err)
+		}
+		if m.Type != pp.Request {
+			continue
+		}
+		if m.Index >= 64 || m.Length != 16<<10 {
+			t.Fatal(m)
+		}
+		if _, err := front.Write((pp.Message{Type: pp.Piece, Index: m.Index, Begin: m.Begin, Piece: make([]byte, m.Length)}).MustMarshalBinary()); err != nil {
+			t.Fatal(err)
+		}
+		break
+	}
+	windowWait(t, func() bool { s := tr.Stats(); return s.BytesReadUsefulData.Int64() == 16<<10 })
 }

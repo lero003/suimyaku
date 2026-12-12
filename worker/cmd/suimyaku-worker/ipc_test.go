@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/RoaringBitmap/roaring/v2"
@@ -109,6 +110,31 @@ func TestLiveBandwidth(t *testing.T) {
 			t.Fatal("invalid rate frame")
 		}
 	}
+}
+
+func TestIdleRefreshReset(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var r idleRefresh
+		cfg := &torrent.ClientConfig{}
+		r.enable(cfg)
+		cfg.SuimyakuIdle <- struct{}{}
+		<-r.wake
+		r.schedule()
+		time.Sleep(40 * time.Millisecond)
+		cfg.SuimyakuIdle <- struct{}{}
+		r.reset() // A download limit took effect with a second completion pending.
+		if r.due != nil || r.wake == nil || len(r.signal) != 0 || !r.last.IsZero() {
+			t.Fatal("cancelled batch left work pending or delayed the fallback")
+		}
+		cfg.SuimyakuIdle <- struct{}{}
+		<-r.wake
+		start := time.Now()
+		r.schedule()
+		<-r.due
+		if time.Since(start) != 50*time.Millisecond {
+			t.Fatal("a stale timer fired in the new batch")
+		}
+	})
 }
 
 func TestLiveBandwidthPendingUpload(t *testing.T) {

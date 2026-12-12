@@ -7,6 +7,10 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+# 10b7ffb includes peer replacement recovery but still relies on polling.
+IDLE_BUILDS = ("v0.9.4", "10b7ffb", "current")
+LOAD_BUILDS = ("v0.9.1", "v0.9.2", "v0.9.3", *IDLE_BUILDS)
+BUILDS = ("v0.6.0", "v0.8.0", "v0.9.0", *LOAD_BUILDS, "seed")
 
 
 def replace(path, old, new):
@@ -17,8 +21,8 @@ def replace(path, old, new):
 
 
 def build(which, limits=False, io=False):
-    if which not in ("v0.6.0", "v0.8.0", "v0.9.0", "v0.9.1", "v0.9.2", "v0.9.3", "current", "seed"):
-        raise SystemExit("Expected v0.6.0, v0.8.0, v0.9.0, v0.9.1, v0.9.2, v0.9.3, current or seed")
+    if which not in BUILDS:
+        raise SystemExit("Expected one of " + ", ".join(BUILDS))
     (ROOT / ".build").mkdir(exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=f"trial-{which}-", dir=ROOT / ".build"))
     if which in ("current", "seed"):
@@ -32,8 +36,8 @@ def build(which, limits=False, io=False):
         (work / "src.tar").unlink()
     src = work / "app/Sources"
     if limits:
-        if which not in ("v0.9.1", "v0.9.2", "v0.9.3", "current"):
-            raise SystemExit("Limits trial requires v0.9.1, v0.9.2, v0.9.3 or current")
+        if which not in LOAD_BUILDS:
+            raise SystemExit("Limits trial requires one of " + ", ".join(LOAD_BUILDS))
         shutil.copy(Path(__file__).with_name("LimitsTrial.swift"), src / "SuimyakuApp.swift")
         queue = src / "TransferQueue.swift"
         confirm = next(line for line in queue.read_text().splitlines()
@@ -54,7 +58,7 @@ def build(which, limits=False, io=False):
                 '    if status.result == "ready" {\n      markTrial("ready")')
         replace(src / "TransferQueue.swift", '      try VerifiedExport.run(',
                 '      markTrial("export-\\(job.id)")\n      defer { markTrial("published-\\(job.id)") }\n      try VerifiedExport.run(')
-        if which not in ("v0.9.1", "v0.9.2", "v0.9.3", "current"):
+        if which not in LOAD_BUILDS:
             replace(src / "Trial.swift", 'if CommandLine.arguments.contains("--high") { settings.connectionLoad = .high }',
                     'if CommandLine.arguments.contains("--high") { throw ProbeError.request }')
         if which == "v0.6.0":
@@ -66,8 +70,8 @@ def build(which, limits=False, io=False):
     makefile.write_text(makefile.read_text().replace("dev.suimyaku.review", bundle))
     go = work / "worker/cmd/suimyaku-worker"
     if io:
-        if which not in ("v0.9.1", "v0.9.2", "v0.9.3", "current"):
-            raise SystemExit("I/O trial requires v0.9.1, v0.9.2, v0.9.3 or current")
+        if which not in LOAD_BUILDS:
+            raise SystemExit("I/O trial requires one of " + ", ".join(LOAD_BUILDS))
         # Only the disposable build records every worker from the first poll.
         replace(go / "download.go", "includePeers := false", "includePeers := true")
         replace(go / "download.go", "includePeers = req.IncludePeers", "includePeers = true")
@@ -85,6 +89,24 @@ def build(which, limits=False, io=False):
         replace(src / "TransferSession.swift", "let Hits, Misses", "let StateUS, Hits, Misses")
         replace(src / "TransferQueue.swift", 'markTrial("ready")',
                 'markTrial("ready")\n      if let p = status.Performance { print("IO", p.Hits, p.Misses, p.BrokerUS, p.LockUS, p.StateUS, ' + queue_us + ') }')
+        if which in IDLE_BUILDS:
+            # One worker per process. Only the status loop calls the refresh
+            # method and reads these counters. Never export peer identifiers.
+            engine = work / "scripts/torrent-window.go"
+            replace(engine, "package torrent", 'package torrent\nimport trialTime "time"')
+            replace(engine, "func (t *Torrent) SuimyakuRefreshIdle() {\n\tt.lockDomain()", """
+var TrialRefreshCount, TrialRefreshWaitNS int64
+func (t *Torrent) SuimyakuRefreshIdle() {
+    start := trialTime.Now()
+    t.lockDomain()
+    TrialRefreshWaitNS += trialTime.Since(start).Nanoseconds()
+    TrialRefreshCount++""")
+            replace(go / "performance.go", "StateUS int64", "StateUS, RefreshCount, RefreshWaitUS int64")
+            replace(go / "performance.go", "out.StateUS =",
+                    "out.RefreshCount, out.RefreshWaitUS = torrent.TrialRefreshCount, torrent.TrialRefreshWaitNS/1000\n out.StateUS =")
+            replace(src / "TransferSession.swift", "let StateUS,", "let RefreshCount, RefreshWaitUS, StateUS,")
+            replace(src / "TransferQueue.swift", 'print("IO",',
+                    'print("REFRESH", p.RefreshCount, p.RefreshWaitUS)\n        print("IO",')
     test = (go / "download_test.go").read_text()
     fixture = test[test.index("type fixtureNetwork struct"):test.index("func TestPrivateTrackerTransfer")]
     (go / "local_trial.go").write_text('''package main

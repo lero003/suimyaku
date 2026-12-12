@@ -185,7 +185,7 @@ def sample(app, fixtures, peers, hidden, options):
                     next_tail_sample += 5
                 if steady:
                     payload.append((t, peers[0].sent))
-                if "--many" in options:
+                if "--many" in options or "--split" in options:
                     counts = tools["descriptors"](pid for group in groups.values() for pid, _ in group)
                     if len(counts) == len(groups["worker"]) + 1 and groups["worker"]:
                         fd_samples.append((sum(counts.values()), len(groups["worker"])))
@@ -221,6 +221,11 @@ def sample(app, fixtures, peers, hidden, options):
             if hasattr(peer, "prefix") and peer.first < peer.prefix.last:
                 raise SystemExit("Tail sent before full prefix coverage")
         print("sources", len(peers), "unique bytes", covered, "duplicate bytes", duplicates)
+        refresh = [list(map(int, line.split()[1:])) for line in output.splitlines() if line.startswith("REFRESH ")]
+        if refresh:
+            if len(refresh) != jobs or not fd_samples:
+                raise SystemExit("Incomplete refresh diagnostics")
+            print("refreshes lock_wait_us", *map(sum, zip(*refresh)), "max_fds", max(fd_samples)[0])
     if "--many" in options:
         counters = [list(map(int, line.split()[1:])) for line in output.splitlines() if line.startswith("IO ")]
         if len(counters) != jobs or not fd_samples:
@@ -247,6 +252,9 @@ def sample(app, fixtures, peers, hidden, options):
         if "--sharing" in options:
             print("first job s", round(marks["first-job"] - marks["start"], 3))
         print("per-source MiB", *(round(p.sent / MIB, 2) for p in peers))
+        if "--split" in options:
+            print("start to first send s", round(min(p.first for p in peers) - marks["start"], 3),
+                  "last send to ready s", round(marks["ready"] - max(p.last for p in peers), 3))
         span = max(p.last for p in peers) - min(p.first for p in peers)
         print("source send span s", round(span, 3), "aggregate MiB/s", round(COUNT * jobs / span, 2),
               "start to last publish s", round(max(ends.values()) - marks["start"], 3))
