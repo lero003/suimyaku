@@ -77,6 +77,7 @@ enum TransferSession {
   }
   static func receive(
     id: UUID, input: Data?, metadata: TorrentMetadata?, selection: Set<Int>, plan: WorkerPlan, rehash: Bool = false,
+    seed: SavedSeedSource? = nil,
     statusOptions: @Sendable () async -> (WorkerLimits?, Bool) = { (nil, false) },
     update: @Sendable (WorkerStatus) async throws -> Bool
   ) async throws {
@@ -93,14 +94,15 @@ enum TransferSession {
     try FileManager.default.createDirectory(
       at: shared, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     let magnet = !plan.magnet.isEmpty
-    guard magnet == (input == nil),
+    guard seed == nil || (!magnet && !rehash), magnet == (input == nil),
       input.map({ (1...TorrentMetadata.maxBytes).contains($0.count) }) ?? !rehash
     else { throw ProbeError.request }
     let endpoint = try ipc
     try FileManager.default.createDirectory(at: endpoint, withIntermediateDirectories: true,
       attributes: [.posixPermissions: 0o700])
     let broker = try await BlockingIO.run { _ in
-      try StorageBroker(root: shared, id: id, metadata: metadata, selection: selection, readOnly: rehash)
+      if let seed { return StorageBroker(seed: seed) }
+      return try StorageBroker(root: shared, id: id, metadata: metadata, selection: selection, readOnly: rehash)
     }
     var request = plan
     request.resume = broker.hasPriorData
@@ -112,10 +114,16 @@ enum TransferSession {
       defer { shutdown(channel.connection, SHUT_RDWR) }
       let started = SuspendingClock.now
       var lastLimits: WorkerLimits? = WorkerLimits(down: plan.downBPS, up: plan.upBPS)
-      var op = rehash ? "rehash" : "download"
+      var op = seed != nil ? "seed" : (rehash ? "rehash" : "download")
+      var cursor = 0
       while true {
         try Task.checkCancellation()
         let initial = op != "status"
+        if let seed {
+          let start = cursor
+          cursor = try await BlockingIO.run { _ in try seed.checkFiles(from: start) }
+          try Task.checkCancellation()
+        }
         let (limits, details) = initial || rehash ? (nil, false) : await statusOptions()
         let command = Command(
           op: op, jobID: key, planBytes: initial ? encoded.count : 0,
@@ -133,7 +141,10 @@ enum TransferSession {
           try checkMetadataWait(started.duration(to: .now), status: reply.result)
         }
         switch reply.result {
-        case "resolved", "ready", "receiving", "metadata", "checking", "checked", "retryTracker":
+        case "seedChanged": throw TransferError("保存済みデータを検証できないためシードを停止しました。")
+        case "resolved", "ready", "receiving", "metadata", "checking", "checked", "retryTracker", "seeding":
+          guard reply.result == "retryTracker" || (reply.result == "seeding") == (seed != nil)
+          else { throw ProbeError.reply }
           if try await !update(reply) { return }
         case "space": throw TransferError("Stagingの空き容量が2 GiB未満です。")
         case "proxyFailed" where plan.socks5Port != 0, "trackerFailed" where plan.socks5Port != 0:

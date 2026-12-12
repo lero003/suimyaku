@@ -16,8 +16,10 @@ struct TransfersView: View {
   @State private var searchText = ""
   @FocusState private var searchFocused: Bool
   @State private var setup: TransferJob?
+  @State private var seedTarget: TransferJob?
   @State private var bandwidth: TransferJob?
   @State private var deletionTarget: TransferJob?
+  @State private var batchRemoval: Set<UUID>?
   @State private var confirmingClearCompleted = false
   @State private var clearCandidates = Set<UUID>()
   @State private var comparingHash = ""
@@ -101,21 +103,18 @@ struct TransfersView: View {
         }
       }
       .onChange(of: filteredJobs.map(\.id)) { _, visibleIDs in
-        if let id = commands.selectedJobID, !visibleIDs.contains(id) {
-          if pendingMagnetSetup == id, queue.job(id)?.phase == .configure, !searchFocused {
-            selectImported(id)
-          } else {
-            commands.selectedJobID = nil
-          }
+        if let id = pendingMagnetSetup, commands.selectedJobID == id,
+          !visibleIDs.contains(id), queue.job(id)?.phase == .configure, !searchFocused {
+          selectImported(id)
+        } else {
+          commands.selectedJobIDs.formIntersection(visibleIDs)
         }
       }
       .onChange(of: commands.requestFocusSearchCount) {
         if !queue.jobs.isEmpty { searchFocused = true }
       }
       .onChange(of: commands.requestDeleteCount) {
-        if let job = selectedJob, !queue.isRunning(job.id) {
-          deletionTarget = job
-        }
+        requestRemoval(commands.selectedJobIDs)
       }
       .onChange(of: commands.requestConfigureSelectedCount) {
         if let job = selectedJob, !queue.isRunning(job.id), job.magnet == nil, !job.published {
@@ -189,6 +188,7 @@ struct TransfersView: View {
       pendingMagnetSetup = nil
       commands.selectedJobID = nil
       deletionTarget = nil
+      batchRemoval = nil
     }
   }
 
@@ -292,6 +292,9 @@ struct TransfersView: View {
   private var transferSheets: some View {
     importControls
       .sheet(isPresented: $commands.showHistory) { DownloadHistorySheet(queue: queue) }
+      .sheet(item: $seedTarget) { job in
+        SeedSheet(queue: queue, job: job)
+      }
       .sheet(item: $bandwidth) { job in
         JobBandwidthSheet(queue: queue, job: job)
       }
@@ -322,6 +325,22 @@ struct TransfersView: View {
         } else {
           Text("「\(job.title)」を削除します。書き出したファイルは保存先に残ります。")
         }
+      }
+      .confirmationDialog("選択したジョブを一覧から削除", isPresented: Binding(
+        get: { batchRemoval != nil }, set: { if !$0 { batchRemoval = nil } }
+      ), presenting: batchRemoval) { ids in
+        Button("\(ids.count)件を一覧から削除", role: .destructive) {
+          Task {
+            do {
+              try await queue.removeFromList(ids)
+              commands.selectedJobIDs.subtract(ids)
+            } catch { queue.notice = error.localizedDescription }
+          }
+        }
+      } message: { ids in
+        let unfinished = queue.jobs.filter { ids.contains($0.id) && !$0.published }.count
+        let warning = unfinished > 0 ? "未完了の\(unfinished)件は再開できなくなります。" : ""
+        Text("\(warning)保存先のファイル、Staging、ダウンロード履歴は残ります。対象のSHA-256記録と診断履歴は削除されます。")
       }
       .confirmationDialog("完了済みを整理", isPresented: $confirmingClearCompleted) {
         Button("一覧から\(clearCandidates.count)件を外す", role: .destructive) {
@@ -390,7 +409,11 @@ struct TransfersView: View {
 
       Spacer(minLength: 12)
 
-      if queue.completedRemovableIDs.count > 0 {
+      if commands.selectedJobIDs.count > 1 {
+        Text("\(commands.selectedJobIDs.count)件を選択中")
+          .uiFont(.caption, monospacedDigit: true)
+          .help("Shiftクリックで範囲選択、⌘クリックで個別に選択・解除")
+      } else if queue.completedRemovableIDs.count > 0 {
         Button {
           clearCandidates = queue.completedRemovableIDs
           confirmingClearCompleted = true
@@ -493,14 +516,14 @@ struct TransfersView: View {
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
     } else {
-      List(selection: $commands.selectedJobID) {
+      List(selection: $commands.selectedJobIDs) {
         ForEach(filteredJobs) { row in
           TransferRowView(
             job: row,
             metrics: queue.metrics[row.id],
             speedSeries: queue.speeds[row.id],
             isRunning: queue.isRunning(row.id),
-            isSelected: commands.selectedJobID == row.id,
+            isSelected: commands.selectedJobIDs.contains(row.id),
             onPrimaryAction: { toggleRunState(row) },
             onConfigure: { configure(row) },
             onReveal: { queue.revealInFinder(row.id) }
@@ -660,6 +683,32 @@ struct TransfersView: View {
       .padding(.horizontal, 14)
       .padding(.vertical, 8)
       .background(SuimyakuTheme.stream.opacity(0.08))
+    } else if row.canSeed || row.phase == .seeding {
+      HStack(spacing: 8) {
+        Image(systemName: "arrow.up.circle").foregroundStyle(SuimyakuTheme.stream)
+        if let session = queue.seedSessions[row.id] {
+          let sent = max(0, row.uploaded - session.initial)
+          let ratio = Double(sent) / Double(max(1, row.total))
+          let minutes = queue.metrics[row.id]?.seedMinutes ?? 0
+          Text("今回の送信 \(UIFormat.bytes(sent)) · 比率 \(ratio, specifier: "%.2f") · \(minutes)分")
+            .monospacedDigit()
+          Spacer()
+          Text(session.limit.rawValue).foregroundStyle(.secondary)
+          Button("シードを停止") { queue.pause(row.id) }
+        } else if row.phase == .seeding {
+          Text("シード前の照合中 \(UIFormat.percent(queue.metrics[row.id]?.verification ?? 0))")
+          Spacer()
+          Button("中止") { queue.pause(row.id) }
+        } else {
+          Text("全ファイルを保存したジョブはシードできます。")
+          Spacer()
+          Button("シードを開始…") { seedTarget = row }.disabled(queue.isRunning(row.id))
+        }
+      }
+      .uiFont(.caption)
+      .controlSize(.small)
+      .padding(.horizontal, 14).padding(.vertical, 8)
+      .background(SuimyakuTheme.stream.opacity(0.07))
     } else if row.phase == .verifying || (row.phase == .checking && row.stagingCleared == true) {
       let metrics = queue.metrics[row.id]
       let progress = row.phase == .verifying
@@ -857,12 +906,13 @@ struct TransfersView: View {
       .disabled(selectedJob?.bookmark == nil)
 
       Button {
-        deletionTarget = selectedJob
+        requestRemoval(commands.selectedJobIDs)
       } label: {
         Label("削除", systemImage: "trash")
       }
-      .help("ジョブを削除 (⌘⌫)")
-      .disabled(selectedJob == nil || selectedJob.map { queue.isRunning($0.id) } == true)
+      .help(commands.selectedJobIDs.contains(where: queue.isRunning)
+        ? "選択したジョブを停止してから削除できます" : "選択したジョブを削除 (⌘⌫)")
+      .disabled(!queue.canRemove(commands.selectedJobIDs))
     }
 
     ToolbarItem(placement: .automatic) {
@@ -877,7 +927,11 @@ struct TransfersView: View {
 
   @ViewBuilder
   private func contextMenuItems(for row: TransferJob) -> some View {
-    if row.phase == .configure {
+    if row.canSeed {
+      Button("シードを開始…") { seedTarget = row }.disabled(queue.isRunning(row.id))
+    } else if row.phase == .seeding {
+      Button("シードを停止") { queue.pause(row.id) }
+    } else if row.phase == .configure {
       Button("ファイルと保存先を選ぶ…") { configure(row) }
     } else if row.canPause {
       Button("一時停止") { queue.pause(row.id) }
@@ -916,11 +970,11 @@ struct TransfersView: View {
 
     Divider()
 
-    Button("削除…", role: .destructive) {
-      commands.selectedJobID = row.id
-      deletionTarget = row
+    let targets: Set<UUID> = commands.selectedJobIDs.contains(row.id) ? commands.selectedJobIDs : [row.id]
+    Button(targets.count > 1 ? "選択した\(targets.count)件を削除…" : "削除…", role: .destructive) {
+      requestRemoval(targets)
     }
-    .disabled(queue.isRunning(row.id))
+    .disabled(!queue.canRemove(targets))
   }
 
   nonisolated private static func usage(check: BlockingIO.Check) throws -> Int64 {
@@ -1003,6 +1057,12 @@ struct TransfersView: View {
       searchText = ""
     }
     commands.selectedJobID = id
+  }
+
+  private func requestRemoval(_ ids: Set<UUID>) {
+    guard queue.canRemove(ids) else { return }
+    if ids.count > 1 { batchRemoval = ids }
+    else { deletionTarget = queue.job(ids.first) }
   }
 
   private func remove(_ id: UUID, staging: Bool) {

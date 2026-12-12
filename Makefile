@@ -169,3 +169,9 @@ fd-checks:
 	codesign --force --sign - --options runtime --entitlements "$(FD_DIR)/Main.entitlements" "$(FD_APP)"
 	codesign --verify --deep --strict "$(FD_APP)"
 	"$(FD_APP)/Contents/MacOS/TransferChecks" --fd-probe
+
+.PHONY: selection-checks
+selection-checks:
+	mkdir -p .build/ui-tests
+	xcrun swiftc -swift-version 6 -import-objc-header "$(SWIFT_HEADER)" -target $$(uname -m)-apple-macos26.0 -parse-as-library $(filter-out app/Sources/SuimyakuApp.swift,$(SWIFT)) tests/ui/Selection.swift -o .build/ui-tests/selection
+	.build/ui-tests/selection

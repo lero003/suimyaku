@@ -267,6 +267,49 @@ extension TransferChecks {
     }
     try require(receipt.summary == summary && receipt.digests.count == 1, "receipt summary mismatch")
 
+    // Use a loopback URL rejected by the production network policy and disable
+    // discovery. An announce URL is outside the hashed info dictionary.
+    let tracker = "http://127.0.0.1:1/announce"
+    let fixture = Data("d8:announce\(tracker.utf8.count):\(tracker)".utf8) + rawA.dropFirst()
+    try fixture.write(to: queue.inputURL(idA))
+    settings.concurrency = 2
+    settings.upKiB = 100
+    settings.downKiB = 200
+    try queue.applySettings(settings)
+    queue.startSeed(idA, limit: .hour)
+    try require(!queue.canRemove([idA, idB]), "allowed active batch")
+    var refused = false
+    do { try await queue.removeFromList([idA, idB]) } catch { refused = true }
+    try require(refused && queue.jobs.count == 2, "partially deleted active selection")
+    try await wait(queue, id: idA) { _ in queue.metrics[idA]?.exportStage == nil
+      && queue.metrics[idA] != nil || !queue.isRunning(idA) }
+    try require(queue.isRunning(idA) && queue.seedSessions[idA] != nil,
+      "seed worker failed: \(queue.notice ?? "no status")")
+    try require(queue.completedRemovableIDs.isEmpty && queue.limits(for: idA)?.down == 0,
+      "active seed removable or has down share")
+    try require(queue.limits(for: idB) == WorkerLimits(down: 200 * 1024, up: 50 * 1024), "incorrect seed bandwidth")
+    try require(!fm.fileExists(atPath: stageA.path), "seed recreated staging")
+    queue.checkpoint()
+    let crashRoot = root.appendingPathComponent("interrupted")
+    try fm.createDirectory(at: crashRoot, withIntermediateDirectories: true)
+    try fm.copyItem(at: journal.appendingPathComponent("queue.json"), to: crashRoot.appendingPathComponent("queue.json"))
+    let recovered = TransferQueue(root: crashRoot)
+    recovered.load()
+    try require(recovered.job(idA)?.phase == .complete && !recovered.hasWorkers, "restarted a seed automatically")
+    queue.pauseAll()
+    try await wait(queue, id: idA) { $0.phase == .complete && !queue.isRunning(idA) }
+    let file = output.appendingPathComponent("DoneItem/done.txt")
+    queue.startSeed(idA, limit: .manual)
+    try await wait(queue, id: idA) { _ in queue.seedSessions[idA] != nil || !queue.isRunning(idA) }
+    try require(queue.isRunning(idA), "seed restart failed")
+    try Data(repeating: 9, count: dataA.count).write(to: file, options: .atomic)
+    try await wait(queue, id: idA) { $0.phase == .complete && !queue.isRunning(idA) }
+    try require(queue.notice != nil && !fm.fileExists(atPath: stageA.path), "change did not halt seed")
+    queue.notice = nil
+    queue.startSeed(idA, limit: .ratio)
+    try await wait(queue, id: idA) { $0.phase == .complete && !queue.isRunning(idA) }
+    try require(try Data(contentsOf: file) != dataA && queue.notice != nil, "seed repaired or accepted changed output")
+    try dataA.write(to: file)
     try await queue.clearCompleted([idB])
     try require(queue.job(idA) != nil && queue.job(idB) != nil, "removed an unconfirmed or unfinished job")
     try await queue.clearCompleted(queue.completedRemovableIDs)
@@ -279,6 +322,17 @@ extension TransferChecks {
       !fm.fileExists(atPath: ExportReceipt.location(journal, idA).path),
       "clearCompleted left orphaned export receipt"
     )
+    let idC = try await queue.importTorrent(torrentA)
+    let stageB = try TransferSession.shared.appendingPathComponent(idB.uuidString.lowercased())
+    defer { try? fm.removeItem(at: stageB) }
+    try fm.createDirectory(at: stageB, withIntermediateDirectories: true)
+    let marker = stageB.appendingPathComponent("marker")
+    try dataB.write(to: marker)
+    try require(!queue.canRemove([idB, idA]), "included stale selection")
+    try await queue.removeFromList([idB, idC])
+    try require(queue.jobs.isEmpty && queue.history.contains { $0.id == idA }, "batch list removal lost history")
+    try require(try Data(contentsOf: marker) == dataB && Data(contentsOf: savedFile) == dataA, "batch removed payloads")
+    print("OK: seed IPC, stop/restart, change detection, bandwidth, interrupted journal and batch list removal")
     print("OK: checkProxy worker IPC fail-closed, exportReceipt provenance, and clearCompleted")
   }
 }

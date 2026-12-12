@@ -64,9 +64,9 @@ func readRequest(reader *bufio.Reader) (request, error) {
 	if (req.IncludePeers && req.Op != "status") || (req.Limits != nil && (req.Op != "status" || !req.Limits.valid())) {
 		return request{}, errProtocol
 	}
-	if req.Op == "download" || req.Op == "rehash" {
+	if req.Op == "download" || req.Op == "rehash" || req.Op == "seed" {
 		if req.PlanBytes < 1 || req.PlanBytes > maxPlan || req.TorrentBytes < 0 ||
-			req.TorrentBytes > maxTorrent || (req.Op == "rehash" && req.TorrentBytes == 0) {
+			req.TorrentBytes > maxTorrent || (req.Op != "download" && req.TorrentBytes == 0) {
 			return request{}, errProtocol
 		}
 	} else if req.Op == "checkProxy" {

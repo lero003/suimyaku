@@ -249,7 +249,7 @@ private struct SuimyakuCommands: Commands {
         commands.requestDeleteSelected()
       }
       .keyboardShortcut(.delete, modifiers: .command)
-      .disabled(selectedJob == nil || selectedJob.map { queue.isRunning($0.id) } == true)
+      .disabled(!queue.canRemove(commands.selectedJobIDs))
     }
 
     CommandGroup(after: .sidebar) {

@@ -22,7 +22,7 @@ func TestTransferFrames(t *testing.T) {
 	for _, invalid := range []string{
 		ipcHeader("download", 0, 1), ipcHeader("download", -1, 1),
 		ipcHeader("download", 1, -1), ipcHeader("download", maxPlan+1, 0),
-		ipcHeader("download", 1, maxTorrent+1), ipcHeader("rehash", 1, 0),
+		ipcHeader("download", 1, maxTorrent+1), ipcHeader("rehash", 1, 0), ipcHeader("seed", 1, 0),
 		ipcHeader("status", 0, 1), ipcHeader("status", 4, 0),
 		strings.Repeat(" ", maxFrame) + ipcHeader("status", 0, 0),
 	} {
@@ -132,7 +132,7 @@ func TestLiveBandwidthPendingUpload(t *testing.T) {
 }
 
 func TestPeerDetailOptIn(t *testing.T) {
-	for _, op := range []string{"status", "download", "rehash"} {
+	for _, op := range []string{"status", "download", "rehash", "seed"} {
 		n := 0
 		if op != "status" {
 			n = 20

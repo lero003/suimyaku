@@ -206,6 +206,9 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	var spec torrent.TorrentSpec
 	private := false
 	metadataOnly := plan.Magnet != ""
+	if input.seed && (metadataOnly || checkOnly || plan.Resume || input.broker == nil || plan.DownBPS != 0) {
+		return failed("invalid")
+	}
 	if metadataOnly {
 		m, err := torrent.TorrentSpecFromMagnetUri(plan.Magnet)
 		if err != nil {
@@ -227,6 +230,25 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		if err != nil || !info.HasV1() || info.PieceLength <= 0 || !compatibleLayout(&info) {
 			return failed("invalid")
 		}
+		if input.seed {
+			remaining := make(map[string]bool)
+			for f := range info.UpvertedV1Files() {
+				if !strings.Contains(f.Attr, "p") {
+					remaining[keyedPath(strings.Join(f.PathComponents(&info), "/"))] = true
+				}
+			}
+			if len(remaining) == 0 || len(remaining) != len(plan.Selected) {
+				return failed("invalid")
+			}
+			for _, name := range plan.Selected {
+				delete(remaining, name)
+			}
+			if len(remaining) != 0 {
+				return failed("invalid")
+			}
+			spec.DisallowDataDownload = true
+			spec.DisableInitialPieceCheck = true
+		}
 		private = info.Private != nil && *info.Private
 		spec.InfoBytes = mi.InfoBytes
 		spec.PieceLayers = mi.PieceLayers
@@ -237,6 +259,9 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	}
 	if spec.InfoHash.HexString() != plan.Hash {
 		return failed("invalid")
+	}
+	if input.seed && len(spec.Trackers) == 0 && !plan.Discovery {
+		return failed("noTracker")
 	}
 	allTrackers := spec.Trackers
 	// Before a magnet's privacy flag is known, prefer its designated tracker.
@@ -357,6 +382,13 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		return failed("storage")
 	}
 	defer store.Close()
+	if input.seed {
+		s, ok := store.(*fdStore)
+		if !ok {
+			return failed("storage")
+		}
+		s.readOnly, s.seed = true, true
+	}
 	cfg.DefaultStorage = store
 	cl, err := torrent.NewClient(cfg)
 	if err != nil {
@@ -373,6 +405,9 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	t, _, err := cl.AddTorrentSpec(&spec)
 	if err != nil {
 		return failed("invalid")
+	}
+	if input.seed && !t.Complete().Bool() {
+		return failed("storage")
 	}
 	var announceDone chan struct{}
 	if restricted {
@@ -425,6 +460,31 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 				return err
 			default:
 			}
+			if err := send(); err != nil {
+				return err
+			}
+			if err := waitStatus(); err != nil {
+				return err
+			}
+		}
+	}
+	if input.seed {
+		status.Result = "seeding"
+		for {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-announceDone:
+				return rotate()
+			default:
+			}
+			if store.(*fdStore).seedFailed.Load() || !t.Complete().Bool() {
+				return failed("seedChanged")
+			}
+			stats := t.Stats()
+			status.Peers = stats.ActivePeers
+			updatePeers()
+			status.Uploaded = stats.BytesWrittenData.Int64()
 			if err := send(); err != nil {
 				return err
 			}

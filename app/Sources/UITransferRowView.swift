@@ -71,7 +71,10 @@ struct TransferRowView: View {
     case .failed:
       if let msg = job.message, !msg.isEmpty { return msg }
       return "\(UIFormat.bytes(job.completed)) / \(UIFormat.bytes(job.total))"
-    case .downloading, .queued, .paused, .seeding:
+    case .seeding:
+      if let message = job.message { return message }
+      return "送信合計 \(UIFormat.bytes(job.uploaded))"
+    case .downloading, .queued, .paused:
       let base =
         "\(UIFormat.bytes(job.completed)) / \(UIFormat.bytes(job.total)) (\(UIFormat.percent(progressFraction)))"
       if let eta = UIFormat.receptionEstimate(job, series: speedSeries, compact: true) {

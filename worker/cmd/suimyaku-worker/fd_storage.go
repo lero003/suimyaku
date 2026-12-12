@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anacrolix/torrent/metainfo"
@@ -84,6 +85,9 @@ type fdEntry struct {
 }
 
 type fdStore struct {
+	seed         bool
+	seedFailed   atomic.Bool
+	seedIO       sync.Mutex
 	socket       *net.UnixConn
 	job          uint32
 	limit        int
@@ -110,8 +114,15 @@ func (s *fdStore) OpenTorrent(ctx context.Context, info *metainfo.Info, _ metain
 		s.padding = append(s.padding, strings.Contains(file.Attr, "p"))
 		s.ends = append(s.ends, file.TorrentOffset+file.Length)
 	}
-	s.writable = !s.readOnly
+	s.writable = !s.readOnly && !s.seed
 	s.pieces = make([]storage.Completion, info.NumPieces())
+	if s.seed {
+		// The controller already verified the complete saved output and
+		// provides only blocks from the matching piece, never a descriptor.
+		for i := range s.pieces {
+			s.pieces[i] = storage.Completion{Ok: true, Complete: true}
+		}
+	}
 	stop := context.AfterFunc(ctx, func() { s.socket.Close(); s.close() })
 	return storage.TorrentImpl{
 		Piece: func(p metainfo.Piece) storage.PieceImpl { return fdPiece{s, p} },
@@ -164,7 +175,7 @@ func (s *fdStore) acquire(index int, write bool) (*fdEntry, error) {
 		return nil, os.ErrClosed
 	default:
 	}
-	if s.metadataOnly || (write && !s.writable) {
+	if s.seed || s.metadataOnly || (write && !s.writable) {
 		return nil, os.ErrPermission
 	}
 	for i, e := range s.lru {
@@ -227,6 +238,12 @@ func (f fdPiece) ReadAt(b []byte, off int64) (int, error)  { return f.transfer(b
 func (f fdPiece) WriteAt(b []byte, off int64) (int, error) { return f.transfer(b, off, true) }
 
 func (f fdPiece) transfer(b []byte, off int64, write bool) (int, error) {
+	if f.s.seed {
+		if write {
+			return 0, os.ErrPermission
+		}
+		return f.seedRead(b, off)
+	}
 	if off < 0 || int64(len(b)) > f.p.Length()-off {
 		return 0, os.ErrInvalid
 	}
@@ -269,4 +286,42 @@ func (f fdPiece) transfer(b []byte, off int64, write bool) (int, error) {
 		b, position = b[n:], position+int64(n)
 	}
 	return total, nil
+}
+
+// The only seed operation is a bounded block read. Serialize the complete
+// exchange separately from piece state so a slow volume cannot stall status.
+func (f fdPiece) seedRead(b []byte, off int64) (int, error) {
+	s := f.s
+	if off < 0 || int64(len(b)) > f.p.Length()-off || f.p.Length() > 64<<20 {
+		return 0, os.ErrInvalid
+	}
+	s.seedIO.Lock()
+	defer s.seedIO.Unlock()
+	if s.seedFailed.Load() {
+		return 0, os.ErrClosed
+	}
+	fail := func() (int, error) {
+		s.seedFailed.Store(true)
+		s.socket.Close()
+		return 0, os.ErrClosed
+	}
+	for n := 0; n < len(b); {
+		count := min(len(b)-n, 64<<10)
+		var req [16]byte
+		binary.BigEndian.PutUint32(req[:], 2)
+		binary.BigEndian.PutUint32(req[4:], uint32(f.p.Index()))
+		binary.BigEndian.PutUint32(req[8:], uint32(off+int64(n)))
+		binary.BigEndian.PutUint32(req[12:], uint32(count))
+		if s.socket.SetDeadline(time.Now().Add(20*time.Second)) != nil {
+			return fail()
+		}
+		if _, err := s.socket.Write(req[:]); err != nil {
+			return fail()
+		}
+		if _, err := io.ReadFull(s.socket, b[n:n+count]); err != nil {
+			return fail()
+		}
+		n += count
+	}
+	return len(b), nil
 }

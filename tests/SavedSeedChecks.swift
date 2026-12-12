@@ -2,68 +2,6 @@ import CryptoKit
 import Darwin
 import Foundation
 
-// Local read-side experiment only. No worker API, sockets or production entry point.
-// One outstanding request. The request names a piece, never a path.
-private struct SavedSeedSource {
-  let meta: TorrentMetadata
-  let receipt: ExportReceipt
-  let directory: FileHandle
-  private var name: String { receipt.outputName ?? meta.name }
-  private var mismatch: TransferError { TransferError("saved seed source changed") }
-
-  init(_ meta: TorrentMetadata, receipt: ExportReceipt, directory: URL) throws {
-    self.meta = meta
-    self.receipt = receipt
-    let fd = open(directory.path, O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)
-    guard fd >= 0 else { throw OperationFailure("trial.open") }
-    self.directory = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-    guard receipt.selected == Set(meta.selectableFiles.map(\.id)),
-      receipt.destination.matches(try FileIdentity(fd: fd)),
-      receipt.final?.matches(try FileIdentity.at(fd, name)) == true else { throw mismatch }
-    try receipt.verifyOutput(meta, parent: fd, check: {})
-  }
-
-  func read(piece: Int, offset: Int, count: Int) throws -> Data {
-    guard (0..<(meta.hashes.count / 20)).contains(piece), offset >= 0, count > 0 else { throw mismatch }
-    let start = Int64(piece) * meta.pieceLength
-    let size = min(meta.pieceLength, meta.size - start)
-    guard count <= size, offset <= size - Int64(count) else { throw mismatch }
-    let parent = directory.fileDescriptor
-    guard receipt.final?.matches(try FileIdentity.at(parent, name)) == true else { throw mismatch }
-    var bytes = Data()
-    bytes.reserveCapacity(Int(size))
-    for file in meta.files {
-      if file.offset >= start + size { break }
-      let lo = max(file.offset, start), hi = min(file.offset + file.length, start + size)
-      guard hi > lo else { continue }
-      let length = Int(hi - lo)
-      if file.padding { bytes.append(Data(count: length)); continue }
-      var fd = dup(parent)
-      guard fd >= 0 else { throw OperationFailure("trial.dup") }
-      defer { close(fd) }
-      let path = [name] + file.components.dropFirst()
-      for (index, part) in path.enumerated() {
-        let flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
-        let next = openat(fd, part, flags | (index == path.count - 1 ? 0 : O_DIRECTORY))
-        guard next >= 0 else { throw mismatch }
-        close(fd)
-        fd = next
-        guard receipt.destination.sameVolume(as: try FileIdentity(fd: fd)) else { throw mismatch }
-      }
-      var st = stat()
-      guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG, st.st_nlink == 1,
-        st.st_size == file.length else { throw mismatch }
-      var chunk = Data(count: length)
-      let n = chunk.withUnsafeMutableBytes { pread(fd, $0.baseAddress, length, lo - file.offset) }
-      guard n == length else { throw mismatch }
-      bytes.append(chunk)
-    }
-    guard bytes.count == size, Insecure.SHA1.hash(data: bytes).elementsEqual(
-      meta.hashes[piece * 20 ..< (piece + 1) * 20]) else { throw mismatch }
-    return bytes.subdata(in: offset ..< offset + count)
-  }
-}
-
 extension TransferChecks {
   static func checkSavedSeed(_ root: URL, destination: URL) throws {
     let fm = FileManager.default
@@ -83,6 +21,19 @@ extension TransferChecks {
     let source = try SavedSeedSource(meta, receipt: receipt, directory: destination)
     let bytes = try source.read(piece: 0, offset: 0, count: 4) + source.read(piece: 1, offset: 0, count: 3)
     try require(bytes == Data([1,2,3,4,5,6,7]), "seed reconstructed incorrect payload")
+    // Feed real binary requests to the same socket protocol used by Go.
+    var pair: [Int32] = [-1, -1]
+    try require(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0, "seed socket")
+    defer { close(pair[0]); close(pair[1]) }
+    var frames = [UInt32](arrayLiteral: 2, 0, 1, 2, 2, 0, 3, 1, 2, 1, 0, 3,
+      2, 1, 0, 4).map { $0.bigEndian }
+    try require(send(pair[0], &frames, 64, 0) == 64, "seed requests")
+    shutdown(pair[0], SHUT_WR)
+    try source.serve(pair[1], check: {})
+    shutdown(pair[1], SHUT_WR)
+    var reply = [UInt8](repeating: 0, count: 10)
+    let n = recv(pair[0], &reply, 10, MSG_WAITALL)
+    try require(n == 6 && reply.prefix(n).elementsEqual([2,3,4,5,6,7]), "seed block bounds")
     let partial = ExportReceipt(token: receipt.token, hash: receipt.hash, selected: [0, 1],
       destination: receipt.destination, outputName: receipt.outputName, final: receipt.final,
       digests: receipt.digests.filter { $0.key != 2 })
@@ -92,6 +43,10 @@ extension TransferChecks {
     let folder = destination.appendingPathComponent("renamed")
     defer { try? fm.removeItem(at: folder) }
     let leaf = folder.appendingPathComponent("b")
+    let alias = destination.appendingPathComponent("hard-link")
+    try fm.linkItem(at: leaf, to: alias)
+    try expectError("hard-linked source") { _ = try SavedSeedSource(meta, receipt: receipt, directory: destination) }
+    try fm.removeItem(at: alias)
     try Data([9,4,5,6,7]).write(to: leaf)
     try expectError("served changed neighboring bytes") { _ = try source.read(piece: 0, offset: 0, count: 1) }
     try fm.removeItem(at: leaf)

@@ -4,12 +4,22 @@ import Darwin
 // One anonymous socket per authenticated worker. Requests contain a protocol
 // version and a v1 file index, never a path or a selectable job identifier.
 struct StorageBroker: Sendable {
+  let seed: SavedSeedSource?
   let payload: FileHandle?
   let approved: [Int: String]
   let readOnly: Bool
   let hasPriorData: Bool
 
+  init(seed: SavedSeedSource) {
+    self.seed = seed
+    payload = nil
+    approved = [:]
+    readOnly = true
+    hasPriorData = false
+  }
+
   init(root: URL, id: UUID, metadata: TorrentMetadata?, selection: Set<Int>, readOnly: Bool) throws {
+    seed = nil
     self.readOnly = readOnly
     let job = try StagingDirectory(shared: root, id: id)
     try job.removeLegacyInputs()
@@ -76,9 +86,10 @@ struct StorageBroker: Sendable {
   }
 
   func serve(_ channel: ProbeSocket) async {
-    _ = try? await BlockingIO.run { _ in
+    _ = try? await BlockingIO.run { check in
       let socket = channel.connection
       defer { shutdown(socket, SHUT_RDWR) }
+      if let seed { return try seed.serve(socket, check: check) }
       var request = [UInt32](repeating: 0, count: 2)
       while true {
         let count = recv(socket, &request, 8, MSG_WAITALL)

@@ -396,3 +396,134 @@ func checkSwarm(t *testing.T, hybrid, proxied, public bool) {
 		}
 	}
 }
+
+func TestSavedSeed(t *testing.T) {
+	t.Run("private", func(t *testing.T) { checkSavedSeed(t, false) })
+	t.Run("SOCKS5", func(t *testing.T) { checkSavedSeed(t, true) })
+}
+
+func checkSavedSeed(t *testing.T, proxy bool) {
+	dir := t.TempDir()
+	data := bytes.Repeat([]byte("saved data"), 19055)
+	path := filepath.Join(dir, fixtureName)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	private := true
+	info := metainfo.Info{Private: &private, PieceLength: 32768}
+	if err := info.BuildFromFilePath(path); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := bencode.Marshal(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mi := metainfo.MetaInfo{InfoBytes: raw}
+	dest := t.TempDir()
+	receiver, err := client(dest, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer receiver.Close()
+	torrent, err := receiver.AddTorrent(&mi)
+	if err != nil {
+		t.Fatal(err)
+	}
+	torrent.DownloadAll()
+	peer := []byte{127, 0, 0, 1, 0, 0}
+	binary.BigEndian.PutUint16(peer[4:], uint16(receiver.ListenAddrs()[0].(*net.TCPAddr).Port))
+	var starts, stops atomic.Int32
+	tracker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("left") != "0" || q.Get("downloaded") != "0" {
+			t.Errorf("bad seed counters %v", q)
+		}
+		switch q.Get("event") {
+		case "started":
+			starts.Add(1)
+		case "stopped":
+			stops.Add(1)
+		case "completed":
+			t.Error("duplicate completed")
+		}
+		body, _ := bencode.Marshal(map[string]any{"interval": 60, "peers": string(peer)})
+		_, _ = w.Write(body)
+	}))
+	defer tracker.Close()
+	mi.Announce = tracker.URL
+	var network transferNetwork = fixtureNetwork{}
+	if proxy {
+		trapLocalDNS(t)
+		relay := newTestRelay(t)
+		network = relay.network(t)
+		trackerAddr, peerAddr := tracker.Listener.Addr().String(), receiver.ListenAddrs()[0].String()
+		relay.mu.Lock()
+		relay.routes[trackerAddr], relay.routes[peerAddr] = 0, 0
+		relay.mu.Unlock()
+		mi.Announce = strings.Replace(tracker.URL, "127.0.0.1", "tracker.example.net", 1)
+		t.Cleanup(func() {
+			relay.mu.Lock()
+			defer relay.mu.Unlock()
+			if relay.routes[trackerAddr] == 0 || relay.routes[peerAddr] == 0 || relay.dnsQueries == 0 || relay.unexpected != 0 {
+				t.Fatal("missing or unexpected SOCKS5 seed traffic")
+			}
+		})
+	}
+	var encoded bytes.Buffer
+	if err := mi.Write(&encoded); err != nil {
+		t.Fatal(err)
+	}
+	plan, _ := json.Marshal(downloadPlan{Socks5Port: new(uint16), PeerEncryption: encryptionEnabled, Hash: mi.HashInfoBytes().HexString(), Selected: []string{keyedPath(fixtureName)}})
+	broker, controller := socketPair(t)
+	defer broker.Close()
+	defer controller.Close()
+	go func() {
+		defer controller.Close()
+		for {
+			var q [16]byte
+			if _, err := io.ReadFull(controller, q[:]); err != nil {
+				return
+			}
+			get := func(i int) int { return int(binary.BigEndian.Uint32(q[i:])) }
+			start, n := get(4)*int(info.PieceLength)+get(8), get(12)
+			if get(0) != 2 || n == 0 || n > 65536 || start+n > len(data) {
+				return
+			}
+			if _, err := controller.Write(data[start : start+n]); err != nil {
+				return
+			}
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	control, worker := net.Pipe()
+	defer control.Close()
+	ops := make(chan request, 1)
+	exited := make(chan error, 1)
+	go func() {
+		defer worker.Close()
+		exited <- runTransfer(ctx, "job", dir, ops, worker, false, network, transferInput{seed: true, plan: plan, torrent: encoded.Bytes(), broker: broker})
+	}()
+	var status jobStatus
+	if err := json.NewDecoder(control).Decode(&status); err != nil || status.Result != "seeding" {
+		t.Fatalf("seed start %v %+v", err, status)
+	}
+	select {
+	case <-torrent.Complete().On():
+	case <-ctx.Done():
+		t.Fatal("receiver timed out")
+	}
+	got, err := os.ReadFile(filepath.Join(dest, fixtureName))
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatal("seed content mismatch")
+	}
+	ops <- request{Op: "status", JobID: "job"}
+	if err := json.NewDecoder(control).Decode(&status); err != nil || status.Uploaded < int64(len(data)) || status.Downloaded != 0 {
+		t.Fatalf("seed stats %v %+v", err, status)
+	}
+	cancel()
+	<-exited
+	if starts.Load() != 1 || stops.Load() != 1 {
+		t.Fatal("missing started/stopped")
+	}
+}

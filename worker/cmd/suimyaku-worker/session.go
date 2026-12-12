@@ -18,6 +18,7 @@ import (
 // Read once, before starting the status loop. Keep the same buffered reader
 // across the header, both bodies and subsequent polls.
 type transferInput struct {
+	seed          bool
 	plan, torrent []byte
 	broker        *net.UnixConn
 }
@@ -93,11 +94,12 @@ func session() error {
 		return err
 	}
 	var input transferInput
-	transfer := first.Op == "download" || first.Op == "rehash"
+	transfer := first.Op == "download" || first.Op == "rehash" || first.Op == "seed"
 	if transfer {
 		conn.SetDeadline(time.Now().Add(35 * time.Second))
 		input, err = readInput(r, first)
 		input.broker = broker
+		input.seed = first.Op == "seed"
 		if err != nil {
 			return err
 		}

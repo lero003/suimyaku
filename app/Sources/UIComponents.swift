@@ -352,7 +352,11 @@ extension View {
 
 @Observable @MainActor
 final class AppCommandsState {
-  var selectedJobID: UUID?
+  var selectedJobIDs = Set<UUID>()
+  var selectedJobID: UUID? {
+    get { selectedJobIDs.count == 1 ? selectedJobIDs.first : nil }
+    set { selectedJobIDs = newValue.map { [$0] } ?? [] }
+  }
   var notificationJobID: UUID?
   var showInspector = false
   var inspectorTab: InspectorTab = .overview
@@ -392,7 +396,7 @@ final class AppCommandsState {
   }
 
   func requestDeleteSelected() {
-    guard selectedJobID != nil else { return }
+    guard !selectedJobIDs.isEmpty else { return }
     requestDeleteCount += 1
   }
 

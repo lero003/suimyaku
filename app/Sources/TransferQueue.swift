@@ -8,7 +8,6 @@ enum JobPhase: String, Codable {
   case downloading = "Stagingに受信中"
   case metadata = "メタデータ取得中"
   case verifying = "検証・保存中"
-  // Retained for journals written before automatic Staging cleanup.
   case seeding = "シード中"
   case cleanup = "受信データを整理中"
   case checking = "再ハッシュ中"
@@ -45,8 +44,12 @@ struct TransferJob: Identifiable, Codable, Sendable {
   var exportSummary: ExportSummary?
   var diagnostics: [String]?
   var message: String?
+  var canSeed: Bool {
+    published && phase == .complete && stagingCleared == true && bookmark != nil && magnet == nil
+      && total > 0 && !selected.isEmpty
+  }
   var canPause: Bool {
-    if published { return stagingCleared == true && phase == .checking }
+    if published { return stagingCleared == true && (phase == .checking || phase == .seeding) }
     return [.queued, .downloading, .metadata, .checking, .verifying].contains(phase)
   }
   var canStart: Bool {
@@ -138,6 +141,7 @@ struct TransferMetrics: Equatable {
   var trackerState: String?
   var exportStage: ExportStage?
   var idleSince: SuspendingClock.Instant?
+  var seedMinutes: Int64?
 }
 @Observable @MainActor
 final class TransferQueue {
@@ -263,7 +267,8 @@ final class TransferQueue {
             // Older journals may have stopped seeding with the original still present.
             if jobs[i].stagingCleared != true {
               jobs[i].phase = jobs[i].waitingForVolume == true ? .paused : .queued
-            } else if jobs[i].phase == .checking {
+            } else if jobs[i].phase == .checking || jobs[i].phase == .seeding {
+              if jobs[i].phase == .seeding { jobs[i].message = nil }
               jobs[i].phase = .complete
             }
             jobs[i].offlineCheck = nil
@@ -697,6 +702,26 @@ final class TransferQueue {
     let item = jobs[i]
     running[id] = Task { await execute(item, checkOnly: true) }
   }
+  enum SeedLimit: String, CaseIterable, Sendable {
+    case hour = "1時間"
+    case ratio = "今回の送信量が保存容量に到達"
+    case manual = "手動で停止"
+  }
+  private(set) var seedSessions: [UUID: (start: ContinuousClock.Instant, limit: SeedLimit, initial: Int64)] = [:]
+
+  func startSeed(_ id: UUID, limit: SeedLimit) {
+    guard !cleaningStaging, !terminating, !needsMigration,
+      let i = index(id), jobs[i].canSeed, running[id] == nil else { return }
+    guard running.count < settings.slots else {
+      notice = "同時転送数の上限です。空きができてからシードを開始してください。"
+      return
+    }
+    jobs[i].phase = .seeding
+    jobs[i].message = "送信前に保存済みファイルを照合しています。"
+    let item = jobs[i]
+    running[id] = Task { await execute(item, seedLimit: limit) }
+  }
+
   func pause(_ id: UUID) {
     guard let i = index(id), jobs[i].canPause else { return }
     pauseJob(at: i)
@@ -704,8 +729,8 @@ final class TransferQueue {
   }
   private func pauseJob(at i: Int) {
     if jobs[i].published {
+      jobs[i].message = jobs[i].phase == .seeding ? "シードを停止しました。" : "保存済みファイルの再ハッシュを中止しました。"
       jobs[i].phase = .complete
-      jobs[i].message = "保存済みファイルの再ハッシュを中止しました。"
     } else {
       jobs[i].phase = .paused
     }
@@ -777,9 +802,10 @@ final class TransferQueue {
   private func pauseForUnmount(_ mount: URL) {
     let path = mount.standardizedFileURL.path
     var changed = false
-    for i in jobs.indices where jobs[i].destinationMount == path && !jobs[i].published
+    for i in jobs.indices where jobs[i].destinationMount == path && (!jobs[i].published || jobs[i].phase == .seeding)
       && jobs[i].magnet == nil && jobs[i].canPause && jobs[i].offlineCheck != true {
       pauseJob(at: i)
+      if jobs[i].published { changed = true; continue }
       jobs[i].waitingForVolume = true
       jobs[i].message = DestinationUnavailable().localizedDescription
       onEvent?(jobs[i].id, .failed)
@@ -824,32 +850,28 @@ final class TransferQueue {
     save()
     schedule()
   }
-  func remove(_ id: UUID, staging: Bool) async throws {
-    guard !cleaningStaging, !needsMigration else { throw TransferError("Stagingの整理・移行を完了してください。") }
-    guard running[id] == nil, let i = index(id) else { throw TransferError("停止処理が完了してから削除してください。") }
-    let removal = PendingRemoval(id: id, staging: staging)
-    let removed = jobs.remove(at: i)
-    pendingRemovals.append(removal)
-    do { try persist() } catch {
-      pendingRemovals.removeLast()
-      jobs.insert(removed, at: i)
-      throw error
-    }
-    metrics.removeValue(forKey: id)
-    usageRevision += 1
-    let base = root
-    do { try await BlockingIO.run { _ in try Self.deleteJobFiles(removal, root: base) } } catch {
-      throw TransferError("ジョブを一覧から削除しました。残った作業ファイルの削除は次回起動時に再試行します。")
-    }
-    pendingRemovals.removeAll { $0.id == id }
-    usageRevision += 1
-    save()
+  func canRemove(_ ids: Set<UUID>) -> Bool {
+    !ids.isEmpty && !cleaningStaging && !needsMigration
+      && ids.isDisjoint(with: running.keys) && ids.isSubset(of: jobs.lazy.map(\.id))
   }
+
+  func remove(_ id: UUID, staging: Bool) async throws {
+    try await removeJobs([id], staging: staging)
+  }
+
   func clearCompleted(_ confirmed: Set<UUID>) async throws {
+    let ids = completedRemovableIDs.intersection(confirmed)
+    if !ids.isEmpty { try await removeFromList(ids) }
+  }
+
+  func removeFromList(_ ids: Set<UUID>) async throws {
+    try await removeJobs(ids, staging: false)
+  }
+
+  private func removeJobs(_ targetIDs: Set<UUID>, staging: Bool) async throws {
     guard !cleaningStaging, !needsMigration else { throw TransferError("Stagingの整理・移行を完了してください。") }
-    let targetIDs = completedRemovableIDs.intersection(confirmed)
-    guard !targetIDs.isEmpty else { return }
-    let removals = targetIDs.map { PendingRemoval(id: $0, staging: false) }
+    guard canRemove(targetIDs) else { throw TransferError("選択したジョブを確認し、停止処理が完了してから削除してください。") }
+    let removals = targetIDs.map { PendingRemoval(id: $0, staging: staging) }
     let previousJobs = jobs
     let previousRemovals = pendingRemovals
     jobs.removeAll { targetIDs.contains($0.id) }
@@ -877,7 +899,7 @@ final class TransferQueue {
     usageRevision += 1
     save()
     if failed {
-      throw TransferError("完了済みジョブを一覧から整理しました。一部の作業ファイルの削除は次回起動時に再試行します。")
+      throw TransferError("ジョブを一覧から削除しました。一部の作業ファイルの削除は次回起動時に再試行します。")
     }
   }
   nonisolated private static func deleteJobFiles(_ removal: PendingRemoval, root: URL) throws {
@@ -920,12 +942,12 @@ final class TransferQueue {
   func limits(for id: UUID) -> WorkerLimits? {
     guard let target = job(id) else { return nil }
     if settings.downKiB == 0 && settings.upKiB == 0 {
-      return WorkerLimits(down: min(max(0, target.downLimit), 1_000_000) * 1024,
+      return WorkerLimits(down: target.phase == .seeding ? 0 : min(max(0, target.downLimit), 1_000_000) * 1024,
         up: min(max(0, target.upLimit), 1_000_000) * 1024)
     }
     let active = networkJobs.subtracting([id]).compactMap { job($0) } + [target]
     return WorkerLimits(
-      down: QueueSettings.bandwidthShares(globalKiB: settings.downKiB, capsKiB: active.map(\.downLimit)).last!,
+      down: target.phase == .seeding ? 0 : QueueSettings.bandwidthShares(globalKiB: settings.downKiB, capsKiB: active.filter { $0.phase != .seeding }.map(\.downLimit)).last!,
       up: QueueSettings.bandwidthShares(globalKiB: settings.upKiB, capsKiB: active.map(\.upLimit)).last!)
   }
 
@@ -964,7 +986,7 @@ final class TransferQueue {
     }
     for (id, task) in running {
       updateAssertion(id)
-      if restart.contains(id) { task.cancel() }
+      if restart.contains(id) || (settings.requiresReconnect(from: previous) && job(id)?.phase == .seeding) { task.cancel() }
     }
     schedule()
   }
@@ -981,6 +1003,11 @@ final class TransferQueue {
   }
   private func schedule() {
     guard !cleaningStaging, !terminating, !needsMigration else { return }
+    // A manually started seed must never hold the last slot indefinitely.
+    if running.count >= settings.slots, jobs.contains(where: { $0.phase == .queued && running[$0.id] == nil }),
+      running.keys.allSatisfy({ job($0)?.phase == .seeding }), let id = running.keys.first {
+      running[id]?.cancel()
+    }
     for item in jobs
     where running.count < settings.slots && item.phase == .queued
       && running[item.id] == nil
@@ -988,8 +1015,15 @@ final class TransferQueue {
       running[item.id] = Task { await execute(item) }
     }
   }
-  private func execute(_ job: TransferJob, checkOnly: Bool = false) async {
+  private func execute(_ job: TransferJob, checkOnly: Bool = false, seedLimit: SeedLimit? = nil) async {
+    var seedFolder: URL?
     defer {
+      seedFolder?.stopAccessingSecurityScopedResource()
+      if seedLimit != nil, let i = index(job.id) {
+        seedSessions.removeValue(forKey: job.id)
+        jobs[i].phase = .complete
+        jobs[i].message = nil
+      }
       if let token = assertions.removeValue(forKey: job.id) {
         ProcessInfo.processInfo.endActivity(token)
       }
@@ -1024,7 +1058,7 @@ final class TransferQueue {
         return (data, metadata, names)
       }
       try Task.checkCancellation()
-      if job.magnet == nil, let bookmark = job.bookmark, !checkOnly || job.published {
+      if seedLimit == nil, job.magnet == nil, let bookmark = job.bookmark, !checkOnly || job.published {
         let (identity, mount) = try await BlockingIO.run { _ in
           let (folder, _) = try DestinationVolume.resolve(bookmark, expected: job.destinationIdentity)
           guard folder.startAccessingSecurityScopedResource() else { throw DestinationUnavailable() }
@@ -1037,7 +1071,24 @@ final class TransferQueue {
         jobs[i].destinationIdentity = identity
         jobs[i].destinationMount = mount
       }
-      if job.published || (job.readyToExport == true && !checkOnly), let m {
+      var seed: SavedSeedSource?
+      if seedLimit != nil {
+        guard let m, let bookmark = job.bookmark, let receipt = try await exportReceipt(job.id),
+          m.selectableBytes == job.total, receipt.selected == Set(m.selectableFiles.map(\.id)),
+          (receipt.outputName ?? m.name) == (job.outputName ?? m.name)
+        else { throw TransferError("シードには全ファイルの保存とSHA-256記録が必要です。") }
+        let folder = try await BlockingIO.run { _ in
+          try DestinationVolume.resolve(bookmark, expected: job.destinationIdentity).0
+        }
+        guard folder.startAccessingSecurityScopedResource() else { throw DestinationUnavailable() }
+        seedFolder = folder
+        seed = try await withVerificationProgress(for: job.id, phase: .seeding) { check, progress in
+          try SavedSeedSource(m, receipt: receipt, directory: folder, check: check) { fraction in
+            progress(.init(stage: .readingBack, fraction: fraction))
+          }
+        }
+        try Task.checkCancellation()
+      } else if job.published || (job.readyToExport == true && !checkOnly), let m {
         try await finish(job, metadata: m, checkOnly: checkOnly)
         return
       }
@@ -1075,7 +1126,13 @@ final class TransferQueue {
           publicMagnet: settings.allowDiscovery && job.publicMagnet == true,
           peerEncryption: settings.peerEncryption, socks5Port: settings.activeProxyPort)
         guard let i = index(job.id) else { return }
-        jobs[i].phase = checkOnly ? .checking : (m == nil ? .metadata : .downloading)
+        if let seedLimit {
+          seedSessions[job.id] = (.now, seedLimit, job.uploaded)
+          metrics.removeValue(forKey: job.id)
+          jobs[i].message = nil
+        } else {
+          jobs[i].phase = checkOnly ? .checking : (m == nil ? .metadata : .downloading)
+        }
         save()
         #if SUIMYAKU_CHECKS
           if job.magnet != nil, let magnetFixture {
@@ -1084,7 +1141,7 @@ final class TransferQueue {
           }
         #endif
         try await TransferSession.receive(
-          id: job.id, input: raw, metadata: m, selection: job.selected, plan: plan, rehash: checkOnly,
+          id: job.id, input: raw, metadata: m, selection: job.selected, plan: plan, rehash: checkOnly, seed: seed,
           statusOptions: { [self] in await statusOptions(for: job.id) }
         ) {
           [self] status in
@@ -1099,6 +1156,10 @@ final class TransferQueue {
       }
     } catch {
       guard let i = index(job.id) else { return }
+      if seedLimit != nil {
+        if !Task.isCancelled { notice = "シードを開始または継続できません。\n" + error.localizedDescription }
+        return
+      }
       // A queued automatic transfer must fail closed if its predecessor did
       // not exit. Only a manual selection can safely remain pending here.
       if job.magnet != nil, jobs[i].magnet == nil, jobs[i].phase == .configure,
@@ -1266,15 +1327,15 @@ final class TransferQueue {
     }
   }
 
-  private func withVerificationProgress(
+  private func withVerificationProgress<T: Sendable>(
     for id: UUID, phase: JobPhase,
-    _ operation: @escaping @Sendable (BlockingIO.Check, @Sendable (ExportProgress) -> Void) throws -> Void
-  ) async throws {
+    _ operation: @escaping @Sendable (BlockingIO.Check, @Sendable (ExportProgress) -> Void) throws -> T
+  ) async throws -> T {
     let (updates, sender) = AsyncStream<ExportProgress>.makeStream(bufferingPolicy: .bufferingNewest(1))
-    try await withThrowingTaskGroup(of: Void.self) { group in
+    return try await withThrowingTaskGroup(of: T.self) { group in
       group.addTask {
         defer { sender.finish() }
-        try await BlockingIO.run { check in
+        return try await BlockingIO.run { check in
           try operation(check) { fraction in sender.yield(fraction) }
         }
       }
@@ -1295,7 +1356,7 @@ final class TransferQueue {
           await saveProgress()
         }
       }
-      try await group.waitForAll()
+      return try await group.next()!
     }
   }
 
@@ -1344,6 +1405,10 @@ final class TransferQueue {
   {
     try Task.checkCancellation()
     guard let i = index(job.id) else { return false }
+    if let session = seedSessions[job.id] {
+      guard status.Downloaded == 0, status.Completed == 0 else { throw ProbeError.reply }
+      if session.limit == .hour && session.start.duration(to: .now) >= .seconds(3600) { return false }
+    }
     if status.result == "resolved" {
       guard let bytes = status.resolved else { throw ProbeError.reading }
       try await resolveMagnet(job, bytes: bytes)
@@ -1387,7 +1452,7 @@ final class TransferQueue {
     let upRate = rate(up)
     // Use @Observable's backing storage only here and for export progress.
     // Notify once for the batch, never defer a phase change or a checkpoint.
-    let sampled = status.result == "receiving" && elapsed >= 0.25
+    let sampled = (status.result == "receiving" || status.result == "seeding") && elapsed >= 0.25
     if sampled {
       _speeds[job.id, default: SpeedSeries()].append(down: downRate, up: upRate, elapsed: elapsed)
     }
@@ -1395,10 +1460,14 @@ final class TransferQueue {
       down: downRate, up: upRate, peers: status.Peers,
       peerAddresses: wantsPeers(job.id) ? status.PeerAddresses ?? [] : [], trackerHost: status.TrackerHost, trackerState: status.TrackerState)
     if status.result == "receiving" && down == 0 { next.idleSince = metrics[job.id]?.idleSince ?? now }
+    if let session = seedSessions[job.id] {
+      next.seedMinutes = session.start.duration(to: .now).components.seconds / 60
+    }
     let metricsChanged = next != metrics[job.id]
     if metricsChanged { _metrics[job.id] = next }
     lastTick[job.id] = (now, status.Downloaded, status.Uploaded)
-    let jobsChanged = jobs[i].completed != status.Completed || down != 0 || up != 0
+    let completed = status.result == "seeding" ? job.total : status.Completed
+    let jobsChanged = jobs[i].completed != completed || down != 0 || up != 0
     if recovery.shouldReconnect(job.id, stalled: !jobsChanged && status.Peers == 0
       && status.TrackerState != "retrying" && status.TrackerState != "waiting", now: now) {
       // Normal teardown waits for the worker before reusing its port and slot.
@@ -1409,12 +1478,14 @@ final class TransferQueue {
     }
     if jobsChanged {
       var updated = jobs[i]
-      updated.completed = status.Completed
+      updated.completed = completed
       updated.downloaded = min(Int64.max / 2, updated.downloaded + down)
       updated.uploaded = min(Int64.max / 2, updated.uploaded + up)
       _jobs[i] = updated
     }
     publishProgress(now: now, jobsChanged: jobsChanged, metricsChanged: metricsChanged, sampled: sampled)
+    if let session = seedSessions[job.id], session.limit == .ratio,
+      jobs[i].uploaded - session.initial >= job.total { return false }
     if status.result == "ready" {
       guard metadata != nil, status.Completed == job.total else { throw ProbeError.reply }
       metrics.removeValue(forKey: job.id)
