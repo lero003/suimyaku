@@ -45,10 +45,13 @@ struct ConnectionRecovery {
 
   mutating func forget(_ id: UUID) { candidates.remove(id) }
 
-  mutating func shouldReconnect(_ id: UUID, stalled: Bool, now: SuspendingClock.Instant) -> Bool {
+  mutating func shouldReconnect(_ id: UUID, progressed: Bool, peers: Int, tracker: String?,
+    now: SuspendingClock.Instant) -> Bool {
     guard candidates.contains(id), let changedAt else { return false }
-    guard stalled else { forget(id); return false }
-    guard changedAt.duration(to: now) >= .seconds(20) else { return false }
+    // Peer counts can outlive their connections. Only progress proves recovery.
+    let elapsed = changedAt.duration(to: now)
+    guard !progressed, elapsed < .seconds(60) else { forget(id); return false }
+    guard elapsed >= .seconds(20), peers == 0, tracker != "waiting", tracker != "retrying" else { return false }
     forget(id)
     lastRetry = now
     return true

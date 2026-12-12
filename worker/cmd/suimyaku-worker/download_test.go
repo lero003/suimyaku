@@ -398,18 +398,18 @@ func checkSwarm(t *testing.T, hybrid, proxied, public bool) {
 }
 
 func TestSavedSeed(t *testing.T) {
-	t.Run("private", func(t *testing.T) { checkSavedSeed(t, false) })
-	t.Run("SOCKS5", func(t *testing.T) { checkSavedSeed(t, true) })
+	t.Run("public", func(t *testing.T) { checkSavedSeed(t, false, false) })
+	t.Run("private", func(t *testing.T) { checkSavedSeed(t, false, true) })
+	t.Run("SOCKS5", func(t *testing.T) { checkSavedSeed(t, true, true) })
 }
 
-func checkSavedSeed(t *testing.T, proxy bool) {
+func checkSavedSeed(t *testing.T, proxy, private bool) {
 	dir := t.TempDir()
 	data := bytes.Repeat([]byte("saved data"), 19055)
 	path := filepath.Join(dir, fixtureName)
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	private := true
 	info := metainfo.Info{Private: &private, PieceLength: 32768}
 	if err := info.BuildFromFilePath(path); err != nil {
 		t.Fatal(err)
@@ -521,9 +521,24 @@ func checkSavedSeed(t *testing.T, proxy bool) {
 	if err := json.NewDecoder(control).Decode(&status); err != nil || status.Uploaded < int64(len(data)) || status.Downloaded != 0 {
 		t.Fatalf("seed stats %v %+v", err, status)
 	}
-	cancel()
-	<-exited
-	if starts.Load() != 1 || stops.Load() != 1 {
-		t.Fatal("missing started/stopped")
+	if private {
+		cancel()
+		<-exited
+	} else {
+		// The seed protocol must refuse a downstream limit on later polls too.
+		ops <- request{Op: "status", JobID: "job", Limits: &bandwidth{Down: 1}}
+		select {
+		case err := <-exited:
+			if err != errProtocol {
+				t.Fatalf("unexpected status result %v", err)
+			}
+		case <-ctx.Done():
+			t.Fatal("accepted download limit while seeding")
+		}
+	}
+	// Private announces are synchronous. The public client closes without
+	// waiting for its best-effort stopped event.
+	if starts.Load() != 1 || (private && stops.Load() != 1) || stops.Load() > 1 {
+		t.Fatalf("started=%d stopped=%d", starts.Load(), stops.Load())
 	}
 }

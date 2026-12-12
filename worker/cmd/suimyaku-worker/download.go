@@ -306,7 +306,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 				}
 				includePeers = req.IncludePeers
 				if req.Limits != nil {
-					if checkOnly || !req.Limits.valid() {
+					if checkOnly || !req.Limits.valid() || (input.seed && req.Limits.Down != 0) {
 						return errProtocol
 					}
 					latest.update(cfg, *req.Limits)
@@ -370,6 +370,12 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		return failed("invalid")
 	}
 	cfg.ListenPort = plan.ListenPort
+	if probeBuild && input.seed && !restricted {
+		// Public-mode tests must bind only to loopback, with no public discovery.
+		cfg.SetListenAddr("127.0.0.1:0")
+		cfg.DisableIPv6, cfg.DisableUTP = true, true
+		cfg.NoDHT, cfg.DisablePEX = true, true
+	}
 	cfg.EstablishedConnsPerTorrent = 64
 	cfg.HalfOpenConnsPerTorrent = 16
 	cfg.TotalHalfOpenConns = 16

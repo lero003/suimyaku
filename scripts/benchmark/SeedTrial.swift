@@ -38,6 +38,7 @@ import AppKit
       try await Task.sleep(for: .milliseconds(100))
     }
     guard let job = queue.job(id), !queue.hasWorkers, job.phase == .complete, job.stagingCleared == true,
+      job.message?.contains("保存容量に達した") == true,
       !fm.fileExists(atPath: stage.path), queue.history.count == 1, queue.notice == nil,
       queue.totals.down == meta.size, queue.totals.up == meta.size, queue.totals.seeded == meta.size
     else {

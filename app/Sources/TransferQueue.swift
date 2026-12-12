@@ -46,7 +46,7 @@ struct TransferJob: Identifiable, Codable, Sendable {
   var diagnostics: [String]?
   var message: String?
   var canPlanSeed: Bool {
-    !published && magnet == nil && bookmark != nil && !selected.isEmpty && offlineCheck != true
+    !published && magnet == nil && bookmark != nil && total > 0 && !selected.isEmpty && offlineCheck != true
       && [.queued, .checking, .downloading, .verifying].contains(phase)
   }
   var canSeed: Bool {
@@ -208,6 +208,9 @@ final class TransferQueue {
   var metrics: [UUID: TransferMetrics] = [:]
   var notice: String?
   private(set) var usageRevision = 0
+  var seedingOnly: Bool {
+    !running.isEmpty && running.keys.allSatisfy { job($0)?.phase == .seeding }
+  }
   var hasWorkers: Bool { !running.isEmpty }
   var activeWorkerCount: Int { running.count }
   var totalDownRate: Int64 { metrics.values.reduce(0) { $0 + min(Int64.max - $0, $1.down) } }
@@ -228,6 +231,7 @@ final class TransferQueue {
   @ObservationIgnored private(set) var loaded = false
   #if SUIMYAKU_CHECKS
     @ObservationIgnored var magnetFixture: Data?
+    @ObservationIgnored var seedPollFixture: WorkerStatus?
   #endif
   @ObservationIgnored var onEvent: ((UUID, TransferEvent) -> Void)?
   @ObservationIgnored private var capacityRevision = 0
@@ -742,7 +746,7 @@ final class TransferQueue {
       return
     }
     jobs[i].phase = .seeding
-    jobs[i].message = "送信前に保存済みファイルを照合しています。"
+    jobs[i].message = nil
     let item = jobs[i]
     running[id] = Task { await execute(item, seedLimit: limit) }
   }
@@ -832,7 +836,11 @@ final class TransferQueue {
     for i in jobs.indices where jobs[i].destinationMount == path && (!jobs[i].published || jobs[i].phase == .seeding)
       && jobs[i].magnet == nil && jobs[i].canPause && jobs[i].offlineCheck != true {
       pauseJob(at: i)
-      if jobs[i].published { changed = true; continue }
+      if jobs[i].published {
+        jobs[i].message = "保存先ドライブの取り出しに伴いシードを停止しました。"
+        changed = true
+        continue
+      }
       jobs[i].waitingForVolume = true
       jobs[i].message = DestinationUnavailable().localizedDescription
       onEvent?(jobs[i].id, .failed)
@@ -984,19 +992,19 @@ final class TransferQueue {
     guard let target = job(id) else { return nil }
     let limits = settings.effectiveLimits()
     if limits.down == 0 && limits.up == 0 {
-      return WorkerLimits(down: target.phase == .seeding ? 0 : min(max(0, target.downLimit), 1_000_000) * 1024,
+      return WorkerLimits(down: target.published ? 0 : min(max(0, target.downLimit), 1_000_000) * 1024,
         up: min(max(0, target.upLimit), 1_000_000) * 1024)
     }
     let active = networkJobs.subtracting([id]).compactMap { job($0) } + [target]
     return WorkerLimits(
-      down: target.phase == .seeding ? 0 : QueueSettings.bandwidthShares(globalKiB: limits.down,
-        capsKiB: active.filter { $0.phase != .seeding }.map(\.downLimit)).last!,
+      down: target.published ? 0 : QueueSettings.bandwidthShares(globalKiB: limits.down,
+        capsKiB: active.filter { !$0.published }.map(\.downLimit)).last!,
       up: QueueSettings.bandwidthShares(globalKiB: limits.up, capsKiB: active.map(\.upLimit)).last!)
   }
 
   func setLimits(_ id: UUID, down: Int, up: Int) {
-    guard let i = index(id), !jobs[i].published else { return }
-    jobs[i].downLimit = min(1_000_000, max(0, down))
+    guard let i = index(id) else { return }
+    if !jobs[i].published { jobs[i].downLimit = min(1_000_000, max(0, down)) }
     jobs[i].upLimit = min(1_000_000, max(0, up))
     save()
   }
@@ -1032,7 +1040,11 @@ final class TransferQueue {
     if settings.requiresReconnect(from: previous) { plannedSeeds.removeAll() }
     for (id, task) in running {
       updateAssertion(id)
-      if restart.contains(id) || (settings.requiresReconnect(from: previous) && job(id)?.phase == .seeding) { task.cancel() }
+      if restart.contains(id) { task.cancel() }
+      if settings.requiresReconnect(from: previous), let i = index(id), jobs[i].phase == .seeding {
+        pauseJob(at: i)
+        jobs[i].message = "設定変更に伴いシードを停止しました。"
+      }
     }
     schedule()
   }
@@ -1051,8 +1063,10 @@ final class TransferQueue {
     guard !cleaningStaging, !terminating, !needsMigration else { return }
     // A manually started seed must never hold the last slot indefinitely.
     if running.count >= settings.slots, jobs.contains(where: { $0.phase == .queued && running[$0.id] == nil }),
-      running.keys.allSatisfy({ job($0)?.phase == .seeding }), let id = running.keys.first {
-      running[id]?.cancel()
+      seedingOnly, !running.values.contains(where: { $0.isCancelled }),
+      let i = jobs.lastIndex(where: { $0.phase == .seeding && running[$0.id] != nil }) {
+      pauseJob(at: i)
+      jobs[i].message = "受信待ちのジョブに転送枠を譲るためシードを停止しました。"
     }
     // Within each priority, preserve the user-defined order. Active jobs
     // retain their slots and fair bandwidth allocation.
@@ -1072,7 +1086,7 @@ final class TransferQueue {
       if seedLimit != nil, let i = index(job.id) {
         seedSessions.removeValue(forKey: job.id)
         jobs[i].phase = .complete
-        jobs[i].message = nil
+        if jobs[i].message == nil { jobs[i].message = "シードを停止しました。" }
       }
       if let token = assertions.removeValue(forKey: job.id) {
         ProcessInfo.processInfo.endActivity(token)
@@ -1085,14 +1099,22 @@ final class TransferQueue {
       running.removeValue(forKey: job.id)
       if running.isEmpty { flushDisplay() }
       usageRevision += 1
+      // Checkpoint completion before admitting any new worker.
       save()
+      // Let waiting downloads take the free slot before consuming one-time consent.
+      schedule()
       if saved, let limit = plannedSeeds.removeValue(forKey: job.id),
-        !Task.isCancelled, !terminating {
-        startSeed(job.id, limit: limit)
+        !Task.isCancelled, !terminating, let i = index(job.id) {
+        if running.count >= settings.slots {
+          jobs[i].message = "受信待ちのジョブを優先したため、予約したシードは開始しませんでした。"
+          notice = jobs[i].message
+          save()
+        } else {
+          startSeed(job.id, limit: limit)
+        }
       } else if self.job(job.id)?.phase != .queued {
         plannedSeeds[job.id] = nil
       }
-      schedule()
     }
     guard index(job.id) != nil, !Task.isCancelled else { return }
     usageRevision += 1
@@ -1114,30 +1136,34 @@ final class TransferQueue {
         return (data, metadata, names)
       }
       try Task.checkCancellation()
-      if seedLimit == nil, job.magnet == nil, let bookmark = job.bookmark, !checkOnly || job.published {
-        let (identity, mount) = try await BlockingIO.run { _ in
-          let (folder, _) = try DestinationVolume.resolve(bookmark, expected: job.destinationIdentity)
+      if job.magnet == nil, let bookmark = job.bookmark, !checkOnly || job.published {
+        let (directory, identity, mount, refreshed) = try await BlockingIO.run { _ in
+          let (folder, stale) = try DestinationVolume.resolve(bookmark, expected: job.destinationIdentity)
           guard folder.startAccessingSecurityScopedResource() else { throw DestinationUnavailable() }
           defer { folder.stopAccessingSecurityScopedResource() }
           if !checkOnly && !job.published { try Self.validateDestination(folder) }
-          return try (DestinationVolume.identity(folder), folder.resourceValues(forKeys: [.volumeURLKey]).volume?.standardizedFileURL.path)
+          let refreshed = stale ? try folder.bookmarkData(options: .withSecurityScope,
+            includingResourceValuesForKeys: nil, relativeTo: nil) : nil
+          let mount = try folder.resourceValues(forKeys: [.volumeURLKey]).volume?.standardizedFileURL.path
+          return try (folder, DestinationVolume.identity(folder), mount, refreshed)
         }
         try Task.checkCancellation()
         guard let i = index(job.id) else { return }
         jobs[i].destinationIdentity = identity
         jobs[i].destinationMount = mount
+        if let refreshed { jobs[i].bookmark = refreshed }
+        if seedLimit != nil {
+          guard mount != nil, directory.startAccessingSecurityScopedResource() else { throw DestinationUnavailable() }
+          seedFolder = directory
+        }
       }
       var seed: SavedSeedSource?
       if seedLimit != nil {
-        guard let m, let bookmark = job.bookmark, let receipt = try await exportReceipt(job.id),
+        guard let m, let folder = seedFolder, let receipt = try await exportReceipt(job.id),
           m.selectableBytes == job.total, receipt.selected == Set(m.selectableFiles.map(\.id)),
           (receipt.outputName ?? m.name) == (job.outputName ?? m.name)
         else { throw TransferError("シードには全ファイルの保存とSHA-256記録が必要です。") }
-        let folder = try await BlockingIO.run { _ in
-          try DestinationVolume.resolve(bookmark, expected: job.destinationIdentity).0
-        }
-        guard folder.startAccessingSecurityScopedResource() else { throw DestinationUnavailable() }
-        seedFolder = folder
+        try Task.checkCancellation()
         seed = try await withVerificationProgress(for: job.id, phase: .seeding) { check, progress in
           try SavedSeedSource(m, receipt: receipt, directory: folder, check: check) { fraction in
             progress(.init(stage: .readingBack, fraction: fraction))
@@ -1192,6 +1218,11 @@ final class TransferQueue {
         }
         save()
         #if SUIMYAKU_CHECKS
+          if let seedLimit, let seedPollFixture {
+            seedSessions[job.id] = (.now - .seconds(3600), seedLimit, job.uploaded)
+            _ = try await consume(seedPollFixture, job: job, metadata: m)
+            return
+          }
           if job.magnet != nil, let magnetFixture {
             try await resolveMagnet(job, bytes: magnetFixture)
             return
@@ -1215,7 +1246,12 @@ final class TransferQueue {
     } catch {
       guard let i = index(job.id) else { return }
       if seedLimit != nil {
-        if !Task.isCancelled { notice = "シードを開始または継続できません。\n" + error.localizedDescription }
+        if !Task.isCancelled {
+          jobs[i].message = error is DestinationUnavailable || Self.isLostVolume(error)
+            ? "保存先ドライブにアクセスできないためシードを停止しました。"
+            : "シードを開始または継続できません。"
+          notice = (jobs[i].message ?? "") + "\n" + error.localizedDescription
+        }
         return
       }
       // A queued automatic transfer must fail closed if its predecessor did
@@ -1293,7 +1329,7 @@ final class TransferQueue {
   }
 
   private func finish(_ job: TransferJob, metadata: TorrentMetadata, checkOnly: Bool) async throws {
-    guard let i = index(job.id), let bookmark = job.bookmark else {
+    guard let i = index(job.id), let bookmark = jobs[i].bookmark else {
       throw TransferError("保存先を選択してください。")
     }
     let expectedDestination = jobs[i].destinationIdentity
@@ -1463,23 +1499,16 @@ final class TransferQueue {
   {
     try Task.checkCancellation()
     guard let i = index(job.id) else { return false }
-    if let session = seedSessions[job.id] {
+    let session = seedSessions[job.id]
+    if session != nil {
       guard status.Downloaded == 0, status.Completed == 0 else { throw ProbeError.reply }
-      if session.limit == .hour && session.start.duration(to: .now) >= .seconds(3600) { return false }
     }
     if status.result == "resolved" {
       guard let bytes = status.resolved else { throw ProbeError.reading }
       try await resolveMagnet(job, bytes: bytes)
       return false
     }
-    if status.result != "receiving" { recovery.forget(job.id) }
-    if status.result == "retryTracker" {
-      jobs[i].message = "次の指定トラッカーに接続します。"
-      speeds.removeValue(forKey: job.id)
-      lastTick.removeValue(forKey: job.id)
-      metrics[job.id] = TransferMetrics(trackerState: "retrying")
-      return true
-    }
+    if status.result != "receiving" && status.result != "retryTracker" { recovery.forget(job.id) }
     if jobs[i].message != nil { jobs[i].message = nil }
     let oldPhase = jobs[i].phase
     guard status.Completed >= 0, status.Completed <= job.total,
@@ -1524,10 +1553,11 @@ final class TransferQueue {
     let metricsChanged = next != metrics[job.id]
     if metricsChanged { _metrics[job.id] = next }
     lastTick[job.id] = (now, status.Downloaded, status.Uploaded)
-    let completed = status.result == "seeding" ? job.total : status.Completed
+    let retrying = status.result == "retryTracker"
+    let completed = retrying ? jobs[i].completed : (session != nil ? job.total : status.Completed)
     let jobsChanged = jobs[i].completed != completed || down != 0 || up != 0
-    if recovery.shouldReconnect(job.id, stalled: !jobsChanged && status.Peers == 0
-      && status.TrackerState != "retrying" && status.TrackerState != "waiting", now: now) {
+    if recovery.shouldReconnect(job.id, progressed: jobsChanged, peers: status.Peers,
+      tracker: retrying ? "retrying" : status.TrackerState, now: now) {
       // Normal teardown waits for the worker before reusing its port and slot.
       jobs[i].phase = .queued
       jobs[i].message = "接続の復旧後もピアが見つからないため、再接続します。"
@@ -1539,12 +1569,27 @@ final class TransferQueue {
       updated.completed = completed
       updated.downloaded = min(Int64.max / 2, updated.downloaded + down)
       updated.uploaded = min(Int64.max / 2, updated.uploaded + up)
-      _totals.add(down: down, up: up, seed: status.result == "seeding")
+      _totals.add(down: down, up: up, seed: session != nil)
       _jobs[i] = updated
     }
     publishProgress(now: now, jobsChanged: jobsChanged, metricsChanged: metricsChanged, sampled: sampled)
-    if let session = seedSessions[job.id], session.limit == .ratio,
-      jobs[i].uploaded - session.initial >= job.total { return false }
+    if let session {
+      if session.limit == .hour && session.start.duration(to: .now) >= .seconds(3600) {
+        jobs[i].message = "1時間が経過したためシードを停止しました。"
+        return false
+      }
+      if session.limit == .ratio && jobs[i].uploaded - session.initial >= job.total {
+        jobs[i].message = "今回の送信量が保存容量に達したためシードを停止しました。"
+        return false
+      }
+    }
+    if retrying {
+      jobs[i].message = "次の指定トラッカーに接続します。"
+      speeds.removeValue(forKey: job.id)
+      lastTick.removeValue(forKey: job.id)
+      metrics[job.id] = TransferMetrics(trackerState: "retrying")
+      return true
+    }
     if status.result == "ready" {
       guard metadata != nil, status.Completed == job.total else { throw ProbeError.reply }
       metrics.removeValue(forKey: job.id)

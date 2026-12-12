@@ -642,6 +642,7 @@ import os
       try await checkStagingPrivacy()
       try await checkClearCompletedAndProxyIPC()
       try await checkBulkQueueControls()
+      try await checkSeedSlots()
       try await checkWorkerStartup()
       try await checkSocketCancellation()
       try await run()

@@ -147,6 +147,12 @@ struct FileSelectionSheet: View {
         Spacer()
       }
 
+      if job.phase == .configure, let message = job.message, error == nil {
+        Label(message, systemImage: "info.circle")
+          .uiFont(.caption)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+
       if realFiles.count > 1 {
         HStack(spacing: 8) {
           HStack(spacing: 6) {
@@ -555,10 +561,13 @@ struct JobBandwidthSheet: View {
   @State private var down = "0"
   @State private var up = "0"
 
+  private var uploadOnly: Bool { queue.job(job.id)?.published ?? job.published }
+  private var parsedDown: Int? { uploadOnly ? job.downLimit : parseBandwidth(down) }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
       VStack(alignment: .leading, spacing: 2) {
-        Text("ジョブの帯域上限")
+        Text(uploadOnly ? "シードの上り上限" : "ジョブの帯域上限")
           .uiFont(.headline)
         Text(job.title)
           .uiFont(.caption)
@@ -567,7 +576,7 @@ struct JobBandwidthSheet: View {
       }
 
       Form {
-        TextField("下り上限 (KiB/s)", text: $down)
+        if !uploadOnly { TextField("下り上限 (KiB/s)", text: $down) }
         TextField("上り上限 (KiB/s)", text: $up)
       }
       .formStyle(.grouped)
@@ -577,8 +586,8 @@ struct JobBandwidthSheet: View {
           .uiFont(.caption)
           .foregroundStyle(.secondary)
         preset("全体設定", down: 0, up: 0)
-        preset("5 MiB/s", down: 5120, up: 1024)
-        preset("20 MiB/s", down: 20480, up: 5120)
+        preset(uploadOnly ? "1 MiB/s" : "5 MiB/s", down: 5120, up: 1024)
+        preset(uploadOnly ? "5 MiB/s" : "20 MiB/s", down: 20480, up: 5120)
         Spacer()
       }
 
@@ -587,14 +596,14 @@ struct JobBandwidthSheet: View {
         Button("閉じる") { dismiss() }
           .keyboardShortcut(.cancelAction)
         Button("適用") {
-          guard let down = parseBandwidth(down), let up = parseBandwidth(up) else { return }
+          guard let down = parsedDown, let up = parseBandwidth(up) else { return }
           queue.setLimits(job.id, down: down, up: up)
           dismiss()
         }
         .keyboardShortcut(.defaultAction)
         .buttonStyle(.borderedProminent)
         .tint(SuimyakuTheme.stream)
-        .disabled(parseBandwidth(down) == nil || parseBandwidth(up) == nil)
+        .disabled(parsedDown == nil || parseBandwidth(up) == nil)
       }
     }
     .padding(20)

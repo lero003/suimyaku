@@ -231,6 +231,9 @@ struct QueuePreferencesView: View {
           .uiFont(.caption)
           .foregroundStyle(.secondary)
         if concurrency != queue.settings.slots {
+          Text("同時転送数を変更するとシードは停止し、予約は解除されます。")
+            .uiFont(.caption)
+            .foregroundStyle(.secondary)
           HStack {
             if !concurrencyFitsPort {
               Text("先にネットワーク設定で開始ポートを\(QueueSettings.maxFixedBasePort(for: concurrency))以下にしてください。")

@@ -84,6 +84,7 @@ struct TransfersView: View {
 
   private var readyMagnetSetup: UUID? {
     guard !commands.showHistory, mainViewVisible, windowState == .key, !searchFocused, setup == nil, bandwidth == nil,
+      seedTarget == nil, batchRemoval == nil, !confirmingClearCompleted,
       deletionTarget == nil, !commands.showMagnetSheet, !commands.showTorrentPicker, queue.notice == nil,
       let id = pendingMagnetSetup, commands.selectedJobID == id, queue.job(id)?.phase == .configure,
       !queue.isRunning(id) else { return nil }
@@ -122,7 +123,7 @@ struct TransfersView: View {
         }
       }
       .onChange(of: commands.requestBandwidthSelectedCount) {
-        if let job = selectedJob, !job.published {
+        if let job = selectedJob {
           bandwidth = job
         }
       }
@@ -695,7 +696,7 @@ struct TransfersView: View {
     } else if row.canSeed || row.phase == .seeding {
       HStack(spacing: 8) {
         Image(systemName: "arrow.up.circle").foregroundStyle(SuimyakuTheme.stream)
-        if let session = queue.seedSessions[row.id] {
+        if row.phase == .seeding, let session = queue.seedSessions[row.id] {
           let sent = max(0, row.uploaded - session.initial)
           let ratio = Double(sent) / Double(max(1, row.total))
           let minutes = queue.metrics[row.id]?.seedMinutes ?? 0
@@ -709,7 +710,8 @@ struct TransfersView: View {
           Spacer()
           Button("中止") { queue.pause(row.id) }
         } else {
-          Text("全ファイルを保存したジョブはシードできます。")
+          Text(row.message ?? "全ファイルを保存したジョブはシードできます。")
+            .lineLimit(2).help(row.message ?? "")
           Spacer()
           Button("シードを開始…") { seedTarget = row }.disabled(queue.isRunning(row.id))
         }
@@ -964,11 +966,10 @@ struct TransfersView: View {
     Button("ファイルと保存先…") { configure(row) }
       .disabled(queue.isRunning(row.id) || row.magnet != nil || row.published)
 
-    Button("帯域上限…") { bandwidth = row }
-      .disabled(row.published)
+    Button(row.published ? "上り上限…" : "帯域上限…") { bandwidth = row }
 
     let targets: Set<UUID> = commands.selectedJobIDs.contains(row.id) ? commands.selectedJobIDs : [row.id]
-    if !row.published {
+    if queue.jobs.contains(where: { targets.contains($0.id) && !$0.published }) {
       Menu(targets.count > 1 ? "未完了ジョブの優先度" : "開始の優先度") {
         ForEach(QueuePriority.allCases, id: \.self) { value in
           Button {
@@ -1089,7 +1090,8 @@ struct TransfersView: View {
   }
 
   private func requestRemoval(_ ids: Set<UUID>) {
-    guard queue.canRemove(ids) else { return }
+    // Refuse stale commands even before SwiftUI delivers the selection change.
+    guard ids.isSubset(of: filteredJobs.map(\.id)), queue.canRemove(ids) else { return }
     if ids.count > 1 { batchRemoval = ids }
     else { deletionTarget = queue.job(ids.first) }
   }

@@ -65,7 +65,8 @@ class Tracker(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        payload = b"d8:intervali60e5:peers6:" + socket.inet_aton(LOCAL[0]) + struct.pack(">H", self.server.peer_port) + b"e"
+        peers = b"".join(socket.inet_aton(LOCAL[0]) + struct.pack(">H", port) for port in self.server.peer_ports)
+        payload = b"d8:intervali60e5:peers" + str(len(peers)).encode() + b":" + peers + b"e"
         self.send_response(200)
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
@@ -131,7 +132,7 @@ def run(app):
         if plistlib.load(f)["CFBundleIdentifier"] != "dev.suimyaku.localbench":
             raise SystemExit("Use only the disposable trial build")
     with socketserver.ThreadingTCPServer(LOCAL, Peer) as peer, ThreadingHTTPServer(LOCAL, Tracker) as tracker:
-        tracker.peer_port = peer.server_address[1]
+        tracker.peer_ports = [peer.server_address[1]]
         announce = f"http://127.0.0.1:{tracker.server_address[1]}/announce".encode()
         info = (f"d6:lengthi{COUNT*MIB}e4:name9:local.bin12:piece lengthi{MIB}e6:pieces{20*COUNT}:".encode()
                 + hashlib.sha1(PIECE).digest() * COUNT + b"7:privatei1ee")

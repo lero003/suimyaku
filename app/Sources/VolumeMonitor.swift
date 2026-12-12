@@ -17,7 +17,7 @@ final class VolumeMonitor {
     ] {
       let token = center.addObserver(forName: name, object: nil, queue: .main) { note in
         guard let url = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL else { return }
-        Task { @MainActor in update(url, mounted) }
+        MainActor.assumeIsolated { update(url, mounted) }
       }
       observers.append(token)
     }

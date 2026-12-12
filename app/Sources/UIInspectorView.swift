@@ -170,20 +170,18 @@ struct TransferInspectorView: View {
       infoRow("送信合計", UIFormat.bytes(job.uploaded))
       infoRow("保存先", job.destinationName ?? "未選択")
       if let name = job.outputName { infoRow("保存名", name) }
-      if !job.published {
-        let down = job.downLimit == 0 ? "全体設定" : "\(job.downLimit) KiB/s"
-        let up = job.upLimit == 0 ? "全体設定" : "\(job.upLimit) KiB/s"
-        HStack {
-          Text("帯域上限")
-            .uiFont(.caption)
-            .foregroundStyle(.secondary)
-          Spacer()
-          Text("↓ \(down) · ↑ \(up)")
-            .uiFont(.caption, monospacedDigit: true)
-          Button("変更") { onOpenBandwidth(job) }
-            .buttonStyle(.borderless)
-            .uiFont(.caption)
-        }
+      let down = job.downLimit == 0 ? "全体設定" : "\(job.downLimit) KiB/s"
+      let up = job.upLimit == 0 ? "全体設定" : "\(job.upLimit) KiB/s"
+      HStack {
+        Text("帯域上限")
+          .uiFont(.caption)
+          .foregroundStyle(.secondary)
+        Spacer()
+        Text(job.published ? "↑ \(up)" : "↓ \(down) · ↑ \(up)")
+          .uiFont(.caption, monospacedDigit: true)
+        Button("変更") { onOpenBandwidth(job) }
+          .buttonStyle(.borderless)
+          .uiFont(.caption)
       }
       if job.phase == .configure || ((job.phase == .failed || job.waitingForVolume == true)
           && job.magnet == nil && !job.published) {

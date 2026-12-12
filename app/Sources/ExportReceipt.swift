@@ -293,7 +293,7 @@ struct ExportReceipt: Codable, Sendable {
   func verifyOutput(
     _ metadata: TorrentMetadata, parent: Int32, check: BlockingIO.Check,
     progress: @Sendable (Double) -> Void = { _ in },
-    inspect: (Int, stat) throws -> Void = { _, _ in }
+    inspect: (Int, Int32, stat) throws -> Void = { _, _, _ in }
   ) throws {
     let files = metadata.files.filter { selected.contains($0.id) && !$0.padding }
     guard hash == metadata.hash, !files.isEmpty, Set(files.map(\.id)) == selected,
@@ -330,7 +330,7 @@ struct ExportReceipt: Codable, Sendable {
       var st = stat()
       guard fstat(leaf, &st) == 0 else { throw OperationFailure("verify.stat") }
       guard st.st_mode & S_IFMT == S_IFREG, st.st_size == file.length else { throw mismatch }
-      try inspect(file.id, st)
+      try inspect(file.id, leaf, st)
       var remaining = file.length
       let actual = try Self.digest(reader, step: "verify.read", check: check) { count in
         guard count <= remaining else { throw mismatch }

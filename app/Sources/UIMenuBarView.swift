@@ -9,7 +9,8 @@ struct MenuBarLabelView: View {
 
   var body: some View {
     HStack(spacing: 4) {
-      Image(systemName: queue.hasWorkers ? "arrow.down.circle.fill" : "water.waves")
+      Image(systemName: queue.seedingOnly ? "arrow.up.circle.fill"
+        : (queue.hasWorkers ? "arrow.down.circle.fill" : "water.waves"))
       if queue.hasWorkers {
         let down = queue.totalDownRate
         let up = queue.totalUpRate

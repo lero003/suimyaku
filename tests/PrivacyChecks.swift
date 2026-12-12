@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 
@@ -269,6 +270,19 @@ extension TransferChecks {
     queue.pause(idA)
     try await wait(queue, id: idA) { $0.phase == .complete && !queue.isRunning(idA) }
 
+    try require(queue.job(idA)?.message == "シードを停止しました。", "lost manual stop reason")
+    #if SUIMYAKU_CHECKS
+      let initial = queue.job(idA)!.uploaded
+      let total = queue.totals.seeded
+      queue.seedPollFixture = WorkerStatus(version: 1, jobID: idA.uuidString, result: "seeding",
+        Completed: 0, Uploaded: 1234, Downloaded: 0, Peers: 1, PeerAddresses: nil,
+        TrackerHost: nil, TrackerState: nil, torrentBytes: nil)
+      queue.startSeed(idA, limit: .hour)
+      try await wait(queue, id: idA) { !queue.isRunning($0.id) }
+      queue.seedPollFixture = nil
+      try require(queue.job(idA)?.message?.contains("1時間") == true && queue.totals.seeded == total + 1234
+        && queue.job(idA)?.uploaded == initial + 1234, "lost final upload or hour stop reason")
+    #endif
     try require(queue.completedRemovableIDs.count == 1, "expected 1 removable completed job")
     guard let summary = queue.job(idA)?.exportSummary else {
       throw TransferError("completed job missing exportSummary")
@@ -279,6 +293,8 @@ extension TransferChecks {
     try require(receipt.summary == summary && receipt.digests.count == 1, "receipt summary mismatch")
 
     settings.concurrency = 2
+    queue.setLimits(idA, down: 42, up: 11)
+    try require(queue.job(idA)?.downLimit == 0 && queue.job(idA)?.upLimit == 11, "saved seed limits")
     settings.upKiB = 100
     settings.downKiB = 200
     try queue.applySettings(settings)
@@ -293,6 +309,11 @@ extension TransferChecks {
       "seed worker failed: \(queue.notice ?? "no status")")
     try require(queue.completedRemovableIDs.isEmpty && queue.limits(for: idA)?.down == 0,
       "active seed removable or has down share")
+    try require(queue.limits(for: idA) == WorkerLimits(down: 0, up: 11 * 1024) && queue.seedingOnly,
+      "seed lost its individual cap or direction")
+    queue.setLimits(idA, down: 30, up: 8)
+    try require(queue.limits(for: idB) == WorkerLimits(down: 200 * 1024, up: 92 * 1024), "live seed cap")
+    queue.setLimits(idA, down: 30, up: 0)
     try require(queue.limits(for: idB) == WorkerLimits(down: 200 * 1024, up: 50 * 1024), "incorrect seed bandwidth")
     try require(!fm.fileExists(atPath: stageA.path), "seed recreated staging")
     let now = Calendar.current.dateComponents([.hour,.minute], from: Date())
@@ -312,8 +333,13 @@ extension TransferChecks {
     let recovered = TransferQueue(root: crashRoot)
     recovered.load()
     try require(recovered.settings == settings && recovered.job(idA)?.phase == .complete && !recovered.hasWorkers, "restarted a seed automatically")
-    queue.pauseAll()
+    guard let mount = try output.resourceValues(forKeys: [.volumeURLKey]).volume else { throw ProbeError.content }
+    try require(queue.job(idA)?.destinationMount == mount.standardizedFileURL.path, "missing seed mount")
+    NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.willUnmountNotification, object: nil,
+      userInfo: [NSWorkspace.volumeURLUserInfoKey: mount])
+    try require(queue.job(idA)?.phase == .complete, "unmount did not cancel synchronously")
     try await wait(queue, id: idA) { $0.phase == .complete && !queue.isRunning(idA) }
+    try require(queue.job(idA)?.message?.contains("取り出し") == true, "lost unmount reason")
     let file = output.appendingPathComponent("DoneItem/done.txt")
     queue.startSeed(idA, limit: .manual)
     try await wait(queue, id: idA) { _ in queue.seedSessions[idA] != nil || !queue.isRunning(idA) }

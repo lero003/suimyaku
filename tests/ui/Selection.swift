@@ -102,6 +102,34 @@ import SwiftUI
 
     if queue.jobs.map(\.id) != [rows[0].id, rows[4].id] { exit(4) }
     print("OK: Shift range, Command toggle, confirmed deletion of three selected rows")
+    click(0, [])
+    click(1, .shift)
+    guard commands.selectedJobIDs == [rows[0].id, rows[4].id] else { exit(5) }
+    func searchField(_ v: NSView) -> NSTextField? {
+      if let field = v as? NSTextField, field.placeholderString?.contains("検索") == true { return field }
+      for child in v.subviews { if let match = searchField(child) { return match } }
+      return nil
+    }
+    guard let field = searchField(view), window.makeFirstResponder(field),
+      let editor = field.currentEditor() else { print("missing search field"); exit(6) }
+    editor.insertText("Sample 4")
+    tick()
+    window.makeFirstResponder(table)
+    tick()
+    guard table.numberOfRows == 1, commands.selectedJobIDs == [rows[4].id] else {
+      print("search left", table.numberOfRows, "visible,", commands.selectedJobIDs.count, "selected")
+      exit(7)
+    }
+    commands.requestDeleteSelected()
+    tick()
+    tick()
+    guard let filtered = window.attachedSheet?.contentView,
+      let remove = buttons(filtered).first(where: { $0.title == "一覧から削除" }) else { exit(8) }
+    remove.performClick(nil)
+    tick()
+    tick()
+    guard queue.jobs.map(\.id) == [rows[0].id] else { exit(9) }
+    print("OK: search excludes hidden selections from the delete command")
   }
 }
 class LocalWindow: NSWindow {

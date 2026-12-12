@@ -99,7 +99,7 @@ smoke:
 	scripts/check-poc.sh ".build/probe/Suimyaku.app/Contents/MacOS/Suimyaku"
 	python3 scripts/check-disconnect.py ".build/probe/Suimyaku.app/Contents/MacOS/Suimyaku"
 
-check: test smoke transfer-checks
+check: test smoke transfer-checks selection-checks
 
 run: build
 	open "$(APP)"

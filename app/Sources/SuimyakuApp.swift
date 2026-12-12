@@ -199,7 +199,7 @@ private struct SuimyakuCommands: Commands {
       Button("帯域上限を設定…") {
         commands.requestBandwidthSelected()
       }
-      .disabled(selectedJob == nil || selectedJob?.published == true)
+      .disabled(selectedJob == nil)
 
       Button("Finderで表示") {
         if let id = selectedJob?.id { queue.revealInFinder(id) }

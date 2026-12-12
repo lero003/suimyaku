@@ -39,17 +39,28 @@ extension TransferChecks {
     let idle = UUID(), active = UUID(), cancelled = UUID()
     recovery.changed(eligible: [idle, active, cancelled], now: event)
     recovery.forget(cancelled)
-    try require(!recovery.shouldReconnect(idle, stalled: true, now: event + .seconds(19)), "early reconnect")
-    try require(!recovery.shouldReconnect(active, stalled: false, now: event + .seconds(19)), "busy reconnect")
+    try require(!recovery.shouldReconnect(idle, progressed: false, peers: 2, tracker: nil,
+      now: event + .seconds(1)), "stale peers triggered reconnect")
+    try require(!recovery.shouldReconnect(idle, progressed: false, peers: 0, tracker: "waiting",
+      now: event + .seconds(2)), "tracker wait triggered reconnect")
+    try require(!recovery.shouldReconnect(idle, progressed: false, peers: 0, tracker: nil, now: event + .seconds(19)), "early reconnect")
+    try require(!recovery.shouldReconnect(active, progressed: true, peers: 0, tracker: nil, now: event + .seconds(19)), "busy reconnect")
     for id in [cancelled, active, UUID()] {
-      try require(!recovery.shouldReconnect(id, stalled: true, now: event + .seconds(20)), "unrelated restart")
+      try require(!recovery.shouldReconnect(id, progressed: false, peers: 0, tracker: nil, now: event + .seconds(20)), "unrelated restart")
     }
-    try require(recovery.shouldReconnect(idle, stalled: true, now: event + .seconds(20)), "missed reconnect")
+    try require(recovery.shouldReconnect(idle, progressed: false, peers: 0, tracker: nil, now: event + .seconds(20)), "missed reconnect")
     recovery.changed(eligible: [idle], now: event + .seconds(21))
-    try require(!recovery.shouldReconnect(idle, stalled: true, now: event + .seconds(60)), "reconnect loop")
+    try require(!recovery.shouldReconnect(idle, progressed: false, peers: 0, tracker: nil, now: event + .seconds(60)), "reconnect loop")
     recovery.changed(eligible: [idle], now: event + .seconds(320))
     recovery.changed(eligible: [], now: event + .seconds(321))
-    try require(!recovery.shouldReconnect(idle, stalled: true, now: event + .seconds(360)), "offline retry")
+    try require(!recovery.shouldReconnect(idle, progressed: false, peers: 0, tracker: nil, now: event + .seconds(360)), "offline retry")
+    recovery.changed(eligible: [idle, active], now: event + .seconds(400))
+    try require(!recovery.shouldReconnect(idle, progressed: false, peers: 0, tracker: "retrying",
+      now: event + .seconds(420)), "interrupted tracker retry")
+    try require(recovery.shouldReconnect(idle, progressed: false, peers: 0, tracker: nil,
+      now: event + .seconds(421)), "lost candidate during retry")
+    try require(!recovery.shouldReconnect(active, progressed: false, peers: 0, tracker: nil,
+      now: event + .seconds(460)), "stale recovery event restarted transfer")
     var samples = SpeedSeries()
     let now = Date()
     samples.append(down: 0, up: 0, now: now)

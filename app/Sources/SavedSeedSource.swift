@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 
 /// Only this process holds the bookmark and file descriptors. Each session
-/// serializes reads, retaining at most one verified piece between requests.
+/// serializes reads, retaining up to 64 MiB of verified pieces.
 struct SavedSeedSource: Sendable {
   private struct Stamp: Equatable, Sendable {
     let device: dev_t
@@ -14,8 +14,8 @@ struct SavedSeedSource: Sendable {
       guard st.st_nlink == 1, st.st_mode & S_IFMT == S_IFREG else { throw mismatch }
       device = st.st_dev
       inode = st.st_ino
-      seconds = st.st_ctimespec.tv_sec
-      nanos = st.st_ctimespec.tv_nsec
+      seconds = st.st_mtimespec.tv_sec
+      nanos = st.st_mtimespec.tv_nsec
     }
   }
 
@@ -39,7 +39,8 @@ struct SavedSeedSource: Sendable {
     guard receipt.destination.matches(try FileIdentity(fd: fd)),
       receipt.final?.matches(try FileIdentity.at(fd, name)) == true else { throw Self.mismatch }
     var stamps = [Int: Stamp]()
-    try receipt.verifyOutput(meta, parent: fd, check: check, progress: progress, inspect: { id, st in
+    try receipt.verifyOutput(meta, parent: fd, check: check, progress: progress, inspect: { id, leaf, st in
+      guard receipt.destination.sameVolume(as: try FileIdentity(fd: leaf)) else { throw Self.mismatch }
       stamps[id] = try Stamp(st)
     })
     self.stamps = stamps
@@ -84,6 +85,50 @@ struct SavedSeedSource: Sendable {
     return Int(min(meta.pieceLength, meta.size - Int64(piece) * meta.pieceLength))
   }
 
+  static func readExactly(_ fd: Int32, into buffer: UnsafeMutableRawBufferPointer,
+    offset: off_t, check: BlockingIO.Check,
+    read: (Int32, UnsafeMutableRawPointer, Int, off_t) -> Int = { pread($0, $1, $2, $3) }) throws {
+    var done = 0
+    while done < buffer.count {
+      try check()
+      let count = min(1 << 20, buffer.count - done)
+      let n = read(fd, buffer.baseAddress!.advanced(by: done), count, offset + off_t(done))
+      if n < 0 && errno == EINTR { continue }
+      guard n > 0, n <= count else { throw mismatch }
+      done += n
+    }
+  }
+
+  // Oldest first. Evict before allocating the next piece, including on a miss
+  // for a single maximum-size piece. Failed verifications never enter the cache.
+  struct PieceCache {
+    let capacity: Int
+    let byteLimit: Int
+    private var entries: [(index: Int, data: Data)] = []
+
+    init(capacity: Int = 8, byteLimit: Int = 64 << 20) {
+      self.capacity = capacity
+      self.byteLimit = byteLimit
+    }
+
+    mutating func value(_ piece: Int, size: Int, load: () throws -> Data) throws -> Data {
+      guard capacity > 0, size > 0, size <= byteLimit else { throw mismatch }
+      if let index = entries.firstIndex(where: { $0.index == piece }) {
+        let hit = entries.remove(at: index)
+        entries.append(hit)
+        return hit.data
+      }
+      var used = entries.reduce(0) { $0 + $1.data.count }
+      while entries.count >= capacity || used > byteLimit - size {
+        used -= entries.removeFirst().data.count
+      }
+      let bytes = try load()
+      guard bytes.count == size else { throw mismatch }
+      entries.append((piece, bytes))
+      return bytes
+    }
+  }
+
   private func verifiedPiece(_ piece: Int, check: BlockingIO.Check) throws -> Data {
     let size = try pieceSize(piece)
     let start = Int64(piece) * meta.pieceLength
@@ -99,12 +144,11 @@ struct SavedSeedSource: Sendable {
       if file.padding || file.length == 0 { continue }
       try check()
       let lo = max(file.offset, start), hi = min(file.offset + file.length, start + Int64(size))
-      let length = Int(hi - lo)
       try withFile(file) { fd in
-        let n = bytes.withUnsafeMutableBytes {
-          pread(fd, $0.baseAddress!.advanced(by: Int(lo - start)), length, lo - file.offset)
+        try bytes.withUnsafeMutableBytes { raw in
+          try Self.readExactly(fd, into: .init(rebasing: raw[Int(lo - start)..<Int(hi - start)]),
+            offset: lo - file.offset, check: check)
         }
-        guard n == length else { throw Self.mismatch }
       }
     }
     guard Insecure.SHA1.hash(data: bytes).elementsEqual(meta.hashes[piece * 20 ..< (piece + 1) * 20])
@@ -122,7 +166,7 @@ struct SavedSeedSource: Sendable {
 
   func serve(_ socket: Int32, check: BlockingIO.Check) throws {
     var request = [UInt32](repeating: 0, count: 4)
-    var cached = -1, bytes = Data()
+    var cache = PieceCache()
     while true {
       let received = recv(socket, &request, 16, MSG_WAITALL)
       if received < 0 && errno == EINTR { continue }
@@ -130,12 +174,9 @@ struct SavedSeedSource: Sendable {
       try check()
       let piece = Int(request[1].bigEndian)
       let offset = Int(request[2].bigEndian), count = Int(request[3].bigEndian)
-      guard (1...65536).contains(count), try offset <= pieceSize(piece) - count else { return }
-      if cached != piece {
-        bytes = Data()
-        bytes = try verifiedPiece(piece, check: check)
-        cached = piece
-      }
+      let size = try pieceSize(piece)
+      guard (1...65536).contains(count), offset <= size - count else { return }
+      let bytes = try cache.value(piece, size: size) { try verifiedPiece(piece, check: check) }
       // Never reopen a file between hash verification and the send.
       try bytes.withUnsafeBytes { raw in
         var sent = 0
