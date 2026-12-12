@@ -1,4 +1,4 @@
-"""Build or test the worker with a pinned, private copy of the torrent engine."""
+"""Build, test or export source using the same patched copy of the torrent engine."""
 import hashlib
 import json
 import os
@@ -20,10 +20,22 @@ def patch(path, digest, before, after):
     path.write_text(path.read_text().replace(before, after))
 
 
+def export_source(engine, destination):
+    # Ship only the patched module, never the worker or the local build tree.
+    with zipfile.ZipFile(destination, "w") as archive:
+        for path in sorted(engine.rglob("*")):
+            relative = path.relative_to(engine)
+            if path.is_file() and relative.parts[0] != ".github":
+                entry = zipfile.ZipInfo(f"torrent-{VERSION}/{relative.as_posix()}")
+                archive.writestr(entry, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+
+
 def main():
     go, command, *args = sys.argv[1:]
-    if command not in ("build", "test", "vet"):
-        raise SystemExit("Expected build, test or vet")
+    if command not in ("build", "test", "vet", "source"):
+        raise SystemExit("Expected build, test, vet or source")
+    if command == "source" and len(args) != 1:
+        raise SystemExit("Expected source OUTPUT.zip")
     if "/" in go:
         go = str(Path(go).resolve())
     os.environ["GOWORK"] = "off"
@@ -41,7 +53,6 @@ def main():
     (ROOT / ".build").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="worker-", dir=ROOT / ".build") as tmp:
         work = Path(tmp)
-        worker = shutil.copytree(source, work / "worker")
         with zipfile.ZipFile(mod["Zip"]) as archive:
             archive.extractall(work)
         engine = work / "torrent"
@@ -67,6 +78,10 @@ def main():
               "if t.haveChunk(ppReq) {",
               "if t.haveChunk(ppReq) || (t.suimyakuFreeBlocks() <= 0 && t.requestingPeer(req) == nil) {")
         shutil.copyfile(ROOT / "scripts/torrent-window.go", engine / "suimyaku_window.go")
+        if command == "source":
+            export_source(engine, args[0])
+            return
+        worker = shutil.copytree(source, work / "worker")
         with (worker / "go.mod").open("a") as f:
             f.write(f"\nreplace {MODULE} {VERSION} => ../torrent\n")
         raise SystemExit(subprocess.run([go, command, "-mod=readonly", *args], cwd=worker).returncode)

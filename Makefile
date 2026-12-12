@@ -36,6 +36,7 @@ $(BUILD_DIR)/signed: Makefile scripts/embed-build-info.py scripts/release-notice
 	cp app/Info.plist "$(CONTENTS)/Info.plist"
 	python3 scripts/embed-build-info.py "$(GO)" "$(WORKER)" "$(CONTENTS)/Info.plist"
 ifneq ($(PROFILE),probe)
+	python3 scripts/worker-go.py "$(GO)" source "$(CONTENTS)/Resources/TorrentSource.zip"
 	python3 scripts/release-notices.py --go "$(GO)" --output "$(CONTENTS)/Resources/ThirdPartyNotices.txt"
 endif
 ifeq ($(PROFILE),review)

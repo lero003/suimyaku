@@ -53,6 +53,7 @@ for binary in "$app/Contents/MacOS/Suimyaku" "$helper/Contents/MacOS/WorkerLaunc
     [[ $(lipo -archs "$binary") == arm64 ]] || fail "Unexpected architecture in $binary."
 done
 [[ -s "$app/Contents/Resources/ThirdPartyNotices.txt" ]] || fail "Missing third-party notices."
+unzip -tq "$app/Contents/Resources/TorrentSource.zip" '*/LICENSE' '*/suimyaku_window.go' >/dev/null || fail "Missing or invalid modified engine source."
 codesign --force --sign "$identity" --timestamp --options runtime --entitlements app/Config/Inherit.entitlements "$worker"
 # Derive the macOS group from the actual Developer ID signature.
 team=$(codesign -dv "$worker" 2>&1 | sed -n 's/^TeamIdentifier=//p')

@@ -1,4 +1,5 @@
-// This file is compiled in the build-local copy of anacrolix/torrent v1.66.0.
+// SPDX-License-Identifier: MPL-2.0
+// Compiled in the build-local copy of anacrolix/torrent.
 package torrent
 
 import "github.com/RoaringBitmap/roaring/v2"

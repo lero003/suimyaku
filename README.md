@@ -16,7 +16,8 @@
   <a href="#最初の転送">使い方</a> ・
   <a href="#なぜ何も信頼しないのか">設計の仕組み</a> ・
   <a href="macos_bittorrent_v1_3.md">仕様書 v1.3</a> ・
-  <a href="docs/roadmap.md">検証記録・予定</a>
+  <a href="docs/roadmap.md">検証記録・予定</a> ・
+  <a href="THIRD_PARTY_NOTICES.md">ライブラリとライセンス</a>
 </p>
 
 <p align="center">
@@ -352,7 +353,9 @@ make run
 
 ビルドした `.build/Suimyaku.app` は開発用のアドホック署名付きで、開発用IPCには標準ホーム（`/Users/<ユーザー名>`）を前提とした一時例外を使います。makeはPATH上のGoと `.build/dev-go/go/bin/go` を順に探します。別の場所に置いた場合は `make GO=/absolute/path/to/go run` で指定できます。
 
-ワーカーのビルドと検査にはmakeを使います。[ビルドスクリプト](scripts/worker-go.py)がanacrolix/torrent v1.66.0のチェックサムと対象ファイルを照合し、一時コピーに[未検証量の管理とピアの選別](scripts/torrent-window.go)を組み込みます。共有のGoモジュールキャッシュには変更を加えません。直接の `go build` や `go test` ではこの処理を通らないため、個別の検査には `python3 scripts/worker-go.py go test -tags nowebtorrent ./...` を使ってください。エンジンのバージョン変更時は差分の再確認が必要です。
+転送エンジンには [anacrolix/torrent](https://github.com/anacrolix/torrent) を使い、未検証データの量やピアへの要求を Suimyaku 向けに調整しています。改変したエンジンには MPL-2.0 が適用されます。[ライセンス本文と改変後のソースの確認方法](THIRD_PARTY_NOTICES.md)を参照してください。
+
+ワーカーのビルドと検査には make を使います。[ビルドスクリプト](scripts/worker-go.py)が [go.mod](worker/go.mod) の指定と取得したモジュールのチェックサム、変更対象のファイルを照合し、一時コピーに[追加コード](scripts/torrent-window.go)を組み込みます。共有のGoモジュールキャッシュには変更を加えません。直接の `go build` や `go test` ではこの処理を通らないため、個別の検査には `python3 scripts/worker-go.py go test -tags nowebtorrent ./...` を使ってください。エンジンのバージョン変更時は差分の再確認が必要です。
 
 以下は開発者向けのコマンドです。ソースコードのルートディレクトリで実行します。依存モジュールを更新しても、DMGからインストールしたアプリには反映されません。
 
