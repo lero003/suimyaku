@@ -64,6 +64,9 @@ import os
     try checkClonePolicy(root)
     try checkReceipt(root)
     try await checkMagnetDestination(root)
+    #if SUIMYAKU_CHECKS
+      try await checkMagnetAutoReceive(root)
+    #endif
     let members = [
       ("first.txt", Data("aa".utf8)), ("middle.txt", Data("bbbb".utf8)),
       ("last.txt", Data("ccc".utf8)),
@@ -155,6 +158,7 @@ import os
         throw TransferError("low-space volume accepted")
       }
     }
+    try checkSavedSeed(root, destination: output)
     let second = root.appendingPathComponent("second")
     try fm.createDirectory(at: second, withIntermediateDirectories: false)
     let original = payload.appendingPathComponent(m.files[0].storageName)
@@ -288,6 +292,13 @@ import os
     settings.concurrency = 3
     try queue.applySettings(settings)
     try await wait(queue, id: id) { $0.phase == .downloading && queue.speeds[id]?.samples.last != nil }
+    // Simulate a route recovery without modifying the Mac's network or sleeping it.
+    queue.connectionChanged(available: true, now: .now - .seconds(21))
+    try await wait(queue, id: id) { _ in queue.speeds[id] == nil }
+    try await wait(queue, id: id) { $0.phase == .downloading && queue.speeds[id]?.samples.last != nil }
+    try require(queue.activeWorkerCount == 1 && queue.settings == settings,
+      "connection recovery replaced policy or launched overlapping workers")
+    print("OK: stalled worker reconnected after simulated path restoration")
     let beforeLimit = queue.speeds[id]?.samples.last?.id ?? 0
     queue.setLimits(id, down: 3, up: 0)
     var live = settings
@@ -584,6 +595,10 @@ import os
       }
       if args.count == 3, args[1] == "--clone-trial", let mib = Int(args[2]), (1...1024).contains(mib) {
         try checkCloneExport(mebibytes: mib, in: FileManager.default.temporaryDirectory)
+        return
+      }
+      if args.count == 2, args[1] == "--seed-read-trial" {
+        try seedReadTrial()
         return
       }
       if args.count == 2, args[1] == "--fd-probe" {

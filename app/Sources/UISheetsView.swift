@@ -389,7 +389,8 @@ struct MagnetSheet: View {
   let queue: TransferQueue
   @Binding var magnet: String
   @Binding var publicDiscovery: Bool
-  let onSubmit: (String, Bool, URL?, FileIdentity?) async throws -> Void
+  @State private var autoReceiveAll = true
+  let onSubmit: (String, Bool, URL?, FileIdentity?, Bool) async throws -> Void
   @State private var submitting = false
 
   @Environment(\.dismiss) private var dismiss
@@ -475,7 +476,10 @@ struct MagnetSheet: View {
       } else {
         VStack(alignment: .leading, spacing: 6) {
           TransferDestinationPicker(job: existingJob, folder: $folder, identity: $identity, error: $error)
-          Text("まずメタデータを取得します。取得後にファイルを選び、「転送を開始」を押すと受信が始まります。")
+          Toggle("メタデータ取得後に全ファイルを自動受信", isOn: $autoReceiveAll)
+          Text(autoReceiveAll
+            ? "容量と保存先を確認できれば、追加の操作なしで受信を始めます。"
+            : "メタデータ取得後にファイルを選んで受信を開始します。")
             .uiFont(.caption).foregroundStyle(.secondary)
         }
         discoveryOptions
@@ -486,7 +490,7 @@ struct MagnetSheet: View {
         Spacer()
         Button("キャンセル") { dismiss() }
           .keyboardShortcut(.cancelAction)
-        Button(hasMetadata ? "転送を表示" : "メタデータを取得") {
+        Button(hasMetadata ? "転送を表示" : autoReceiveAll ? "全件受信でキューに追加" : "メタデータを取得") {
           submitting = true
         }
         .keyboardShortcut(.defaultAction)
@@ -498,12 +502,15 @@ struct MagnetSheet: View {
     .padding(20)
     .disabled(submitting)
     .interactiveDismissDisabled(submitting)
+    .onChange(of: existingJob?.id, initial: true) {
+      autoReceiveAll = existingJob.map { $0.autoReceiveAll == true } ?? true
+    }
     .task(id: submitting) {
       guard submitting else { return }
       defer { submitting = false }
       do {
         try await onSubmit(magnet.trimmingCharacters(in: .whitespacesAndNewlines),
-          publicDiscovery && queue.settings.allowDiscovery, folder, identity)
+          publicDiscovery && queue.settings.allowDiscovery, folder, identity, autoReceiveAll)
         dismiss()
       } catch { self.error = error.localizedDescription }
     }

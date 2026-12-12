@@ -137,7 +137,12 @@ struct TransferInspectorView: View {
       InspectorCard(title: "転送速度 · 直近60秒") {
         SpeedGraph(series: series).equatable()
         if let mean = series.averageDown {
-          infoRow("平均下り（最大30秒）", UIFormat.rate(mean))
+          HStack {
+            Text("平均下り（最大30秒）").foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            MetricText(value: UIFormat.rate(mean))
+          }
+          .uiFont(.caption)
         }
         if let estimate = UIFormat.receptionEstimate(job, series: series) {
           Text("受信完了まで\(estimate)")

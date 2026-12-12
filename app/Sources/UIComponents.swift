@@ -92,6 +92,44 @@ enum SuimyakuTheme {
   }
 }
 
+/// The sample follows the surrounding font and fixes the column width, even
+/// when the actual value changes units. Only the real value is accessible.
+struct MetricText: View {
+  let value: String
+  var sample = "888.8 MB/s"
+
+  var body: some View {
+    Text(verbatim: sample)
+      .fixedSize(horizontal: true, vertical: false)
+      .hidden()
+      .overlay(alignment: .leading) {
+        Text(verbatim: value)
+          .minimumScaleFactor(0.75)
+      }
+      .lineLimit(1)
+      .monospacedDigit()
+      .accessibilityElement(children: .ignore)
+      .accessibilityLabel(Text(verbatim: value))
+  }
+}
+
+struct TransferRate: View {
+  enum Direction { case down, up }
+  let direction: Direction
+  let bytes: Int64
+
+  var body: some View {
+    let value = UIFormat.rate(bytes)
+    HStack(spacing: 4) {
+      Image(systemName: direction == .down ? "arrow.down" : "arrow.up")
+      MetricText(value: value)
+    }
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(direction == .down ? "下り" : "上り")
+    .accessibilityValue(value)
+  }
+}
+
 enum UIFormat {
   static func exportFraction(_ job: TransferJob, _ metrics: TransferMetrics?) -> Double {
     min(metrics?.verification ?? 0, job.published ? 1 : 0.999)
@@ -115,7 +153,7 @@ enum UIFormat {
   }
 
   static func rate(_ bytesPerSecond: Int64) -> String {
-    bytesPerSecond <= 0 ? "0 B/s" : bytes(bytesPerSecond) + "/s"
+    bytesPerSecond < 1000 ? "\(max(0, bytesPerSecond)) B/s" : bytes(bytesPerSecond) + "/s"
   }
 
   static func bandwidth(_ bps: Int) -> String {
@@ -125,11 +163,6 @@ enum UIFormat {
     if bps >= 1 << 20 { return String(format: "%.1f MiB/s", Double(bps) / 1_048_576) }
     if bps >= 1024 { return String(format: "%.1f KiB/s", Double(bps) / 1024) }
     return "\(bps) B/s"
-  }
-
-  static func compactRate(_ bytesPerSecond: Int64) -> String {
-    guard bytesPerSecond > 0 else { return "" }
-    return ByteCountFormatter.string(fromByteCount: bytesPerSecond, countStyle: .file) + "/s"
   }
 
   static func percent(_ fraction: Double) -> String {

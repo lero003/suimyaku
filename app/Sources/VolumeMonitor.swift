@@ -4,8 +4,13 @@ final class VolumeMonitor {
   private var observers: [NSObjectProtocol] = []
   private let center: NotificationCenter
 
-  @MainActor init(update: @escaping @MainActor @Sendable (URL, Bool) -> Void) {
+  @MainActor init(wake: @escaping @MainActor @Sendable () -> Void, update: @escaping @MainActor @Sendable (URL, Bool) -> Void) {
     center = NSWorkspace.shared.notificationCenter
+    observers.append(center.addObserver(
+      forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+    ) { _ in
+      MainActor.assumeIsolated { wake() }
+    })
     for (name, mounted) in [
       (NSWorkspace.didMountNotification, true), (NSWorkspace.willUnmountNotification, false),
       (NSWorkspace.didUnmountNotification, false),

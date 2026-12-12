@@ -11,17 +11,28 @@ struct SpeedGraph: View, Equatable {
     if let last = series.samples.last {
       let peakDown = series.samples.reduce(Int64(0)) { max($0, $1.down) }
       VStack(spacing: 8) {
-        HStack(spacing: 8) {
-          Label(UIFormat.rate(last.down), systemImage: "arrow.down")
-            .foregroundStyle(SuimyakuTheme.stream)
-          if peakDown > 0 {
-            Text("最大 \(UIFormat.rate(peakDown))")
-              .uiFont(.caption2, monospacedDigit: true)
-              .foregroundStyle(.tertiary)
+        let down = TransferRate(direction: .down, bytes: last.down)
+          .foregroundStyle(SuimyakuTheme.stream)
+        let up = TransferRate(direction: .up, bytes: last.up)
+          .foregroundStyle(.indigo)
+        let peak = MetricText(value: "最大 \(UIFormat.rate(peakDown))", sample: "最大 888.8 MB/s")
+          .uiFont(.caption2, monospacedDigit: true)
+          .foregroundStyle(.tertiary)
+        ViewThatFits(in: .horizontal) {
+          HStack(spacing: 8) {
+            down
+            peak
+            Spacer(minLength: 0)
+            up
           }
-          Spacer()
-          Label(UIFormat.rate(last.up), systemImage: "arrow.up")
-            .foregroundStyle(.indigo)
+          VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+              down
+              Spacer(minLength: 0)
+              up
+            }
+            peak
+          }
         }
         .uiFont(.caption, monospacedDigit: true)
 
@@ -74,7 +85,7 @@ struct SpeedGraph: View, Equatable {
               AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 3]))
               AxisValueLabel {
                 if let value = tick.as(Double.self), value >= 0, let n = Int64(exactly: value.rounded()) {
-                  Text(UIFormat.rate(n)).uiFont(.caption2, monospacedDigit: true)
+                  MetricText(value: UIFormat.rate(n)).uiFont(.caption2, monospacedDigit: true)
                 }
               }
             }

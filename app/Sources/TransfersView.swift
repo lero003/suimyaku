@@ -627,8 +627,10 @@ struct TransfersView: View {
           Text(row.phase == .paused ? "メタデータ取得を一時停止中" :
             (row.phase == .queued ? "メタデータ取得の順番待ち" : "メタデータを取得中"))
             .uiFont(.caption, weight: .medium)
+          let nextStep = row.autoReceiveAll == true
+            ? "取得後に全ファイルを自動受信します。" : "取得後にファイルを選んで受信を開始します。"
           Text(UIFormat.waitingReason(row, queue.metrics[row.id]) ??
-            (row.phase == .metadata ? "3分間メタデータを取得できなければ停止し、再試行できます。" : "取得後にファイルを選んで受信を開始します。"))
+            (row.phase == .metadata ? "3分間メタデータを取得できなければ停止し、再試行できます。" : nextStep))
             .uiFont(.caption).foregroundStyle(.secondary)
         }
         Spacer()
@@ -646,7 +648,7 @@ struct TransfersView: View {
       HStack(spacing: 10) {
         Image(systemName: "checklist")
           .foregroundStyle(SuimyakuTheme.stream)
-        Text("メタデータを取得しました。保存するファイルと保存先を選択して開始してください。")
+        Text(row.message ?? "メタデータを取得しました。保存するファイルと保存先を選択して開始してください。")
           .uiFont(.caption)
           .foregroundStyle(.primary)
         Spacer()
@@ -744,9 +746,9 @@ struct TransfersView: View {
 
       if queue.hasWorkers {
         HStack(spacing: 10) {
-          Label(UIFormat.rate(queue.totalDownRate), systemImage: "arrow.down")
+          TransferRate(direction: .down, bytes: queue.totalDownRate)
             .foregroundStyle(queue.totalDownRate > 0 ? SuimyakuTheme.stream : .secondary)
-          Label(UIFormat.rate(queue.totalUpRate), systemImage: "arrow.up")
+          TransferRate(direction: .up, bytes: queue.totalUpRate)
             .foregroundStyle(.secondary)
         }
         .monospacedDigit()
@@ -956,8 +958,11 @@ struct TransfersView: View {
     }
   }
 
-  private func addMagnet(_ raw: String, _ publicDiscovery: Bool, _ folder: URL?, _ identity: FileIdentity?) async throws {
-    let id = try await queue.importMagnet(raw, publicDiscovery: publicDiscovery, folder: folder, expectedDestination: identity)
+  private func addMagnet(
+    _ raw: String, _ publicDiscovery: Bool, _ folder: URL?, _ identity: FileIdentity?, _ autoReceiveAll: Bool
+  ) async throws {
+    let id = try await queue.importMagnet(raw, publicDiscovery: publicDiscovery,
+      folder: folder, expectedDestination: identity, autoReceiveAll: autoReceiveAll)
     selectImported(id)
     if let job = queue.job(id), job.magnet != nil || job.phase == .configure {
       pendingMagnetSetup = id

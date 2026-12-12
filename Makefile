@@ -122,7 +122,7 @@ CHECK_SRC := $(filter-out app/Sources/SuimyakuApp.swift app/Sources/TransfersVie
 transfer-checks: $(CHECK_BIN)
 	"$(CHECK_BIN)"
 
-$(CHECK_BIN): Makefile $(SWIFT_HEADER) .build/signed $(CHECK_TESTS) $(CHECK_SRC)
+$(CHECK_BIN): Makefile $(SWIFT_HEADER) $(BUILD_DIR)/signed $(CHECK_TESTS) $(CHECK_SRC)
 	mkdir -p "$(@D)" "$(CHECK_APP)/Contents/Helpers"
 	ditto "$(HELPER)" "$(CHECK_APP)/Contents/Helpers/SuimyakuWorker.app"
 	cp app/Info.plist "$(CHECK_APP)/Contents/Info.plist"
@@ -133,7 +133,7 @@ $(CHECK_BIN): Makefile $(SWIFT_HEADER) .build/signed $(CHECK_TESTS) $(CHECK_SRC)
 	plutil -remove CFBundleURLTypes "$(CHECK_APP)/Contents/Info.plist"
 	plutil -remove CFBundleDocumentTypes "$(CHECK_APP)/Contents/Info.plist"
 	# Exercise worker teardown with the same optimization as the distributed app.
-	xcrun swiftc -O -swift-version 6 -import-objc-header "$(SWIFT_HEADER)" -target $$(uname -m)-apple-macos26.0 -parse-as-library $(CHECK_SRC) $(CHECK_TESTS) -o "$@"
+	xcrun swiftc -O -swift-version 6 -D SUIMYAKU_CHECKS -import-objc-header "$(SWIFT_HEADER)" -target $$(uname -m)-apple-macos26.0 -parse-as-library $(CHECK_SRC) $(CHECK_TESTS) -o "$@"
 	codesign --force --sign - --options runtime --entitlements app/Config/DebugMain.entitlements "$(CHECK_APP)"
 
 .PHONY: volume-checks

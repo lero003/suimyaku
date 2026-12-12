@@ -13,16 +13,10 @@ struct MenuBarLabelView: View {
       if queue.hasWorkers {
         let down = queue.totalDownRate
         let up = queue.totalUpRate
-        if down > 0 {
-          Text("↓ \(UIFormat.compactRate(down))")
-            .font(.system(size: 11, weight: .medium).monospacedDigit())
-        } else if up > 0 {
-          Text("↑ \(UIFormat.compactRate(up))")
-            .font(.system(size: 11, weight: .medium).monospacedDigit())
-        } else {
-          Text("\(queue.jobs.filter { TransferFilter.active.matches($0) }.count)")
-            .font(.system(size: 11, weight: .medium).monospacedDigit())
-        }
+        let text = down > 0 ? "↓ \(UIFormat.rate(down))" : up > 0
+          ? "↑ \(UIFormat.rate(up))" : "\(queue.jobs.filter { TransferFilter.active.matches($0) }.count)"
+        MetricText(value: text, sample: "↓ 888.8 MB/s")
+          .font(.system(size: 11, weight: .medium).monospacedDigit())
       }
     }
     .onAppear {
@@ -63,9 +57,9 @@ struct MenuBarPopoverView: View {
         Spacer()
         if queue.hasWorkers {
           HStack(spacing: 8) {
-            Text("↓ \(UIFormat.rate(queue.totalDownRate))")
+            TransferRate(direction: .down, bytes: queue.totalDownRate)
               .foregroundStyle(SuimyakuTheme.stream)
-            Text("↑ \(UIFormat.rate(queue.totalUpRate))")
+            TransferRate(direction: .up, bytes: queue.totalUpRate)
               .foregroundStyle(.secondary)
           }
           .uiFont(.caption, monospacedDigit: true)
@@ -230,9 +224,12 @@ struct MenuBarPopoverView: View {
         Text(SuimyakuTheme.badgeLabel(for: job, metrics: m))
           .foregroundStyle(SuimyakuTheme.tint(for: job.phase))
         Spacer()
-        if queue.isRunning(job.id), let m, m.down > 0 || m.up > 0 {
-          Text("↓ \(UIFormat.rate(m.down)) · ↑ \(UIFormat.rate(m.up))")
-            .foregroundStyle(.secondary)
+        if queue.isRunning(job.id), let m, [.downloading, .metadata, .seeding].contains(job.phase) {
+          HStack(spacing: 8) {
+            TransferRate(direction: .down, bytes: m.down)
+            TransferRate(direction: .up, bytes: m.up)
+          }
+          .foregroundStyle(.secondary)
         } else {
           Text(UIFormat.bytes(job.total))
             .foregroundStyle(.secondary)

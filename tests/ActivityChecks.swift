@@ -34,6 +34,22 @@ extension TransferChecks {
     try expectError("tree traversal ignored cancellation") {
       _ = try large.rows(expanded: []) { throw CancellationError() }
     }
+    var recovery = ConnectionRecovery()
+    let event = SuspendingClock.now
+    let idle = UUID(), active = UUID(), cancelled = UUID()
+    recovery.changed(eligible: [idle, active, cancelled], now: event)
+    recovery.forget(cancelled)
+    try require(!recovery.shouldReconnect(idle, stalled: true, now: event + .seconds(19)), "early reconnect")
+    try require(!recovery.shouldReconnect(active, stalled: false, now: event + .seconds(19)), "busy reconnect")
+    for id in [cancelled, active, UUID()] {
+      try require(!recovery.shouldReconnect(id, stalled: true, now: event + .seconds(20)), "unrelated restart")
+    }
+    try require(recovery.shouldReconnect(idle, stalled: true, now: event + .seconds(20)), "missed reconnect")
+    recovery.changed(eligible: [idle], now: event + .seconds(21))
+    try require(!recovery.shouldReconnect(idle, stalled: true, now: event + .seconds(60)), "reconnect loop")
+    recovery.changed(eligible: [idle], now: event + .seconds(320))
+    recovery.changed(eligible: [], now: event + .seconds(321))
+    try require(!recovery.shouldReconnect(idle, stalled: true, now: event + .seconds(360)), "offline retry")
     var samples = SpeedSeries()
     let now = Date()
     samples.append(down: 0, up: 0, now: now)

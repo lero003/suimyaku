@@ -23,6 +23,7 @@ struct TransferJob: Identifiable, Codable, Sendable {
   var title: String
   var magnet: String?
   var publicMagnet: Bool?
+  var autoReceiveAll: Bool? // Missing on older Magnets: keep manual selection.
   var offlineCheck: Bool?
   var bookmark: Data?
   var destinationName: String?
@@ -206,8 +207,13 @@ final class TransferQueue {
   @ObservationIgnored private var lastTick:
     [UUID: (time: SuspendingClock.Instant, down: Int64, up: Int64)] = [:]
   @ObservationIgnored private(set) var loaded = false
+  #if SUIMYAKU_CHECKS
+    @ObservationIgnored var magnetFixture: Data?
+  #endif
   @ObservationIgnored var onEvent: ((UUID, TransferEvent) -> Void)?
   @ObservationIgnored private var capacityRevision = 0
+  @ObservationIgnored private var connectionMonitor: ConnectionMonitor?
+  @ObservationIgnored private var recovery = ConnectionRecovery()
   @ObservationIgnored private var volumeMonitor: VolumeMonitor?
   @ObservationIgnored private var finderTask: Task<Void, Never>?
   @ObservationIgnored private var lastSave = SuspendingClock.now
@@ -286,7 +292,11 @@ final class TransferQueue {
         save()
       }
       if !needsMigration { recoverRemovals() }
-      volumeMonitor = VolumeMonitor { [weak self] url, mounted in
+      volumeMonitor = VolumeMonitor(wake: { [weak self] in
+        guard let self else { return }
+        resumeMountedJobs()
+        connectionChanged(available: connectionMonitor?.offline == false)
+      }) { [weak self] url, mounted in
         if mounted { self?.resumeMountedJobs() } else { self?.pauseForUnmount(url) }
       }
       resumeMountedJobs()
@@ -434,6 +444,7 @@ final class TransferQueue {
         try DurableFile.publish(temp, at: inputURL(id), exclusive: false)
         let previous = jobs[i]
         jobs[i].magnet = nil
+        jobs[i].autoReceiveAll = nil
         jobs[i].phase = .configure
         jobs[i].title = m.name
         jobs[i].selected = selection
@@ -456,7 +467,7 @@ final class TransferQueue {
   }
   func importMagnet(
     _ raw: String, publicDiscovery: Bool = false, folder: URL? = nil,
-    expectedDestination: FileIdentity? = nil
+    expectedDestination: FileIdentity? = nil, autoReceiveAll: Bool = false
   ) async throws -> UUID {
     guard loaded else { throw TransferError("キューが使用できません。") }
     let magnet = try MagnetInput(raw)
@@ -487,6 +498,7 @@ final class TransferQueue {
     }
     item.magnet = raw
     item.publicMagnet = publicDiscovery
+    item.autoReceiveAll = autoReceiveAll && destination != nil
     item.phase = .queued
     item.message = nil
     item.waitingForVolume = nil
@@ -587,7 +599,8 @@ final class TransferQueue {
 
   func configure(
     _ id: UUID, metadata: TorrentMetadata, selection: Set<Int>, folder: URL, up: Int, down: Int,
-    outputName: String? = nil, expectedDestination: FileIdentity? = nil
+    outputName: String? = nil, expectedDestination: FileIdentity? = nil,
+    resolving: TransferJob? = nil
   ) async throws {
     let name = outputName ?? metadata.name
     guard TorrentMetadata.isValidComponent(name) else { throw TransferError("保存名に使用できない文字または長さです。") }
@@ -617,13 +630,20 @@ final class TransferQueue {
       }
       try Task.checkCancellation()
     } while revision != capacityRevision
-    // A resolved Magnet can be configured while its metadata-only worker is exiting.
-    // The scheduler still waits for that worker before starting payload transfer.
-    guard let i = index(id), !jobs[i].published, jobs[i].magnet == nil,
-      running[id] == nil || jobs[i].phase == .configure else {
+    guard let i = index(id), !jobs[i].published, !terminating else { throw CancellationError() }
+    let previous = jobs[i]
+    if let resolving {
+      // The original worker still owns its slot until IPC teardown. Never
+      // override a pause, replacement link or a changed destination.
+      guard previous.magnet != nil, previous.magnet == resolving.magnet,
+        previous.autoReceiveAll == true, previous.bookmark == resolving.bookmark,
+        previous.phase == .metadata else { throw CancellationError() }
+      jobs[i].magnet = nil
+      jobs[i].autoReceiveAll = nil
+      jobs[i].title = metadata.name
+    } else if previous.magnet != nil || (running[id] != nil && previous.phase != .configure) {
       throw TransferError("転送の停止を待ってから保存先を設定してください。")
     }
-    let previous = jobs[i]
     jobs[i].bookmark = bookmark
     jobs[i].destinationName = folder.lastPathComponent
     jobs[i].destinationIdentity = plan.destination
@@ -640,8 +660,10 @@ final class TransferQueue {
     jobs[i].total = plan.size.output
     jobs[i].outputReservation = plan.size.output - plan.forecast.extraForCopy
     jobs[i].stagingSize = plan.size.staging
-    jobs[i].upLimit = up
-    jobs[i].downLimit = down
+    if resolving == nil {
+      jobs[i].upLimit = up
+      jobs[i].downLimit = down
+    }
     jobs[i].phase = .queued
     jobs[i].published = false
     jobs[i].message = nil
@@ -746,6 +768,12 @@ final class TransferQueue {
       }
     }
   }
+  func connectionChanged(available: Bool, now: SuspendingClock.Instant = .now) {
+    guard !terminating else { return }
+    let eligible = networkJobs.filter { job($0)?.phase == .downloading && lastTick[$0] != nil }
+    recovery.changed(eligible: available ? eligible : [], now: now)
+  }
+
   private func pauseForUnmount(_ mount: URL) {
     let path = mount.standardizedFileURL.path
     var changed = false
@@ -767,7 +795,7 @@ final class TransferQueue {
       Task {
         guard (try? await BlockingIO.run({ _ in
           try DestinationVolume.resolve(bookmark, expected: item.destinationIdentity)
-        })) != nil, let i = index(item.id), jobs[i].bookmark == bookmark,
+        })) != nil, !terminating, !needsMigration, let i = index(item.id), jobs[i].bookmark == bookmark,
         jobs[i].waitingForVolume == true else { return }
         jobs[i].waitingForVolume = nil
         jobs[i].message = nil
@@ -1026,8 +1054,19 @@ final class TransferQueue {
         ports[job.id] = free
       }
       do {
-        if !checkOnly { networkJobs.insert(job.id) }
-        defer { networkJobs.remove(job.id) }
+        if !checkOnly {
+          networkJobs.insert(job.id)
+          if connectionMonitor == nil {
+            connectionMonitor = ConnectionMonitor { [weak self] available in
+              self?.connectionChanged(available: available)
+            }
+          }
+        }
+        defer {
+          recovery.forget(job.id)
+          networkJobs.remove(job.id)
+          if networkJobs.isEmpty { connectionMonitor = nil }
+        }
         guard let rates = limits(for: job.id) else { return }
         let plan = WorkerPlan(
           hash: job.hash, magnet: job.magnet ?? "", selected: names,
@@ -1038,6 +1077,12 @@ final class TransferQueue {
         guard let i = index(job.id) else { return }
         jobs[i].phase = checkOnly ? .checking : (m == nil ? .metadata : .downloading)
         save()
+        #if SUIMYAKU_CHECKS
+          if job.magnet != nil, let magnetFixture {
+            try await resolveMagnet(job, bytes: magnetFixture)
+            return
+          }
+        #endif
         try await TransferSession.receive(
           id: job.id, input: raw, metadata: m, selection: job.selected, plan: plan, rehash: checkOnly,
           statusOptions: { [self] in await statusOptions(for: job.id) }
@@ -1054,7 +1099,10 @@ final class TransferQueue {
       }
     } catch {
       guard let i = index(job.id) else { return }
-      if job.magnet != nil, jobs[i].magnet == nil, error as? ProbeError == .shutdown {
+      // A queued automatic transfer must fail closed if its predecessor did
+      // not exit. Only a manual selection can safely remain pending here.
+      if job.magnet != nil, jobs[i].magnet == nil, jobs[i].phase == .configure,
+        error as? ProbeError == .shutdown {
         notice = "メタデータ取得後のワーカー終了に時間がかかりました。"
         return
       }
@@ -1251,6 +1299,46 @@ final class TransferQueue {
     }
   }
 
+  private func resolveMagnet(_ job: TransferJob, bytes: Data) async throws {
+    let temp = root.appendingPathComponent("verify-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: temp) }
+    let (metadata, selection) = try await BlockingIO.run { check in
+      let m = try TorrentMetadata(bytes, check: check)
+      guard m.hash == job.hash else { throw TransferError("MagnetのInfoHashと一致しません。") }
+      try check()
+      try DurableFile.replace(bytes, at: temp, exclusive: true)
+      return (m, Set(m.files.lazy.filter { !$0.padding }.map(\.id)))
+    }
+    try Task.checkCancellation()
+    guard let current = index(job.id), jobs[current].magnet == job.magnet else { return }
+    try DurableFile.publish(temp, at: inputURL(job.id), exclusive: false)
+    var reason: String?
+    if job.autoReceiveAll == true, let bookmark = job.bookmark, let identity = job.destinationIdentity {
+      do {
+        let (folder, _) = try await BlockingIO.run { _ in
+          try DestinationVolume.resolve(bookmark, expected: identity)
+        }
+        try Task.checkCancellation()
+        try await configure(job.id, metadata: metadata, selection: selection, folder: folder,
+          up: job.upLimit, down: job.downLimit, expectedDestination: identity, resolving: job)
+        return
+      } catch is CancellationError { throw CancellationError() } catch {
+        reason = (error as? TransferError)?.message ?? "自動受信できません。保存先とアクセス権を確認してください。"
+      }
+    }
+    try Task.checkCancellation()
+    guard let i = index(job.id), jobs[i].magnet == job.magnet, jobs[i].phase == .metadata else { return }
+    jobs[i].title = metadata.name
+    jobs[i].magnet = nil
+    jobs[i].autoReceiveAll = nil
+    jobs[i].phase = .configure
+    jobs[i].selected = selection
+    jobs[i].total = metadata.selectableBytes
+    jobs[i].message = reason
+    try persist()
+    onEvent?(job.id, .metadataReady)
+  }
+
   private func consume(_ status: WorkerStatus, job: TransferJob, metadata: TorrentMetadata?)
     async throws -> Bool
   {
@@ -1258,27 +1346,10 @@ final class TransferQueue {
     guard let i = index(job.id) else { return false }
     if status.result == "resolved" {
       guard let bytes = status.resolved else { throw ProbeError.reading }
-      let temp = root.appendingPathComponent("verify-" + UUID().uuidString)
-      defer { try? FileManager.default.removeItem(at: temp) }
-      let (parsed, selection) = try await BlockingIO.run { check in
-        let m = try TorrentMetadata(bytes, check: check)
-        guard m.hash == job.hash else { throw TransferError("MagnetのInfoHashと一致しません。") }
-        try check()
-        try DurableFile.replace(bytes, at: temp, exclusive: true)
-        return (m, Set(m.files.lazy.filter { !$0.padding }.map(\.id)))
-      }
-      try Task.checkCancellation()
-      guard let i = index(job.id), jobs[i].magnet == job.magnet else { return false }
-      try DurableFile.publish(temp, at: inputURL(job.id), exclusive: false)
-      jobs[i].title = parsed.name
-      jobs[i].magnet = nil
-      jobs[i].phase = .configure
-      jobs[i].selected = selection
-      jobs[i].total = parsed.size
-      try persist()
-      onEvent?(job.id, .metadataReady)
+      try await resolveMagnet(job, bytes: bytes)
       return false
     }
+    if status.result != "receiving" { recovery.forget(job.id) }
     if status.result == "retryTracker" {
       jobs[i].message = "次の指定トラッカーに接続します。"
       speeds.removeValue(forKey: job.id)
@@ -1328,6 +1399,14 @@ final class TransferQueue {
     if metricsChanged { _metrics[job.id] = next }
     lastTick[job.id] = (now, status.Downloaded, status.Uploaded)
     let jobsChanged = jobs[i].completed != status.Completed || down != 0 || up != 0
+    if recovery.shouldReconnect(job.id, stalled: !jobsChanged && status.Peers == 0
+      && status.TrackerState != "retrying" && status.TrackerState != "waiting", now: now) {
+      // Normal teardown waits for the worker before reusing its port and slot.
+      jobs[i].phase = .queued
+      jobs[i].message = "接続の復旧後もピアが見つからないため、再接続します。"
+      save()
+      return false
+    }
     if jobsChanged {
       var updated = jobs[i]
       updated.completed = status.Completed

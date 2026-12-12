@@ -119,36 +119,34 @@ struct TransferRowView: View {
           .foregroundStyle(job.phase == .failed ? Color.red : Color.secondary)
         if showsRates, let m = metrics {
           let rates = HStack(spacing: 8) {
-            Label(UIFormat.rate(m.down), systemImage: "arrow.down")
+            TransferRate(direction: .down, bytes: m.down)
               .foregroundStyle(m.down > 0 ? SuimyakuTheme.stream : .secondary)
-            Label(UIFormat.rate(m.up), systemImage: "arrow.up")
+            TransferRate(direction: .up, bytes: m.up)
               .foregroundStyle(m.up > 0 ? Color.primary : Color.secondary)
-            if m.peers > 0 {
-              Text("\(m.peers)ピア").foregroundStyle(.secondary)
-            }
+            MetricText(value: "\(m.peers)ピア", sample: "88ピア")
+              .foregroundStyle(.secondary)
           }
-          .labelStyle(.titleAndIcon)
           .uiFont(.caption, monospacedDigit: true)
           .lineLimit(1)
-          HStack(spacing: 8) {
+          HStack(spacing: 4) {
             if let speedSeries, speedSeries.samples.count >= 2, job.phase == .downloading {
               let percent = UIFormat.percent(progressFraction)
               let eta = UIFormat.receptionEstimate(job, series: speedSeries, compact: true)
               let compact = eta.map { percent + " · " + $0 } ?? percent
               let sparkline = MiniSparkline(samples: speedSeries.samples).equatable()
               ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
+                HStack(spacing: 4) {
                   Text(summary)
                   Spacer(minLength: 0)
                   sparkline
                 }
-                HStack(spacing: 8) {
+                HStack(spacing: 4) {
                   Text(compact)
                   Spacer(minLength: 0)
                   sparkline
                 }
                 Text(compact)
-                Text(percent)
+                Text(percent).minimumScaleFactor(0.7)
               }
               .lineLimit(1)
               .uiFont(.caption, monospacedDigit: true)
@@ -158,7 +156,7 @@ struct TransferRowView: View {
               detail.lineLimit(1)
             }
             Spacer(minLength: 0)
-            rates.minimumScaleFactor(0.85).layoutPriority(1)
+            rates.fixedSize(horizontal: true, vertical: false).layoutPriority(1)
           }
         } else {
           HStack(spacing: 8) {
@@ -175,7 +173,7 @@ struct TransferRowView: View {
       }
 
       quickAction
-        .frame(minWidth: (74 * (1 + (fontScale - 1) * 0.4)).rounded(), alignment: .trailing)
+        .frame(minWidth: showsRates ? actionCircleSize : (74 * (1 + (fontScale - 1) * 0.4)).rounded(), alignment: .trailing)
     }
     .padding(.vertical, 8)
     .padding(.horizontal, 4)
