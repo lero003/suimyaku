@@ -123,3 +123,71 @@ enum ConnectionLoad: String, CaseIterable, Codable, Sendable {
     }
   }
 }
+
+// A session has a single status loop. A change during an exchange is
+// remembered for its next wait, never sent concurrently on the socket.
+@MainActor final class WorkerPoll {
+  private var requested = false
+  private var sleeper: Task<Void, Error>?
+
+  func request() {
+    if let sleeper { sleeper.cancel() }
+    else { requested = true }
+  }
+
+  func wait() async throws {
+    try Task.checkCancellation()
+    if requested {
+      requested = false
+      return
+    }
+    let delay = Task { try await Task.sleep(for: .milliseconds(800)) }
+    sleeper = delay
+    defer { sleeper = nil }
+    await withTaskCancellationHandler {
+      _ = await delay.result
+    } onCancel: {
+      delay.cancel()
+    }
+    // A cancelled timer can also mean a requested poll. Only termination
+    // of the owning session should stop the control loop.
+    try Task.checkCancellation()
+  }
+}
+
+// Accounting uses every reply. Rate and demand samples use the same bytes
+// but keep a separate baseline across closely spaced control replies.
+struct TransferTicks {
+  private var previousDown: Int64 = 0, previousUp: Int64 = 0
+  private var start: SuspendingClock.Instant?
+  private var pendingDown: Int64 = 0, pendingUp: Int64 = 0
+
+  struct Sample {
+    let seconds: Double
+    let down, up: Int64
+    func rate(_ bytes: Int64) -> Int64 {
+      Int64(min(Double(Int64.max / 2), Double(bytes) / seconds))
+    }
+  }
+
+  mutating func record(at now: SuspendingClock.Instant, down: Int64, up: Int64)
+    -> (down: Int64, up: Int64, sample: Sample?) {
+    let received = max(0, down - previousDown), sent = max(0, up - previousUp)
+    defer { previousDown = down; previousUp = up }
+    guard let start else {
+      self.start = now
+      return (received, sent, nil)
+    }
+    pendingDown = CapacityForecast.add(pendingDown, received)
+    pendingUp = CapacityForecast.add(pendingUp, sent)
+    let interval = start.duration(to: now)
+    guard interval >= .milliseconds(250) else { return (received, sent, nil) }
+    let elapsed = interval.components
+    let sample = Sample(seconds: Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18,
+      down: pendingDown, up: pendingUp)
+    self.start = now
+    pendingDown = 0
+    pendingUp = 0
+    return (received, sent, sample)
+  }
+}

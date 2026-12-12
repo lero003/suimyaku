@@ -3,6 +3,8 @@
 package main
 
 import (
+	"bytes"
+	"crypto/sha1"
 	"errors"
 	"fmt"
 	"net"
@@ -386,6 +388,13 @@ func TestRequeueOnlyWanted(t *testing.T) {
 		t.Fatal(err)
 	}
 	tr.DownloadPieces(1, 2)
+	requeueWanted := func(tr *torrent.Torrent, begin, end int) bool {
+		var r requestRecovery
+		now := time.Now()
+		spans := []pieceSpan{{begin, end}}
+		r.poll(now, 1, 0, begin, spans, tr)
+		return r.poll(now.Add(6*time.Second), 1, 0, begin, spans, tr) > 0
+	}
 	if requeueWanted(tr, 0, 1) || !requeueWanted(tr, 0, 3) || tr.PieceState(0).Priority != torrent.PiecePriorityNone ||
 		tr.PieceState(1).Priority != torrent.PiecePriorityNormal || tr.PieceState(2).Priority != torrent.PiecePriorityNone {
 		t.Fatal("recovery changed selection")
@@ -393,5 +402,59 @@ func TestRequeueOnlyWanted(t *testing.T) {
 	tr.DisallowDataDownload()
 	if requeueWanted(tr, 0, 3) || tr.PieceState(1).Priority != torrent.PiecePriorityNone {
 		t.Fatal("recovery bypassed disabled download")
+	}
+}
+
+// Use real piece states after hashing a complete prefix. Only the clock
+// and the stalled byte counter are simulated; no peer traffic is needed.
+func TestRequeueVerifiedPrefix(t *testing.T) {
+	const size = 16 << 10
+	dir := t.TempDir()
+	prefix := fixtureFD(t, dir, 256*size)
+	s := startFDStore(t, 1, []*os.File{prefix, nil, fixtureFD(t, dir, 0)}, 2)
+	s.fresh = true
+	cfg := fixtureConfig(dir, false)
+	cfg.IPBlocklist = fixtureNetwork{}
+	cfg.DefaultStorage = s
+	cl, err := torrent.NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	sum := sha1.Sum(make([]byte, size))
+	info := metainfo.Info{Name: "fixture", PieceLength: size, Pieces: bytes.Repeat(sum[:], 260),
+		Files: []metainfo.FileInfo{
+			{Length: 257 * size, Path: []string{"prefix"}},
+			{Length: 2 * size, Path: []string{"skip"}},
+			{Length: size, Path: []string{"tail"}},
+		}}
+	raw, err := bencode.Marshal(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := cl.AddTorrent(&metainfo.MetaInfo{InfoBytes: raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 256 {
+		if err := tr.Piece(i).VerifyDataContext(t.Context()); err != nil || !tr.PieceState(i).Complete {
+			t.Fatal("incomplete test prefix", i, err)
+		}
+	}
+	spans := []pieceSpan{{0, 257}, {259, 260}}
+	for _, span := range spans {
+		tr.DownloadPieces(span.begin, span.end)
+	}
+	now := time.Now()
+	var r requestRecovery
+	at := func(seconds int) int {
+		return r.poll(now.Add(time.Duration(seconds)*time.Second), 256*size, 0, 0, spans, tr)
+	}
+	if at(0) != 0 || at(6) != 0 || r.attempts != 0 || at(7) != 2 || r.attempts != 1 ||
+		tr.PieceState(256).Priority != torrent.PiecePriorityNormal ||
+		tr.PieceState(257).Priority != torrent.PiecePriorityNone ||
+		tr.PieceState(258).Priority != torrent.PiecePriorityNone ||
+		tr.PieceState(259).Priority != torrent.PiecePriorityNormal {
+		t.Fatal("failed to advance past the verified prefix or changed the selection")
 	}
 }

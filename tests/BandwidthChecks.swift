@@ -1,7 +1,44 @@
 import Foundation
 
 extension TransferChecks {
+  @MainActor static func checkPollCancellation() async throws {
+    let poll = WorkerPoll()
+    poll.request()
+    poll.request()
+    try await poll.wait()
+    let task = Task { try await poll.wait() }
+    task.cancel()
+    do {
+      try await task.value
+      throw TransferError("cancelled session sent another status poll")
+    } catch is CancellationError {}
+    print("OK: bandwidth poll cancellation")
+  }
+
   static func checkAdaptiveBandwidth() throws {
+    let start = SuspendingClock.now
+    var ticks = TransferTicks()
+    let initial = ticks.record(at: start, down: 100, up: 40)
+    try require(initial.down == 100 && initial.up == 40 && initial.sample == nil, "initial counters")
+    var demandAtShortIntervals = BandwidthDemand()
+    for n in 1...50 {
+      let tick = ticks.record(at: start + .milliseconds(n * 100), down: 100 + Int64(n * 20), up: 40 + Int64(n * 8))
+      try require(tick.down == 20 && tick.up == 8, "short reply counted twice")
+      if n % 3 == 0 {
+        guard let sample = tick.sample else { throw TransferError("no combined rate") }
+        try require(sample.down == 60 && sample.up == 24 && sample.rate(sample.down) == 200
+          && sample.rate(sample.up) == 80, "lost bytes between rate samples")
+        demandAtShortIntervals.observe(bytes: sample.down, seconds: sample.seconds, limit: 200)
+      } else {
+        try require(tick.sample == nil, "short control reply updated graph")
+      }
+    }
+    let final = ticks.record(at: start + .milliseconds(5050), down: 1110, up: 444)
+    guard let sample = final.sample else { throw TransferError("skipped 250 ms boundary") }
+    try require(sample.down == 50 && sample.up == 20 && final.down == 10 && final.up == 4, "boundary rate")
+    demandAtShortIntervals.observe(bytes: sample.down, seconds: sample.seconds, limit: 200)
+    try require(demandAtShortIntervals.average == 200, "short replies distorted bandwidth demand")
+
     let mib = 1024 * 1024
     var demand = Array(repeating: BandwidthDemand(), count: 3)
     func shares(_ caps: [Int] = [0, 0, 0], _ total: Int = 30 * 1024) -> [Int] {

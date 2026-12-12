@@ -663,7 +663,8 @@ private struct NetworkPerformanceCard: View {
         Text("ポリシー経由の接続タイムアウト \(data.Timeouts)")
         if !seeding {
           Text("FD 再利用 \(data.Hits)　取得 \(data.Misses)")
-          Text("FD取得 \(data.BrokerUS / 1000) ms　ロック待ち \(data.LockUS / 1000) ms")
+          Text("FD取得 \(data.BrokerUS / 1000) ms　順番待ち \(data.QueueUS / 1000) ms")
+          Text("キャッシュのロック待ち \(data.LockUS / 1000) ms")
           Text("読込 \(data.ReadBytes / 1024) KiB・\(data.ReadUS / 1000) ms")
           Text("書込 \(data.WriteBytes / 1024) KiB・\(data.WriteUS / 1000) ms")
         }

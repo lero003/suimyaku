@@ -46,6 +46,13 @@ class Peer(socketserver.StreamRequestHandler):
             self.server.connections += 1
         if not initiated:
             self.wfile.write(hello[:20] + bytes(8) + hello[28:48] + identity)
+        # Do not advertise the tail while blocking it on prefix traffic.
+        # The engine may fill its request window with those choked pieces
+        # before the prefix peer even has a chance to send a first block.
+        if hasattr(self.server, "prefix"):
+            if not self.server.prefix.finished.wait(30):
+                return
+            time.sleep(9)
         self.wfile.write(struct.pack(">IB", 1 + COUNT // 8, 5) + getattr(self.server, "bits", b"\xff" * (COUNT // 8)))
         # Stay choked until the 60-second graph contains only idle samples.
         if stop := getattr(self.server, "stop_waiting", None):
@@ -88,6 +95,8 @@ class Peer(socketserver.StreamRequestHandler):
             else:
                 self.server.sent += count
             self.server.last = time.monotonic()
+            if hasattr(self.server, "finished") and self.server.sent >= 256 * MIB:
+                self.server.finished.set()
         # Let the client finish hashing before it tears down the peer socket.
         try:
             while self.rfile.read(1):
@@ -137,8 +146,10 @@ def sample(app, fixtures, peers, hidden, options):
     jobs = len(fixtures)
     paths, lib, factor = tools["setup"](app)
     snapshots = []
+    fd_samples = []
     memory = []
     payload = []
+    next_tail_sample = 5
     command = [app / "Contents/MacOS/Suimyaku", *map(base64.b64encode, fixtures), *options]
     if hidden:
         command.append("--hidden")
@@ -158,8 +169,16 @@ def sample(app, fixtures, peers, hidden, options):
                 t = time.monotonic()
                 main = next(iter(groups["main"].values())).footprint / MIB
                 memory.append((t, main, main + sum(v.footprint for v in groups["worker"].values()) / MIB))
+                if "--tail" in options and t - start >= next_tail_sample:
+                    print("sample", next_tail_sample, "s, sent MiB per source",
+                          *(round(p.sent / MIB, 2) for p in peers), flush=True)
+                    next_tail_sample += 5
                 if steady:
                     payload.append((t, peers[0].sent))
+                if "--many" in options:
+                    counts = tools["descriptors"](pid for group in groups.values() for pid, _ in group)
+                    if len(counts) == len(groups["worker"]) + 1 and groups["worker"]:
+                        fd_samples.append((sum(counts.values()), len(groups["worker"])))
                 if fast:
                     for key, v in groups["worker"].items():
                         snapshots.append((t, key, v.footprint / MIB, (v.user + v.system) * factor))
@@ -188,7 +207,16 @@ def sample(app, fixtures, peers, hidden, options):
         covered, duplicates = check_split(peers)
         if covered != jobs * COUNT * MIB:
             raise SystemExit("Wrong split coverage")
+        for peer in peers:
+            if hasattr(peer, "prefix") and peer.first < peer.prefix.last:
+                raise SystemExit("Tail sent before full prefix coverage")
         print("sources", len(peers), "unique bytes", covered, "duplicate bytes", duplicates)
+    if "--many" in options:
+        counters = [list(map(int, line.split()[1:])) for line in output.splitlines() if line.startswith("IO ")]
+        if len(counters) != jobs or not fd_samples:
+            raise SystemExit(f"Missing diagnostics ({len(counters)} workers, {len(fd_samples)} FD samples). Use build.py --io")
+        print("hits misses broker_us lock_us state_us queue_us", *map(sum, zip(*counters)),
+              "max_fds", max(fd_samples)[0], "workers_at_peak", max(fd_samples)[1])
     exports = [ends[k] - starts[k] for k in starts]
     print("MiB/s (start to ready)", round(COUNT * jobs / (marks["ready"] - marks["start"]), 3),
           "median export ms", round(1000 * statistics.median(exports), 2),
@@ -197,6 +225,9 @@ def sample(app, fixtures, peers, hidden, options):
     print("sampled peak MiB through cleanup", round(max(total for t, _, total in memory if marks["start"] <= t <= marks["done"]), 2),
           "idle main MiB", round(statistics.median(main for t, main, _ in memory if t > marks["done"] + 1), 2))
     if fast:
+        if "--many" in options:
+            print("active median MiB", round(statistics.median(total for t, _, total in memory
+                                                              if marks["start"] <= t <= marks["done"]), 2))
         if steady:
             for phase, left, right in [("early", 0.05, 0.25), ("late", 0.75, 0.95)]:
                 rows = [(t, b) for t, b in payload if left * COUNT * MIB <= b <= right * COUNT * MIB]
@@ -268,11 +299,18 @@ def swarm(stack, jobs, options, sources, inbound=False):
     fixtures, peers = [], []
     for index in range(jobs):
         group = [stack.enter_context(socketserver.ThreadingTCPServer(LOCAL, Peer)) for _ in range(sources)]
+        if "--tail" in options:
+            prefix = stack.enter_context(socketserver.ThreadingTCPServer(LOCAL, Peer))
+            prefix.finished = threading.Event()
+            group.append(prefix)
         tracker = stack.enter_context(ThreadingHTTPServer(LOCAL, Tracker))
         tracker.peer_ports = [] if inbound else [p.server_address[1] for p in group]
         announce = f"http://127.0.0.1:{tracker.server_address[1]}/announce".encode()
         name = f"local-{index}.bin" if index else "local.bin"
-        info = (f"d6:lengthi{COUNT*MIB}e4:name{len(name)}:{name}12:piece lengthi{MIB}e6:pieces{20*COUNT}:".encode()
+        layout = f"6:lengthi{COUNT*MIB}e"
+        if "--many" in options:
+            layout = "5:filesl" + "".join(f"d6:lengthi{MIB}e4:pathl4:{i:04}ee" for i in range(COUNT)) + "e"
+        info = (f"d{layout}4:name{len(name)}:{name}12:piece lengthi{MIB}e6:pieces{20*COUNT}:".encode()
                 + hashlib.sha1(PIECE).digest() * COUNT + b"7:privatei1ee")
         fixtures.append(b"d8:announce" + str(len(announce)).encode() + b":" + announce + b"4:info" + info + b"e")
         for rank, peer in enumerate(group):
@@ -285,6 +323,12 @@ def swarm(stack, jobs, options, sources, inbound=False):
                 peer.wrong = threading.Event()
                 peer.lock = threading.Lock()
                 peer.bits = bytes([sum(128 >> i for i in range(rank, 8, sources))]) * (COUNT // 8)
+            if "--tail" in options:
+                if peer is prefix:
+                    peer.bits = bytes([255]) * 32 + bytes((COUNT - 256) // 8)
+                else:
+                    peer.prefix = prefix
+                    peer.bits = bytes(32) + peer.bits[32:]
             if "--sharing" in options:
                 peer.slow, peer.delayed = index == 1, index == 2
                 peer.rate = 2 * MIB if peer.slow else 0
@@ -309,10 +353,19 @@ if __name__ == "__main__":
     parser.add_argument("--uncapped", action="store_true", help="no sender sleep, fixed visibility")
     parser.add_argument("--sources", type=int, choices=(1, 2, 4), default=1)
     parser.add_argument("--sharing", action="store_true", help="30 MiB/s global, fast/slow/waiting for 14 s")
+    parser.add_argument("--many", action="store_true", help="192 files per job with --io build")
+    parser.add_argument("--tail", type=int, choices=(48, 192), metavar="MIB",
+                        help="256 MiB prefix, then a 9 s pause before split peers advertise 48 or 192 MiB")
     parser.add_argument("--split", action="store_true", help="disjoint piece sets across sources")
     parser.add_argument("--steady", type=int, choices=range(64, 1537, 2), metavar="SECONDS",
                         help="single source at 4 MiB/s, 64–1536 s (even), up to 6 GiB")
     args = parser.parse_args()
+    if args.tail:
+        if not args.split or args.many:
+            parser.error("--tail requires --split without --many")
+        COUNT = 256 + args.tail
+    if args.many and not args.uncapped:
+        parser.error("--many requires --uncapped")
     if args.steady:
         if args.wait or args.sharing or args.uncapped or args.jobs != 1 or args.sources != 1:
             parser.error("--steady requires one job and one source without other timing modes")
@@ -323,5 +376,5 @@ if __name__ == "__main__":
         parser.error("--split requires multiple sources")
     if args.uncapped and args.wait or args.sources > 1 and not args.uncapped:
         parser.error("multiple sources require --uncapped, incompatible with --wait")
-    options = [flag for flag in ("--list", "--reduced", "--wait", "--uncapped", "--sharing", "--split", "--steady") if getattr(args, flag[2:])]
+    options = [flag for flag in ("--list", "--reduced", "--wait", "--uncapped", "--sharing", "--split", "--steady", "--many", "--tail") if getattr(args, flag[2:])]
     run(args.app.resolve(), args.hidden, args.jobs, options, args.sources)

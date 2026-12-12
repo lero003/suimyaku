@@ -6,6 +6,7 @@ import (
 	"expvar"
 	"net"
 	"net/netip"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -17,23 +18,23 @@ import (
 // Enabled only for the selected, visible network inspector. Neither the
 // wire report nor the counters contain network or file identifiers.
 type ioCounters struct {
-	hits, misses, lockNS, brokerNS         atomic.Int64
-	readBytes, writeBytes, readNS, writeNS atomic.Int64
+	hits, misses, lockNS, queueNS, brokerNS atomic.Int64
+	readBytes, writeBytes, readNS, writeNS  atomic.Int64
 }
 
 type performance struct {
-	Down, Up                               int
-	Pending, Dialing, Sending, TCP, UTP    int
-	Tracker, DHT, PEX, Incoming, Other     int
-	HashQueue, Hashing                     int
-	Failures, Timeouts, Denied             int64
-	Hits, Misses, LockUS, BrokerUS         int64
-	ReadBytes, WriteBytes, ReadUS, WriteUS int64
+	Down, Up                                int
+	Pending, Dialing, Sending, TCP, UTP     int
+	Tracker, DHT, PEX, Incoming, Other      int
+	HashQueue, Hashing                      int
+	Failures, Timeouts, Denied              int64
+	Hits, Misses, LockUS, QueueUS, BrokerUS int64
+	ReadBytes, WriteBytes, ReadUS, WriteUS  int64
 }
 
 func (c *ioCounters) report(out *performance) {
 	out.Hits, out.Misses = c.hits.Load(), c.misses.Load()
-	out.LockUS, out.BrokerUS = c.lockNS.Load()/1000, c.brokerNS.Load()/1000
+	out.LockUS, out.QueueUS, out.BrokerUS = c.lockNS.Load()/1000, c.queueNS.Load()/1000, c.brokerNS.Load()/1000
 	out.ReadBytes, out.WriteBytes = c.readBytes.Load(), c.writeBytes.Load()
 	out.ReadUS, out.WriteUS = c.readNS.Load()/1000, c.writeNS.Load()/1000
 }
@@ -173,28 +174,46 @@ func (n *observedNetwork) dial(ctx context.Context, network, address string) (ne
 // other peers fill the unverified window. Its periodic update also skips
 // low queues. Requeue a few pristine wanted pieces to wake independent sources.
 // Never toggle the global download permission or touch partial data.
+type pieceSpan struct{ begin, end int }
+
 type requestRecovery struct {
-	lastBytes int64
-	since     time.Time
-	tried     bool
+	lastBytes             int64
+	next                  time.Time
+	span, piece, attempts int
 }
 
-func (r *requestRecovery) stalled(now time.Time, bytes int64, eligible bool) bool {
-	if !eligible || bytes == 0 || r.lastBytes != bytes {
-		*r = requestRecovery{lastBytes: bytes, since: now}
-		return false
-	}
-	if r.tried || now.Sub(r.since) < 6*time.Second {
-		return false
-	}
-	r.tried = true
-	return true
+type pieceRequests interface {
+	PieceState(int) torrent.PieceState
+	CancelPieces(int, int)
+	DownloadPieces(int, int)
 }
 
-func requeueWanted(t *torrent.Torrent, begin, end int) bool {
-	// Bound work under the torrent lock even for huge or sparse layouts.
+// Scan each selected piece at most once per stall. A page with no
+// candidates costs no retry. Never let fast control polls accelerate scans.
+func (r *requestRecovery) poll(now time.Time, bytes int64, limit, first int, spans []pieceSpan, t pieceRequests) int {
+	// At very low caps a block may still be waiting on the rate limiter.
+	if first < 0 || bytes == 0 || (limit > 0 && limit < 16<<10) {
+		*r = requestRecovery{}
+		return 0
+	}
+	if bytes != r.lastBytes {
+		*r = requestRecovery{lastBytes: bytes, next: now.Add(6 * time.Second), piece: first}
+		// The first unfinished file may be far into a sparse selection.
+		r.span = sort.Search(len(spans), func(i int) bool { return spans[i].end > first })
+		return 0
+	}
+	if now.Before(r.next) || r.attempts >= 3 || r.span == len(spans) {
+		return 0
+	}
+	r.next = now.Add(750 * time.Millisecond)
 	refreshed := 0
-	for i := begin; i < min(end, begin+256) && refreshed < 8; i++ {
+	for examined := 0; examined < 256 && refreshed < 8 && r.span < len(spans); examined++ {
+		span := spans[r.span]
+		i := max(r.piece, span.begin)
+		r.piece = i + 1
+		if r.piece == span.end {
+			r.span++
+		}
 		s := t.PieceState(i)
 		if !s.Ok || s.Complete || s.Partial || s.Marking || s.Hashing || s.QueuedForHash || s.Priority != torrent.PiecePriorityNormal {
 			continue
@@ -203,5 +222,9 @@ func requeueWanted(t *torrent.Torrent, begin, end int) bool {
 		t.DownloadPieces(i, i+1)
 		refreshed++
 	}
-	return refreshed != 0
+	if refreshed > 0 {
+		r.attempts++
+		r.next = now.Add(6 * time.Second)
+	}
+	return refreshed
 }

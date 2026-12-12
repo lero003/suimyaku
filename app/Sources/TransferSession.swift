@@ -26,7 +26,7 @@ struct WorkerPerformance: Decodable, Equatable, Sendable {
   let Tracker, DHT, PEX, Incoming, Other: Int
   let HashQueue, Hashing: Int
   let Failures, Timeouts, Denied: Int64
-  let Hits, Misses, LockUS, BrokerUS: Int64
+  let Hits, Misses, LockUS, QueueUS, BrokerUS: Int64
   let ReadBytes, WriteBytes, ReadUS, WriteUS: Int64
 }
 
@@ -90,7 +90,7 @@ enum TransferSession {
   }
   static func receive(
     id: UUID, input: Data?, metadata: TorrentMetadata?, selection: Set<Int>, plan: WorkerPlan, rehash: Bool = false,
-    seed: SavedSeedSource? = nil,
+    seed: SavedSeedSource? = nil, poll: WorkerPoll? = nil,
     statusOptions: @Sendable () async -> (WorkerLimits?, Bool) = { (nil, false) },
     update: @Sendable (WorkerStatus) async throws -> Bool
   ) async throws {
@@ -174,7 +174,8 @@ enum TransferSession {
         default: throw TransferError("ワーカーの接続に失敗しました。")
         }
         op = "status"
-        try await Task.sleep(for: .milliseconds(800))
+        if let poll { try await poll.wait() }
+        else { try await Task.sleep(for: .milliseconds(800)) }
       }
     }
   }

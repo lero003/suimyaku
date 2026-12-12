@@ -1,10 +1,12 @@
 """Exercise the benchmark peer without opening a socket."""
+from contextlib import redirect_stdout
 import io
 import struct
 import threading
 from types import SimpleNamespace
 import unittest
 
+import limits
 import run
 
 
@@ -45,6 +47,34 @@ class SplitTests(unittest.TestCase):
             run.check_split([self.source])
         self.request(8, 16384)
         self.assertEqual(run.check_split([self.source]), (run.COUNT // 4 * run.MIB, 16384))
+
+
+class LimitsTests(unittest.TestCase):
+    trace = """down 0 set -1 0 1048576
+down 0.2 receiving 0 0 1048576
+down 5.2 receiving 0 5242880 1048576
+down 6 set -1 0 524288
+down 6.1 receiving 0 6291456 524288
+down 10.1 receiving 0 8388608 524288
+down 10.5 set -1 0 0
+down 10.6 receiving 0 8650752 0
+down 11.4 ready 0 16777216 0
+down 11.6 done -1 16777216 0"""
+
+    def check(self, trace):
+        with redirect_stdout(io.StringIO()):
+            limits.check(trace, 1, "down")
+
+    def test_ack_and_payload(self):
+        self.check(self.trace)
+        for before, after, reason in (
+            ("8388608", "8640000", "budget exceeded"),
+            ("8388608 524288", "8388608 0", "Confirmed limit changed"),
+            ("16777216 0", "16777215 0", "Incomplete transfer"),
+            ("6291456", "0", "Non-monotonic"),
+        ):
+            with self.subTest(reason=reason), self.assertRaisesRegex(SystemExit, reason):
+                self.check(self.trace.replace(before, after))
 
 
 if __name__ == "__main__":

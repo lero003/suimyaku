@@ -89,7 +89,7 @@ type fdStore struct {
 	diagnostics  atomic.Pointer[ioCounters]
 	seed         bool
 	seedFailed   atomic.Bool
-	seedIO       sync.Mutex
+	brokerMu     sync.Mutex // one complete socket exchange; never lock while holding mu
 	socket       *net.UnixConn
 	job          uint32
 	limit        int
@@ -151,14 +151,17 @@ func (s *fdStore) close() {
 		s.socket.Close()
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	select {
 	case <-s.closed:
-		return
 	default:
+		s.flush()
+		close(s.closed)
 	}
-	s.flush()
-	close(s.closed)
+	s.mu.Unlock()
+	// A tracker retry borrows the same stream. Drain the previous reply
+	// before returning the socket, even for concurrent Close calls.
+	s.brokerMu.Lock()
+	s.brokerMu.Unlock()
 }
 
 func (e *fdEntry) retire() {
@@ -174,11 +177,8 @@ func (s *fdStore) flush() {
 	s.lru = nil
 }
 
-// Serialize request/response pairs and cache updates only. An evicted
-// descriptor stays live through its last concurrent ReadAt or WriteAt.
-func (s *fdStore) acquire(index int, write bool, c *ioCounters) (*fdEntry, error) {
-	s.lockIO(c)
-	defer s.mu.Unlock()
+// Caller holds mu. An evicted descriptor stays live through its last user.
+func (s *fdStore) cached(index int, write bool, c *ioCounters) (*fdEntry, error) {
 	select {
 	case <-s.closed:
 		return nil, os.ErrClosed
@@ -198,10 +198,63 @@ func (s *fdStore) acquire(index int, write bool, c *ioCounters) (*fdEntry, error
 			return e, nil
 		}
 	}
+	return nil, nil
+}
+
+func (s *fdStore) acquire(index int, write bool, c *ioCounters) (*fdEntry, error) {
+	s.lockIO(c)
+	hit, err := s.cached(index, write, c)
+	s.mu.Unlock()
+	if hit != nil || err != nil {
+		return hit, err
+	}
+
+	// Hits, releases and piece state do not wait for the broker. Recheck
+	// after queuing: another caller may have fetched this exact file.
+	var start time.Time
+	if c != nil {
+		start = time.Now()
+	}
+	s.brokerMu.Lock()
+	defer s.brokerMu.Unlock()
+	if c != nil {
+		c.queueNS.Add(time.Since(start).Nanoseconds())
+	}
+	s.lockIO(c)
+	hit, err = s.cached(index, write, c)
+	s.mu.Unlock()
+	if hit != nil || err != nil {
+		return hit, err
+	}
+	file, err := s.fetch(index, c)
+	if err != nil {
+		return nil, err
+	}
+
+	s.lockIO(c)
+	defer s.mu.Unlock()
+	select {
+	case <-s.closed:
+		file.Close()
+		return nil, os.ErrClosed
+	default:
+	}
+	if write && !s.writable {
+		file.Close()
+		return nil, os.ErrPermission
+	}
 	if len(s.lru) == s.limit {
 		s.lru[s.limit-1].retire()
 		s.lru = s.lru[:s.limit-1]
 	}
+	e := &fdEntry{index: index, file: file, users: 1}
+	s.lru = append(s.lru, nil)
+	copy(s.lru[1:], s.lru)
+	s.lru[0] = e
+	return e, nil
+}
+
+func (s *fdStore) fetch(index int, c *ioCounters) (*os.File, error) {
 	if err := s.socket.SetDeadline(time.Now().Add(20 * time.Second)); err != nil {
 		return nil, err
 	}
@@ -220,11 +273,7 @@ func (s *fdStore) acquire(index int, write bool, c *ioCounters) (*fdEntry, error
 		} // Never reuse a desynchronized channel.
 		return nil, err
 	}
-	e := &fdEntry{index: index, file: file, users: 1}
-	s.lru = append(s.lru, nil)
-	copy(s.lru[1:], s.lru)
-	s.lru[0] = e
-	return e, nil
+	return file, nil
 }
 
 func (s *fdStore) release(e *fdEntry, c *ioCounters) {
@@ -330,8 +379,13 @@ func (f fdPiece) seedRead(b []byte, off int64) (int, error) {
 	if off < 0 || int64(len(b)) > f.p.Length()-off || f.p.Length() > 64<<20 {
 		return 0, os.ErrInvalid
 	}
-	s.seedIO.Lock()
-	defer s.seedIO.Unlock()
+	s.brokerMu.Lock()
+	defer s.brokerMu.Unlock()
+	select {
+	case <-s.closed:
+		return 0, os.ErrClosed
+	default:
+	}
 	if s.seedFailed.Load() {
 		return 0, os.ErrClosed
 	}

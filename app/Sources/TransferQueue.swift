@@ -263,8 +263,8 @@ final class TransferQueue {
   @ObservationIgnored private var uploadDemand: [UUID: BandwidthDemand] = [:]
   @ObservationIgnored private var ports: [UUID: Int] = [:]
   @ObservationIgnored private var assertions: [UUID: NSObjectProtocol] = [:]
-  @ObservationIgnored private var lastTick:
-    [UUID: (time: SuspendingClock.Instant, down: Int64, up: Int64)] = [:]
+  @ObservationIgnored private var lastTick: [UUID: TransferTicks] = [:]
+  @ObservationIgnored private var polls: [UUID: WorkerPoll] = [:]
   @ObservationIgnored private(set) var loaded = false
   #if SUIMYAKU_CHECKS
     @ObservationIgnored var onReceive: ((UUID) -> Void)?
@@ -1080,11 +1080,22 @@ final class TransferQueue {
     throw CancellationError()
   }
 
+  private func refreshSharedLimits() {
+    let limits = settings.effectiveLimits()
+    if limits.down > 0 || limits.up > 0 {
+      for poll in polls.values { poll.request() }
+    }
+  }
+
   func setLimits(_ id: UUID, down: Int, up: Int) {
     guard let i = index(id) else { return }
     if !jobs[i].published { jobs[i].downLimit = min(1_000_000, max(0, down)) }
     jobs[i].upLimit = min(1_000_000, max(0, up))
     save()
+    if let poll = polls[id] {
+      poll.request()
+      refreshSharedLimits()
+    }
   }
   func applySettings(_ value: QueueSettings) throws {
     load()
@@ -1113,6 +1124,9 @@ final class TransferQueue {
       settings = previous
       jobs = previousJobs
       throw TransferError("設定を保存できませんでした。変更は適用されていません。空き容量とアクセス権を確認してください。")
+    }
+    if previous.downKiB != settings.downKiB || previous.upKiB != settings.upKiB || previous.daily != settings.daily {
+      for poll in polls.values { poll.request() }
     }
     if previous.reduceUpdates && !settings.reduceUpdates { flushDisplay() }
     if settings.requiresReconnect(from: previous) { plannedSeeds.removeAll() }
@@ -1271,6 +1285,7 @@ final class TransferQueue {
       do {
         if !checkOnly {
           networkJobs.insert(job.id)
+          refreshSharedLimits()
           if connectionMonitor == nil {
             connectionMonitor = ConnectionMonitor { [weak self] available in
               self?.connectionChanged(available: available)
@@ -1279,13 +1294,17 @@ final class TransferQueue {
         }
         defer {
           recovery.forget(job.id)
+          polls[job.id] = nil
           networkJobs.remove(job.id)
           reservations.remove(job.id)
           downloadDemand[job.id] = nil
           uploadDemand[job.id] = nil
           if networkJobs.isEmpty { connectionMonitor = nil }
+          else if !checkOnly { refreshSharedLimits() }
         }
         let rates = try await initialRates(job.id, checkOnly: checkOnly)
+        let poll = checkOnly ? nil : WorkerPoll()
+        polls[job.id] = poll
         let plan = WorkerPlan(
           hash: job.hash, magnet: job.magnet ?? "", selected: names,
           downBPS: rates.down, upBPS: rates.up,
@@ -1315,7 +1334,7 @@ final class TransferQueue {
           onReceive?(job.id)
         #endif
         try await TransferSession.receive(
-          id: job.id, input: raw, metadata: m, selection: job.selected, plan: plan, rehash: checkOnly, seed: seed,
+          id: job.id, input: raw, metadata: m, selection: job.selected, plan: plan, rehash: checkOnly, seed: seed, poll: poll,
           statusOptions: { [self] in await statusOptions(for: job.id) }
         ) {
           [self] status in
@@ -1656,32 +1675,26 @@ final class TransferQueue {
     if status.result == "receiving", oldPhase != .downloading { jobs[i].phase = .downloading }
     let now = SuspendingClock.now
     let applied = reservations.confirm(job.id)
-    let previous = lastTick[job.id]
-    let interval = previous?.time.duration(to: now).components
-    let elapsed = interval.map { Double($0.seconds) + Double($0.attoseconds) / 1e18 } ?? 0
-    let down = max(0, status.Downloaded - (previous?.down ?? 0))
-    let up = max(0, status.Uploaded - (previous?.up ?? 0))
-    func rate(_ delta: Int64) -> Int64 {
-      elapsed < 0.25 ? 0 : Int64(min(Double(Int64.max / 2), Double(delta) / elapsed))
-    }
-    let downRate = rate(down)
-    let upRate = rate(up)
+    let (down, up, sample) = lastTick[job.id, default: TransferTicks()].record(
+      at: now, down: status.Downloaded, up: status.Uploaded)
+    let downRate = sample.map { $0.rate($0.down) } ?? metrics[job.id]?.down ?? 0
+    let upRate = sample.map { $0.rate($0.up) } ?? metrics[job.id]?.up ?? 0
     // Use @Observable's backing storage only here and for export progress.
     // Notify once for the batch, never defer a phase change or a checkpoint.
     var graphChanged = false
-    if (status.result == "receiving" || status.result == "seeding") && elapsed >= 0.25 {
+    if (status.result == "receiving" || status.result == "seeding"), let sample {
       if let applied, networkJobs.count > 1 {
         if applied.down > 0 {
-          downloadDemand[job.id, default: .init()].observe(bytes: down, seconds: elapsed, limit: applied.down)
+          downloadDemand[job.id, default: .init()].observe(bytes: sample.down, seconds: sample.seconds, limit: applied.down)
         } else { downloadDemand[job.id] = nil }
         if applied.up > 0 {
-          uploadDemand[job.id, default: .init()].observe(bytes: up, seconds: elapsed, limit: applied.up)
+          uploadDemand[job.id, default: .init()].observe(bytes: sample.up, seconds: sample.seconds, limit: applied.up)
         } else { uploadDemand[job.id] = nil }
       } else {
         downloadDemand[job.id] = nil
         uploadDemand[job.id] = nil
       }
-      graphChanged = _speeds[job.id, default: SpeedSeries()].append(down: downRate, up: upRate, elapsed: elapsed)
+      graphChanged = _speeds[job.id, default: SpeedSeries()].append(down: downRate, up: upRate, elapsed: sample.seconds)
     }
     var next = TransferMetrics(
       down: downRate, up: upRate, peers: status.Peers,
@@ -1695,7 +1708,6 @@ final class TransferQueue {
     }
     let metricsChanged = next != metrics[job.id]
     if metricsChanged { _metrics[job.id] = next }
-    lastTick[job.id] = (now, status.Downloaded, status.Uploaded)
     let retrying = status.result == "retryTracker"
     let completed = retrying ? jobs[i].completed : (session != nil ? job.total : status.Completed)
     let jobsChanged = jobs[i].completed != completed || down != 0 || up != 0

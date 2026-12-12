@@ -1,9 +1,9 @@
 """Build an isolated, loopback-only benchmark app from a baseline or the working tree."""
+import argparse
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -16,9 +16,9 @@ def replace(path, old, new):
     path.write_text(text.replace(old, new, 1))
 
 
-def build(which):
-    if which not in ("v0.6.0", "v0.8.0", "v0.9.0", "current", "seed"):
-        raise SystemExit("Expected v0.6.0, v0.8.0, v0.9.0, current or seed")
+def build(which, limits=False, io=False):
+    if which not in ("v0.6.0", "v0.8.0", "v0.9.0", "v0.9.1", "current", "seed"):
+        raise SystemExit("Expected v0.6.0, v0.8.0, v0.9.0, v0.9.1, current or seed")
     (ROOT / ".build").mkdir(exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=f"trial-{which}-", dir=ROOT / ".build"))
     if which in ("current", "seed"):
@@ -31,7 +31,14 @@ def build(which):
         subprocess.run(["tar", "-xf", "src.tar"], cwd=work, check=True)
         (work / "src.tar").unlink()
     src = work / "app/Sources"
-    if which == "seed":
+    if limits:
+        if which not in ("v0.9.1", "current"):
+            raise SystemExit("Limits trial requires v0.9.1 or current")
+        shutil.copy(Path(__file__).with_name("LimitsTrial.swift"), src / "SuimyakuApp.swift")
+        replace(src / "TransferQueue.swift", "    let applied = reservations.confirm(job.id)",
+                """    let applied = reservations.confirm(job.id)
+    if let applied { LimitsTrial.record(job.id, status, applied) }""")
+    elif which == "seed":
         shutil.copy(Path(__file__).with_name("SeedTrial.swift"), src / "SuimyakuApp.swift")
     else:
         shutil.copy(Path(__file__).with_name("Trial.swift"), src)
@@ -49,8 +56,30 @@ def build(which):
             replace(src / "Trial.swift", 'settings.reduceUpdates = reduced', 'if reduced { throw ProbeError.request }')
     makefile = work / "Makefile"
     bundle = "dev.suimyaku.seedbench" if which == "seed" else "dev.suimyaku.localbench"
+    if limits:
+        bundle = "dev.suimyaku.limitsbench"
     makefile.write_text(makefile.read_text().replace("dev.suimyaku.review", bundle))
     go = work / "worker/cmd/suimyaku-worker"
+    if io:
+        if which not in ("v0.9.1", "current"):
+            raise SystemExit("I/O trial requires v0.9.1 or current")
+        # Only the disposable build records every worker from the first poll.
+        replace(go / "download.go", "includePeers := false", "includePeers := true")
+        replace(go / "download.go", "includePeers = req.IncludePeers", "includePeers = true")
+        replace(go / "performance.go", "type ioCounters struct {", "type ioCounters struct {\n stateNS atomic.Int64")
+        replace(go / "performance.go", "type performance struct {", "type performance struct {\n StateUS int64")
+        replace(go / "performance.go", "out.Hits,", "out.StateUS = c.stateNS.Load()/1000\n out.Hits,")
+        for method in ("Completion() storage.Completion", "mark(complete bool) error"):
+            header = f"func (f fdPiece) {method} {{"
+            replace(go / "fd_storage.go", header, header + """
+            if c := f.s.diagnostics.Load(); c != nil {
+                start := time.Now()
+                defer func() { c.stateNS.Add(time.Since(start).Nanoseconds()) }()
+            }""")
+        queue_us = "0" if which == "v0.9.1" else "p.QueueUS"
+        replace(src / "TransferSession.swift", "let Hits, Misses", "let StateUS, Hits, Misses")
+        replace(src / "TransferQueue.swift", 'markTrial("ready")',
+                'markTrial("ready")\n      if let p = status.Performance { print("IO", p.Hits, p.Misses, p.BrokerUS, p.LockUS, p.StateUS, ' + queue_us + ') }')
     test = (go / "download_test.go").read_text()
     fixture = test[test.index("type fixtureNetwork struct"):test.index("func TestPrivateTrackerTransfer")]
     (go / "local_trial.go").write_text('''package main
@@ -71,4 +100,10 @@ import ("context"; "net"; "net/netip"; "github.com/anacrolix/torrent/iplist")
 
 
 if __name__ == "__main__":
-    build(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("which")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--limits", action="store_true")
+    mode.add_argument("--io", action="store_true")
+    args = parser.parse_args()
+    build(args.which, args.limits, args.io)

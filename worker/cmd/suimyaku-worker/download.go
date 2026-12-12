@@ -562,8 +562,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		stopForSpace()
 	}
 	// Files are in torrent order. Never verify a shared piece twice.
-	type span struct{ begin, end int }
-	var spans []span
+	var spans []pieceSpan
 	for _, f := range files {
 		if f.Length() == 0 {
 			continue
@@ -571,7 +570,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		begin, end := f.BeginPieceIndex(), f.EndPieceIndex()
 		n := len(spans)
 		if n == 0 || begin > spans[n-1].end {
-			spans = append(spans, span{begin, end})
+			spans = append(spans, pieceSpan{begin, end})
 		} else {
 			spans[n-1].end = max(spans[n-1].end, end)
 		}
@@ -667,9 +666,11 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 			return send()
 		} else {
 			status.Result = "receiving"
-			if recovery.stalled(time.Now(), status.Downloaded, incomplete != nil && stats.ActivePeers > 0 && stats.PiecesHashing == 0 && stats.PiecesQueuedForHash == 0) {
-				requeueWanted(t, incomplete.BeginPieceIndex(), incomplete.EndPieceIndex())
+			first := -1
+			if incomplete != nil && stats.ActivePeers > 0 && stats.PiecesHashing == 0 && stats.PiecesQueuedForHash == 0 {
+				first = incomplete.BeginPieceIndex()
 			}
+			recovery.poll(time.Now(), status.Downloaded, latest.Down, first, spans, t)
 		}
 		// A final tracker error may race the last piece or the next IPC poll.
 		// Give verified selected data precedence over a switch to another client.

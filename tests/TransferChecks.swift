@@ -670,6 +670,7 @@ import os
       try require(args.count == 1, "unexpected test arguments")
       try checkPeerSettings()
       try checkActivity()
+      try await checkPollCancellation()
       #if SUIMYAKU_CHECKS
         try await checkTrackerRotation()
       #endif

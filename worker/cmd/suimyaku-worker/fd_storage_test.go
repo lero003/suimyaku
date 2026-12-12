@@ -321,3 +321,122 @@ func TestFreshStorageAndDiagnostics(t *testing.T) {
 		store.Close()
 	}
 }
+
+// Hold a real SCM_RIGHTS reply until cache hits and piece state have
+// progressed. There is no ordering assumption about the I/O goroutines.
+func TestFDDelayedGrant(t *testing.T) {
+	for _, mode := range []string{"share", "writers", "rotate"} {
+		t.Run(mode, func(t *testing.T) {
+			server, client := socketPair(t)
+			defer client.Close()
+			defer server.Close()
+			dir := t.TempDir()
+			hot, cold := fixtureFD(t, dir, 4), fixtureFD(t, dir, 4)
+			s := &fdStore{socket: client, borrowed: true, job: 1, limit: 2, closed: make(chan struct{})}
+			info := metainfo.Info{PieceLength: 4, Pieces: make([]byte, 40), Files: []metainfo.FileInfo{{Length: 4}, {Length: 4}}}
+			store, err := s.OpenTorrent(t.Context(), &info, metainfo.Hash{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { client.Close(); store.Close() }()
+			p := store.Piece(info.Piece(0))
+			var c ioCounters
+			s.diagnostics.Store(&c)
+			readRequest := func(index uint32) {
+				t.Helper()
+				var req [8]byte
+				if _, err := io.ReadFull(server, req[:]); err != nil || binary.BigEndian.Uint32(req[4:]) != index {
+					t.Fatal("wrong broker request", err)
+				}
+			}
+			sendFile := func(f *os.File) {
+				t.Helper()
+				if _, _, err := server.WriteMsgUnix([]byte{'F'}, unix.UnixRights(int(f.Fd())), nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wait := func(result <-chan error, want error) {
+				t.Helper()
+				select {
+				case err := <-result:
+					if !errors.Is(err, want) {
+						t.Fatal(err, "want", want)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("blocked on descriptor reply")
+				}
+			}
+			result := make(chan error, 2)
+			go func() { _, err := p.WriteAt([]byte("data"), 0); result <- err }()
+			readRequest(0)
+			sendFile(hot)
+			wait(result, nil)
+			q := store.Piece(info.Piece(1))
+			go func() { _, err := q.WriteAt([]byte("late"), 0); result <- err }()
+			readRequest(1)
+			progress := make(chan error, 1)
+			go func() {
+				var data [4]byte
+				if _, err := p.ReadAt(data[:], 0); err != nil {
+					progress <- err
+					return
+				}
+				if string(data[:]) != "data" || p.MarkComplete() != nil || !p.Completion().Complete {
+					progress <- os.ErrInvalid
+					return
+				}
+				progress <- nil
+			}()
+			wait(progress, nil)
+			switch mode {
+			case "share":
+				go func() { var data [4]byte; _, err := q.ReadAt(data[:], 0); result <- err }()
+				sendFile(cold)
+				wait(result, nil)
+				wait(result, nil)
+				if c.misses.Load() != 2 || c.hits.Load() != 2 || len(s.lru) != 2 {
+					t.Fatal("duplicate grant")
+				}
+			case "writers":
+				go func() { progress <- store.CloseWriters() }()
+				wait(progress, nil)
+				sendFile(cold)
+				wait(result, os.ErrPermission)
+			case "rotate":
+				go func() { progress <- store.Close() }()
+				select {
+				case <-s.closed:
+				case <-time.After(2 * time.Second):
+					t.Fatal("close did not revoke access")
+				}
+				select {
+				case <-progress:
+					t.Fatal("stream returned before reply")
+				default:
+				}
+				sendFile(cold)
+				wait(result, os.ErrClosed)
+				wait(progress, nil)
+				// A new attempt must consume its own reply on this socket.
+				go func() {
+					f, err := requestFD(client, 1, 0)
+					if f != nil {
+						f.Close()
+					}
+					result <- err
+				}()
+				readRequest(0)
+				if _, err := server.Write([]byte{0}); err != nil {
+					t.Fatal(err)
+				}
+				wait(result, os.ErrPermission)
+			}
+			if mode != "share" {
+				var data [4]byte
+				if _, err := cold.ReadAt(data[:], 0); err != nil || data != [4]byte{} || len(s.lru) != 0 {
+					t.Fatal("late grant kept or written", err)
+				}
+			}
+		})
+	}
+}

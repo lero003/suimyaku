@@ -35,7 +35,7 @@ func runTrial(_ queue: TransferQueue, _ commands: AppCommandsState) async {
       guard let raw = Data(base64Encoded: encoded) else { throw ProbeError.request }
       let metadata = try TorrentMetadata(raw)
       let name = index == 0 ? "local.bin" : "local-\(index).bin"
-      guard metadata.name == name, metadata.files.count == 1 else { throw ProbeError.request }
+      guard metadata.name == name, metadata.files.count == (CommandLine.arguments.contains("--many") ? 192 : 1) else { throw ProbeError.request }
       let input = root.appendingPathComponent("\(index).torrent")
       try raw.write(to: input)
       for prior in queue.jobs where prior.hash == metadata.hash && prior.title == name {
@@ -55,7 +55,7 @@ func runTrial(_ queue: TransferQueue, _ commands: AppCommandsState) async {
     try await Task.sleep(for: .seconds(1))
     markTrial("start")
     for (id, metadata) in trials {
-      try await queue.configure(id, metadata: metadata, selection: [0], folder: root, up: 0, down: 0)
+      try await queue.configure(id, metadata: metadata, selection: Set(metadata.files.indices), folder: root, up: 0, down: 0)
     }
     var stage = 0
     var firstDone = false

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -173,16 +174,77 @@ func TestPerWorkerConnectionLoad(t *testing.T) {
 	}
 }
 
+type recoveryPieces struct {
+	seen, cancelled, wanted []int
+	state                   func(int) torrent.PieceState
+}
+
+func (p *recoveryPieces) PieceState(i int) torrent.PieceState {
+	p.seen = append(p.seen, i)
+	s := torrent.PieceState{Priority: torrent.PiecePriorityNormal}
+	s.Ok = true
+	if p.state != nil {
+		return p.state(i)
+	}
+	return s
+}
+
+func (p *recoveryPieces) CancelPieces(i, end int)   { p.cancelled = append(p.cancelled, i) }
+func (p *recoveryPieces) DownloadPieces(i, end int) { p.wanted = append(p.wanted, i) }
+
 func TestRequestRecoveryDebounce(t *testing.T) {
 	var r requestRecovery
 	start := time.Now()
 	at := func(seconds int, bytes int64, eligible bool) bool {
-		return r.stalled(start.Add(time.Duration(seconds)*time.Second), bytes, eligible)
+		first := -1
+		if eligible {
+			first = 0
+		}
+		return r.poll(start.Add(time.Duration(seconds)*time.Second), bytes, 0, first, []pieceSpan{{0, 1}}, &recoveryPieces{}) != 0
 	}
 	if at(0, 0, true) || at(10, 0, true) || at(11, 1, true) || at(16, 1, true) || !at(17, 1, true) || at(80, 1, true) {
 		t.Fatal("early or repeated recovery")
 	}
 	if at(81, 2, true) || at(87, 2, false) || at(88, 2, true) || !at(94, 2, true) {
 		t.Fatal("unexpected recovery during progress or hash work")
+	}
+}
+
+func TestRequestRecoveryAfterPrefix(t *testing.T) {
+	var r requestRecovery
+	start := time.Now()
+	spans := []pieceSpan{{1, 2}, {10, 268}, {400, 500}}
+	p := &recoveryPieces{state: func(i int) torrent.PieceState {
+		s := torrent.PieceState{Priority: torrent.PiecePriorityNormal}
+		s.Ok = i != 400
+		s.Complete = i < 266
+		s.Partial = i == 266
+		s.Marking = i == 401
+		s.Hashing = i == 402
+		s.QueuedForHash = i == 403
+		if i == 404 {
+			s.Priority = torrent.PiecePriorityNone
+		}
+		return s
+	}}
+	at := func(ms, limit int, bytes int64) int {
+		return r.poll(start.Add(time.Duration(ms)*time.Millisecond), bytes, limit, 10, spans, p)
+	}
+	if at(0, 1, 1)+at(30000, 1, 1)+at(30100, 0, 1)+at(36099, 0, 1) != 0 || len(p.seen) != 0 {
+		t.Fatal("early recovery after low limit")
+	}
+	if at(36100, 0, 1) != 0 || len(p.seen) != 256 || p.seen[0] != 10 || r.attempts != 0 || at(36200, 0, 1) != 0 {
+		t.Fatal("empty prefix consumed a retry or exceeded scan budget")
+	}
+	if at(36900, 0, 1) != 8 || !slices.Equal(p.wanted, []int{267, 405, 406, 407, 408, 409, 410, 411}) ||
+		!slices.Equal(p.wanted, p.cancelled) || len(p.seen) != 270 {
+		t.Fatal("wrong selection after prefix", p.wanted, len(p.seen))
+	}
+	if at(42899, 0, 1) != 0 || at(42900, 0, 1) != 8 || at(48900, 0, 1) != 8 || at(70000, 0, 1) != 0 ||
+		len(p.wanted) != 24 || p.wanted[23] != 427 {
+		t.Fatal("retry spacing or cap", p.wanted)
+	}
+	if at(71000, 0, 2) != 0 || r.attempts != 0 || r.piece != 10 {
+		t.Fatal("progress did not reset scan")
 	}
 }
