@@ -68,6 +68,8 @@ extension TransferChecks {
     try require(smooth.averageDown == nil, "reused pre-stall rate")
     add(1000, 2)
     try require(smooth.averageDown == 1000, "did not recover from stall")
+    for _ in 0..<8 { add(1000, 3) }
+    try require(smooth.averageDown == 1000, "tail of a long stall leaked into the 30 second window")
     time.addTimeInterval(120)
     add(500, 1)
     try require(smooth.averageDown == nil && smooth.samples.count == 1, "wake retained stale rates")
@@ -75,8 +77,11 @@ extension TransferChecks {
     time.addTimeInterval(-120)
     add(500, 1)
     try require(smooth.averageDown == nil && smooth.samples.count == 1, "clock rewind retained rates")
+    let oldID = smooth.samples.last!.id
     add(500, 12)
     try require(smooth.samples.isEmpty, "accepted delayed sample")
+    add(500, 1)
+    try require(smooth.samples.last!.id > oldID, "sample ID rewound after a gap")
     var job = TransferJob(hash: "unused", title: "title")
     job.startedAt = now
     job.total = 1024

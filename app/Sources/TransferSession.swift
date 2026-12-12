@@ -77,7 +77,7 @@ enum TransferSession {
   }
   static func receive(
     id: UUID, input: Data?, metadata: TorrentMetadata?, selection: Set<Int>, plan: WorkerPlan, rehash: Bool = false,
-    limits: @Sendable () async -> WorkerLimits? = { nil },
+    statusOptions: @Sendable () async -> (WorkerLimits?, Bool) = { (nil, false) },
     update: @Sendable (WorkerStatus) async throws -> Bool
   ) async throws {
     struct Command: Encodable {
@@ -85,6 +85,7 @@ enum TransferSession {
       let op, jobID: String
       let planBytes, torrentBytes: Int
       let limits: WorkerLimits?
+      let includePeers: Bool?
     }
     let shared = try shared
     let key = id.uuidString.lowercased()
@@ -110,14 +111,17 @@ enum TransferSession {
       async let _: Void = broker.serve(channel)
       defer { shutdown(channel.connection, SHUT_RDWR) }
       let started = SuspendingClock.now
+      var lastLimits: WorkerLimits? = WorkerLimits(down: plan.downBPS, up: plan.upBPS)
       var op = rehash ? "rehash" : "download"
       while true {
         try Task.checkCancellation()
         let initial = op != "status"
+        let (limits, details) = initial || rehash ? (nil, false) : await statusOptions()
         let command = Command(
           op: op, jobID: key, planBytes: initial ? encoded.count : 0,
           torrentBytes: initial ? (input?.count ?? 0) : 0,
-          limits: initial || rehash ? nil : await limits())
+          limits: limits == lastLimits ? nil : limits, includePeers: details ? true : nil)
+        if let limits { lastLimits = limits }
         let (status, body) = try await socket.exchange(
           command, sending: initial ? [encoded, input ?? Data()] : []
         ) { (response: WorkerStatus) in

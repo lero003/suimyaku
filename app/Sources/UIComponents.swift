@@ -118,6 +118,13 @@ enum UIFormat {
     bytesPerSecond <= 0 ? "0 B/s" : bytes(bytesPerSecond) + "/s"
   }
 
+  static func bandwidth(_ bps: Int) -> String {
+    guard bps > 0 else { return "無制限" }
+    if bps.isMultiple(of: 1 << 20) { return "\(bps >> 20) MiB/s" }
+    if bps.isMultiple(of: 1024) { return "\(bps / 1024) KiB/s" }
+    return "\(bps) B/s"
+  }
+
   static func compactRate(_ bytesPerSecond: Int64) -> String {
     guard bytesPerSecond > 0 else { return "" }
     return ByteCountFormatter.string(fromByteCount: bytesPerSecond, countStyle: .file) + "/s"
@@ -128,7 +135,7 @@ enum UIFormat {
     return String(format: "%.1f%%", clamped * 100)
   }
 
-  static func receptionEstimate(_ job: TransferJob, series: SpeedSeries?) -> String? {
+  static func receptionEstimate(_ job: TransferJob, series: SpeedSeries?, compact: Bool = false) -> String? {
     guard job.phase == .downloading, let series, let sample = series.samples.last,
       let end = series.receptionEnd(remaining: job.total - job.completed) else { return nil }
     let seconds = Int(end.timeIntervalSince(sample.time).rounded(.up))
@@ -137,6 +144,7 @@ enum UIFormat {
     let hours = minutes / 60
     let duration = hours == 0 ? "\(minutes)分"
       : "\(hours)時間" + (minutes % 60 == 0 ? "" : "\(minutes % 60)分")
+    if compact { return "あと約\(duration)" }
     let today = Calendar.current.isDate(sample.time, inSameDayAs: end)
     let clock = end.formatted(date: today ? .omitted : .numeric, time: .shortened)
     return "あと約\(duration)（\(clock)頃）"
@@ -379,7 +387,6 @@ struct PhaseBadge: View {
   let job: TransferJob
   let metrics: TransferMetrics?
   var isActive: Bool = false
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
     let color = SuimyakuTheme.tint(for: job.phase)
@@ -392,13 +399,11 @@ struct PhaseBadge: View {
         .shadow(color: isActive ? color.opacity(0.6) : .clear, radius: isActive ? 3 : 0)
       Text(label)
         .uiFont(.caption2, weight: .medium, monospacedDigit: true)
-        .contentTransition(.numericText())
     }
     .foregroundStyle(color)
     .padding(.horizontal, 7)
     .padding(.vertical, 2.5)
     .background(color.opacity(0.12), in: Capsule())
-    .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: label)
   }
 }
 

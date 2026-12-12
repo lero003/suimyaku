@@ -130,3 +130,25 @@ func TestLiveBandwidthPendingUpload(t *testing.T) {
 		t.Fatal("tracker rotation lost the live limits or the upload burst")
 	}
 }
+
+func TestPeerDetailOptIn(t *testing.T) {
+	for _, op := range []string{"status", "download", "rehash"} {
+		n := 0
+		if op != "status" {
+			n = 20
+		}
+		line := strings.Replace(ipcHeader(op, n, n), "{", "{\"includePeers\":true,", 1)
+		req, err := readRequest(bufio.NewReader(strings.NewReader(line)))
+		if (err == nil && req.IncludePeers) != (op == "status") {
+			t.Fatal(op, err)
+		}
+	}
+	var all []string
+	for i := 20; i > 0; i-- {
+		all = append(all, fmt.Sprintf("peer%02d", i))
+	}
+	got := displayPeers(all)
+	if len(got) != 16 || got[0] != "peer01" || got[15] != "peer16" {
+		t.Fatal(got)
+	}
+}

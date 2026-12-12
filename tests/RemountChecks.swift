@@ -1,4 +1,6 @@
+import CryptoKit
 import Darwin
+import os
 import Foundation
 
 /// The shell fixture controls two disposable APFS images. Keep the controller's
@@ -12,6 +14,10 @@ struct RemountChecks {
 
   func run(_ phase: String) throws {
     let fm = FileManager.default
+    if ["--crash-copy", "--disconnect-copy", "--retry-copy"].contains(phase) {
+      try copyRecovery(phase)
+      return
+    }
     let metadata = try TorrentMetadata(TransferChecks.encoded("Set", [("file.bin", bytes)]))
     let staging = state.appendingPathComponent("staging")
     let payload = staging.appendingPathComponent("payload")
@@ -121,5 +127,64 @@ struct RemountChecks {
 
     default: throw TransferError("unknown remount test")
     }
+  }
+
+  // The controller owns only the temporary disk image. Both the source and
+  // recovery record remain on the internal volume across the interruption.
+  private func copyRecovery(_ phase: String) throws {
+    let fm = FileManager.default
+    let data = Data(repeating: 0x51, count: 4 << 20)
+    var raw = Data("d4:infod6:lengthi4194304e4:name4:copy12:piece lengthi4194304e6:pieces20:".utf8)
+    raw.append(contentsOf: Insecure.SHA1.hash(data: data))
+    raw.append(contentsOf: "ee".utf8)
+    let metadata = try TorrentMetadata(raw)
+    let staging = state.appendingPathComponent("source")
+    let payload = staging.appendingPathComponent("payload")
+    let source = payload.appendingPathComponent(metadata.files[0].storageName)
+    let identity = state.appendingPathComponent("destination.json")
+    let destination = volume.appendingPathComponent(state.lastPathComponent)
+    let output = destination.appendingPathComponent("copy")
+    let retry = phase == "--retry-copy"
+    let receiptURL = ExportReceipt.location(state, pending)
+    let signal = state.appendingPathComponent("writing")
+    let detached = state.appendingPathComponent("detached")
+    if retry {
+      try TransferChecks.require(try Data(contentsOf: source) == data && !fm.fileExists(atPath: output.path),
+        "copy interruption damaged source or published partial output")
+      let previous = try ExportReceipt.read(receiptURL)
+      try TransferChecks.require(previous != nil && previous?.final == nil, "missing partial export receipt")
+    } else {
+      try fm.createDirectory(at: payload, withIntermediateDirectories: true)
+      try data.write(to: source, options: .withoutOverwriting)
+      try fm.createDirectory(at: destination, withIntermediateDirectories: false)
+      try JSONEncoder().encode(DestinationVolume.identity(destination)).write(to: identity)
+    }
+    let expected = try JSONDecoder().decode(FileIdentity.self, from: Data(contentsOf: identity))
+    let interrupted = OSAllocatedUnfairLock(initialState: false)
+    do {
+      try VerifiedExport.run(metadata: metadata, selected: [0], staging: staging, privateRoot: state,
+        destination: destination, id: pending, expectedDestination: expected) { progress in
+        guard !retry, progress.stage == .writing, progress.fraction > 0.32,
+          !interrupted.withLock({ $0 }) else { return }
+        if phase == "--crash-copy" { Darwin._exit(0) }
+        guard FileManager.default.createFile(atPath: signal.path, contents: nil) else { Darwin._exit(2) }
+        let deadline = ContinuousClock.now + .seconds(30)
+        while !FileManager.default.fileExists(atPath: detached.path) {
+          guard ContinuousClock.now < deadline else { Darwin._exit(3) }
+          usleep(50_000)
+        }
+        interrupted.withLock { $0 = true }
+      }
+    } catch {
+      guard phase == "--disconnect-copy", interrupted.withLock({ $0 }),
+        try Data(contentsOf: source) == data else { throw error }
+      print("OK: lost HFS+ destination during copy, source retained")
+      return
+    }
+    let receipt = try ExportReceipt.read(receiptURL)
+    try TransferChecks.require(try retry && Data(contentsOf: output) == data
+      && receipt?.copyCount == 1 && receipt?.quarantineFlags != nil
+      && fm.contentsOfDirectory(atPath: destination.path) == ["copy"], "unsafe partial copy recovery")
+    print("OK: HFS+ copy reverified and published after interruption")
   }
 }

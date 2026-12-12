@@ -10,7 +10,12 @@ state="$workspace/state"
 images=$(mktemp -d)
 dest_mounted=0
 spare_mounted=0
+copy_pid=""
 cleanup() {
+    if [ -n "$copy_pid" ]; then
+        kill -TERM "$copy_pid" 2>/dev/null || true
+        wait "$copy_pid" || true
+    fi
     if [ "$dest_mounted" = 1 ]; then hdiutil detach "$dest" || return 1; fi
     if [ "$spare_mounted" = 1 ]; then hdiutil detach "$spare" || return 1; fi
     rm -rf "$workspace" "$images"
@@ -54,6 +59,32 @@ hdiutil create -quiet -size 4g -type SPARSE -fs HFS+ -volname SuimyakuCopy "$ima
 hdiutil attach -quiet -nobrowse -mountpoint "$dest" "$images/copy.sparseimage"
 dest_mounted=1
 SUIMYAKU_TEST_VOLUME="$dest" "$binary"
+"$binary" --crash-copy "$state/crash" "$dest"
+"$binary" --retry-copy "$state/crash" "$dest"
+"$binary" --disconnect-copy "$state/loss" "$dest" &
+copy_pid=$!
+attempts=0
+while [ ! -f "$state/loss/writing" ]; do
+    kill -0 "$copy_pid" && [ "$attempts" -lt 200 ] || exit 1
+    sleep 0.1
+    attempts=$((attempts + 1))
+done
+# Restrict forced detachment to the disposable image we just attached.
+hdiutil info -plist | python3 -c '
+import plistlib, sys, os
+owned_image = any(os.path.realpath(image["image-path"]) == os.path.realpath(sys.argv[1])
+    and any(volume.get("mount-point") == sys.argv[2] for volume in image["system-entities"])
+    for image in plistlib.loads(sys.stdin.buffer.read())["images"])
+sys.exit(0 if owned_image else 1)' "$images/copy.sparseimage" "$dest"
+hdiutil detach -force -quiet "$dest"
+dest_mounted=0
+touch "$state/loss/detached"
+wait "$copy_pid"
+copy_pid=""
+mkdir -p "$dest"
+hdiutil attach -quiet -nobrowse -mountpoint "$dest" "$images/copy.sparseimage"
+dest_mounted=1
+"$binary" --retry-copy "$state/loss" "$dest"
 hdiutil detach -quiet "$dest"
 dest_mounted=0
 mkdir -p "$dest"

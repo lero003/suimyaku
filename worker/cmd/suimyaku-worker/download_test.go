@@ -240,6 +240,9 @@ func checkSwarm(t *testing.T, hybrid, proxied, public bool) {
 				if err != nil || json.Unmarshal(line, &s) != nil {
 					t.Fatal("worker status", err)
 				}
+				if len(s.PeerAddresses) != 0 {
+					t.Fatal("unrequested peer detail")
+				}
 				files, err := os.ReadDir(job)
 				if err != nil || len(files) != 1 || files[0].Name() != "payload" {
 					t.Fatal("unexpected staging files", files, err)

@@ -1,4 +1,4 @@
-"""Sample a running Suimyaku bundle on macOS. Emit only aggregate local counters to stdout."""
+"""Sample a running Suimyaku bundle on macOS. Local counters go only to stdout. No network or automatic uploads."""
 import argparse
 import csv
 import ctypes as c
@@ -13,7 +13,8 @@ class Usage(c.Structure):
     _fields_ = [
         ("uuid", c.c_uint8 * 16),
         ("user", c.c_uint64), ("system", c.c_uint64),
-        ("other", c.c_uint64 * 5),
+        ("idle_wakeups", c.c_uint64), ("interrupt_wakeups", c.c_uint64),
+        ("other", c.c_uint64 * 3),
         ("footprint", c.c_uint64), ("started", c.c_uint64),
         ("exit_and_children", c.c_uint64 * 7),
         ("read", c.c_uint64), ("written", c.c_uint64),
@@ -51,8 +52,8 @@ def descriptors(pids):
     return counts
 
 
-def observe(args):
-    contents = args.app.resolve() / "Contents"
+def setup(app):
+    contents = app.resolve() / "Contents"
     paths = {
         str(contents / "MacOS/Suimyaku"): "main",
         str(contents / "Helpers/SuimyakuWorker.app/Contents/Helpers/suimyaku-worker"): "worker",
@@ -62,29 +63,43 @@ def observe(args):
     if c.CDLL("/usr/lib/libSystem.B.dylib").mach_timebase_info(c.byref(ratio)) != 0:
         raise SystemExit("Cannot determine Mach timebase.")
     seconds_per_tick = ratio[0] / ratio[1] / 1e9
+    return paths, lib, seconds_per_tick
+
+
+def observe(args):
+    paths, lib, seconds_per_tick = setup(args.app)
     previous = snapshot(paths, lib)
     started = last = time.monotonic()
     writer = csv.writer(sys.stdout)
     writer.writerow(["seconds", "role", "processes", "cpu_pct", "footprint_mib", "fds",
-                     "disk_read_mib_s", "disk_write_mib_s"])
-    while last - started < args.seconds:
-        time.sleep(max(0, min(last + args.interval, started + args.seconds) - time.monotonic()))
+                     "disk_read_mib_s", "disk_write_mib_s", "interval_s", "cpu_seconds",
+                     "pkg_idle_wakeups_s", "interrupt_wakeups_s"])
+    # Absolute targets avoid drift. Skip missed ticks and incomplete tail intervals.
+    for offset in range(args.interval, args.seconds + 1, args.interval):
+        delay = started + offset - time.monotonic()
+        if delay <= 0 or started + offset - last < args.interval / 2:
+            continue
+        time.sleep(delay)
         current = snapshot(paths, lib)
         now = time.monotonic()
         elapsed = now - last
         counts = descriptors(pid for group in current.values() for pid, _ in group)
         for role, group in current.items():
             old = previous[role]
-            cpu = read = written = ""
+            cpu = read = written = cpu_seconds = idle = interrupts = ""
             # A worker switch invalidates deltas for one sample.
             if group and group.keys() == old.keys():
                 ticks = sum(v.user + v.system - old[k].user - old[k].system for k, v in group.items())
+                cpu_seconds = round(ticks * seconds_per_tick, 6)
                 cpu = round(100 * ticks * seconds_per_tick / elapsed, 2)
+                idle = round(sum(v.idle_wakeups - old[k].idle_wakeups for k, v in group.items()) / elapsed, 2)
+                interrupts = round(sum(v.interrupt_wakeups - old[k].interrupt_wakeups for k, v in group.items()) / elapsed, 2)
                 read = round(sum(v.read - old[k].read for k, v in group.items()) / 2**20 / elapsed, 3)
                 written = round(sum(v.written - old[k].written for k, v in group.items()) / 2**20 / elapsed, 3)
             footprint = round(sum(v.footprint for v in group.values()) / 2**20, 2)
             fds = sum(counts[p] for p, _ in group) if all(p in counts for p, _ in group) else ""
-            writer.writerow([round(now - started, 2), role, len(group), cpu, footprint, fds, read, written])
+            writer.writerow([round(now - started, 2), role, len(group), cpu, footprint, fds, read, written,
+                             round(elapsed, 4), cpu_seconds, idle, interrupts])
         sys.stdout.flush()
         previous, last = current, now
 

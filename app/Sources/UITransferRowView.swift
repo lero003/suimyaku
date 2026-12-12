@@ -74,8 +74,8 @@ struct TransferRowView: View {
     case .downloading, .queued, .paused, .seeding:
       let base =
         "\(UIFormat.bytes(job.completed)) / \(UIFormat.bytes(job.total)) (\(UIFormat.percent(progressFraction)))"
-      if let eta = UIFormat.receptionEstimate(job, series: speedSeries) {
-        return "\(base) · 受信完了まで\(eta)"
+      if let eta = UIFormat.receptionEstimate(job, series: speedSeries, compact: true) {
+        return "\(base) · \(eta)"
       }
       if let dest = job.destinationName { return "\(base) · \(dest)" }
       return base
@@ -130,24 +130,32 @@ struct TransferRowView: View {
           .labelStyle(.titleAndIcon)
           .uiFont(.caption, monospacedDigit: true)
           .lineLimit(1)
-          ViewThatFits(in: .horizontal) {
-            HStack(spacing: 8) {
-              detail
-              Spacer(minLength: 0)
-              if let speedSeries, speedSeries.samples.count >= 2, job.phase == .downloading {
-                MiniSparkline(samples: speedSeries.samples)
+          HStack(spacing: 8) {
+            if let speedSeries, speedSeries.samples.count >= 2, job.phase == .downloading {
+              let percent = UIFormat.percent(progressFraction)
+              let eta = UIFormat.receptionEstimate(job, series: speedSeries, compact: true)
+              let compact = eta.map { percent + " · " + $0 } ?? percent
+              ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                  ViewThatFits(in: .horizontal) {
+                    Text(summary)
+                    Text(compact)
+                  }
+                  Spacer(minLength: 0)
+                  MiniSparkline(samples: speedSeries.samples).equatable()
+                }
+                Text(compact)
+                Text(percent)
               }
-              rates
+              .lineLimit(1)
+              .uiFont(.caption, monospacedDigit: true)
+              .foregroundStyle(.secondary)
+              .help(summary)
+            } else {
+              detail.lineLimit(1)
             }
-            HStack(spacing: 8) {
-              detail
-              Spacer(minLength: 0)
-              rates
-            }
-            VStack(alignment: .leading, spacing: 3) {
-              detail.lineLimit(2)
-              rates.minimumScaleFactor(0.85)
-            }
+            Spacer(minLength: 0)
+            rates.minimumScaleFactor(0.85).layoutPriority(1)
           }
         } else {
           HStack(spacing: 8) {

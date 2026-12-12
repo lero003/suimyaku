@@ -16,15 +16,12 @@ struct MenuBarLabelView: View {
         if down > 0 {
           Text("↓ \(UIFormat.compactRate(down))")
             .font(.system(size: 11, weight: .medium).monospacedDigit())
-            .contentTransition(.numericText())
         } else if up > 0 {
           Text("↑ \(UIFormat.compactRate(up))")
             .font(.system(size: 11, weight: .medium).monospacedDigit())
-            .contentTransition(.numericText())
         } else {
           Text("\(queue.jobs.filter { TransferFilter.active.matches($0) }.count)")
             .font(.system(size: 11, weight: .medium).monospacedDigit())
-            .contentTransition(.numericText())
         }
       }
     }
@@ -72,7 +69,6 @@ struct MenuBarPopoverView: View {
               .foregroundStyle(.secondary)
           }
           .uiFont(.caption, monospacedDigit: true)
-          .contentTransition(.numericText())
         } else {
           Text("待機中")
             .uiFont(.caption)
@@ -237,7 +233,6 @@ struct MenuBarPopoverView: View {
         if queue.isRunning(job.id), let m, m.down > 0 || m.up > 0 {
           Text("↓ \(UIFormat.rate(m.down)) · ↑ \(UIFormat.rate(m.up))")
             .foregroundStyle(.secondary)
-            .contentTransition(.numericText())
         } else {
           Text(UIFormat.bytes(job.total))
             .foregroundStyle(.secondary)

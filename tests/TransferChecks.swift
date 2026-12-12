@@ -2,6 +2,8 @@ import AppKit
 import CryptoKit
 import Darwin
 import Foundation
+import Observation
+import os
 
 @main struct TransferChecks {
   static func require(_ ok: Bool, _ message: String) throws {
@@ -307,12 +309,28 @@ import Foundation
     try await wait(queue, id: competitor) { $0.phase == .downloading && queue.metrics[competitor] != nil }
     try require(queue.limits(for: id) == WorkerLimits(down: 3072, up: 1024)
       && queue.limits(for: competitor) == WorkerLimits(down: 6144, up: 1024), "two live workers did not share")
-    queue.foregroundCharts = false
-    let firstSample = queue.speeds[id]?.samples.last?.id ?? 0
-    try await wait(queue, id: id) { _ in (queue.speeds[id]?.samples.last?.id ?? 0) > firstSample }
-    let recorded = queue.speeds[id]?.samples.last?.id ?? 0
-    try require(recorded >= firstSample + 2, "inactive chart did not batch samples")
-    queue.foregroundCharts = true
+    queue.setPresentation(visible: true, peerDetail: id)
+    try require(queue.wantsPeers(id) && !queue.wantsPeers(competitor), "peer details not scoped to selection")
+    queue.setPresentation(visible: false, peerDetail: id)
+    try require(!queue.wantsPeers(id), "hidden peer request")
+    let notified = OSAllocatedUnfairLock(initialState: false)
+    let firstSample = withObservationTracking {
+      queue.speeds[id]?.samples.last?.id ?? 0
+    } onChange: {
+      notified.withLock { $0 = true }
+    }
+    let started = SuspendingClock.now
+    try await wait(queue, id: id) { _ in (queue.speeds[id]?.samples.last?.id ?? 0) >= firstSample + 2 }
+    if started.duration(to: .now) < .seconds(4) {
+      try require(!notified.withLock { $0 }, "hidden progress notified before batch")
+    }
+    try require(queue.limits(for: id) == WorkerLimits(down: 3072, up: 1024), "visibility changed bandwidth")
+    queue.setPresentation(visible: true, peerDetail: nil)
+    try require(notified.withLock { $0 } && !queue.wantsPeers(id), "restore did not flush accumulated progress")
+    let redundant = OSAllocatedUnfairLock(initialState: false)
+    _ = withObservationTracking { queue.speeds[id] } onChange: { redundant.withLock { $0 = true } }
+    queue.setPresentation(visible: true, peerDetail: nil)
+    try require(!redundant.withLock { $0 }, "redundant foreground graph refresh")
     queue.pause(competitor)
     try await wait(queue, id: competitor) { _ in !queue.isRunning(competitor) }
     try require(queue.limits(for: id) == WorkerLimits(down: 3072, up: 2048),

@@ -158,6 +158,13 @@ func runTransfer(ctx context.Context, id, job string, ops <-chan request, conn n
 	}
 }
 
+// PeerConns iterates a map. Sort before applying the display limit so both
+// membership and order stay stable when there are more than sixteen peers.
+func displayPeers(addresses []string) []string {
+	slices.Sort(addresses)
+	return addresses[:min(16, len(addresses))]
+}
+
 func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, conn net.Conn, attempt int, checkOnly bool, policy transferNetwork, input transferInput, latest *bandwidth) error {
 	var peers *privatePeers
 	status := jobStatus{Version: 1, JobID: id, Result: "receiving"}
@@ -260,6 +267,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	}
 	var spaceTick <-chan time.Time
 	var stopForSpace func()
+	includePeers := false
 	waitStatus := func() error {
 		for {
 			select {
@@ -268,9 +276,10 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 			case <-ctx.Done():
 				return ctx.Err()
 			case req := <-ops:
-				if req.JobID != id || req.Op != "status" {
+				if req.JobID != id || req.Op != "status" || (req.IncludePeers && checkOnly) {
 					return errProtocol
 				}
+				includePeers = req.IncludePeers
 				if req.Limits != nil {
 					if checkOnly || !req.Limits.valid() {
 						return errProtocol
@@ -377,14 +386,17 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	}
 	updatePeers := func() {
 		status.PeerAddresses = nil
-		for _, p := range t.PeerConns() {
-			if len(status.PeerAddresses) >= 16 {
-				break
-			}
+		if !includePeers || status.Peers == 0 {
+			return
+		}
+		conns := t.PeerConns()
+		addresses := make([]string, 0, len(conns))
+		for _, p := range conns {
 			if a, ok := p.RemoteAddr.(interface{ String() string }); ok {
-				status.PeerAddresses = append(status.PeerAddresses, a.String())
+				addresses = append(addresses, a.String())
 			}
 		}
+		status.PeerAddresses = displayPeers(addresses)
 	}
 	if metadataOnly {
 		status.Result = "metadata"

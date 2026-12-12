@@ -144,13 +144,47 @@ final class TransferQueue {
   var settings = QueueSettings()
   private(set) var history: [DownloadRecord] = []
   private(set) var speeds: [UUID: SpeedSeries] = [:]
-  // Keep polling and recording every sample, even when the window is inactive.
-  @ObservationIgnored private var liveSpeeds: [UUID: SpeedSeries] = [:]
-  @ObservationIgnored var foregroundCharts = true {
-    didSet {
-      if foregroundCharts && !oldValue { speeds = liveSpeeds }
+  // Only high-frequency progress notifications are coalesced. The model,
+  // journal and control plane always read the latest values.
+  @ObservationIgnored private var windowVisible = true
+  @ObservationIgnored private var peerDetailID: UUID?
+  @ObservationIgnored private var lastDisplay = SuspendingClock.now
+  @ObservationIgnored private var displayPending = false
+
+  func setPresentation(visible: Bool, peerDetail: UUID?) {
+    if windowVisible && !visible { lastDisplay = .now }
+    windowVisible = visible
+    peerDetailID = visible ? peerDetail : nil
+    if visible { flushDisplay() }
+  }
+
+  func wantsPeers(_ id: UUID) -> Bool { peerDetailID == id }
+
+  private func flushDisplay() {
+    guard displayPending else { return }
+    displayPending = false
+    withMutation(keyPath: \.jobs) {}
+    withMutation(keyPath: \.metrics) {}
+    withMutation(keyPath: \.speeds) {}
+  }
+
+  private func publishProgress(
+    now: SuspendingClock.Instant, jobsChanged: Bool = false, metricsChanged: Bool = true,
+    sampled: Bool = false
+  ) {
+    if windowVisible {
+      if jobsChanged { withMutation(keyPath: \.jobs) {} }
+      if metricsChanged { withMutation(keyPath: \.metrics) {} }
+      if sampled { withMutation(keyPath: \.speeds) {} }
+    } else if jobsChanged || metricsChanged || sampled {
+      displayPending = true
+      if lastDisplay.duration(to: now) >= .seconds(5) {
+        lastDisplay = now
+        flushDisplay()
+      }
     }
   }
+
   var metrics: [UUID: TransferMetrics] = [:]
   var notice: String?
   private(set) var usageRevision = 0
@@ -166,7 +200,7 @@ final class TransferQueue {
     }.map(\.id))
   }
   private var running: [UUID: Task<Void, Never>] = [:]
-  @ObservationIgnored private var networkJobs = Set<UUID>()
+  private var networkJobs = Set<UUID>()
   @ObservationIgnored private var ports: [UUID: Int] = [:]
   @ObservationIgnored private var assertions: [UUID: NSObjectProtocol] = [:]
   @ObservationIgnored private var lastTick:
@@ -800,7 +834,6 @@ final class TransferQueue {
     for id in targetIDs {
       metrics.removeValue(forKey: id)
       speeds.removeValue(forKey: id)
-      liveSpeeds.removeValue(forKey: id)
     }
     usageRevision += 1
     let base = root
@@ -852,8 +885,16 @@ final class TransferQueue {
     }
   }
 
+  private func statusOptions(for id: UUID) -> (WorkerLimits?, Bool) {
+    (limits(for: id), wantsPeers(id))
+  }
+
   func limits(for id: UUID) -> WorkerLimits? {
     guard let target = job(id) else { return nil }
+    if settings.downKiB == 0 && settings.upKiB == 0 {
+      return WorkerLimits(down: min(max(0, target.downLimit), 1_000_000) * 1024,
+        up: min(max(0, target.upLimit), 1_000_000) * 1024)
+    }
     let active = networkJobs.subtracting([id]).compactMap { job($0) } + [target]
     return WorkerLimits(
       down: QueueSettings.bandwidthShares(globalKiB: settings.downKiB, capsKiB: active.map(\.downLimit)).last!,
@@ -926,11 +967,11 @@ final class TransferQueue {
       }
       ports.removeValue(forKey: job.id)
       speeds.removeValue(forKey: job.id)
-      liveSpeeds.removeValue(forKey: job.id)
       lastTick.removeValue(forKey: job.id)
       metrics.removeValue(forKey: job.id)
       if let i = index(job.id) { jobs[i].offlineCheck = nil }
       running.removeValue(forKey: job.id)
+      if running.isEmpty { flushDisplay() }
       usageRevision += 1
       save()
       schedule()
@@ -999,7 +1040,7 @@ final class TransferQueue {
         save()
         try await TransferSession.receive(
           id: job.id, input: raw, metadata: m, selection: job.selected, plan: plan, rehash: checkOnly,
-          limits: { [self] in await limits(for: job.id) }
+          statusOptions: { [self] in await statusOptions(for: job.id) }
         ) {
           [self] status in
           try await consume(status, job: job, metadata: m)
@@ -1199,7 +1240,8 @@ final class TransferQueue {
         guard first || progress.fraction >= 1 || lastPaint.map({ $0.duration(to: now) >= .milliseconds(100) }) != false
         else { continue }
         lastPaint = now
-        metrics[id] = TransferMetrics(verification: progress.fraction, exportStage: progress.stage)
+        _metrics[id] = TransferMetrics(verification: progress.fraction, exportStage: progress.stage)
+        publishProgress(now: now)
         if first || lastCheckpoint.map({ $0.duration(to: now) >= .seconds(10) }) != false {
           lastCheckpoint = now
           await saveProgress()
@@ -1240,7 +1282,6 @@ final class TransferQueue {
     if status.result == "retryTracker" {
       jobs[i].message = "次の指定トラッカーに接続します。"
       speeds.removeValue(forKey: job.id)
-      liveSpeeds.removeValue(forKey: job.id)
       lastTick.removeValue(forKey: job.id)
       metrics[job.id] = TransferMetrics(trackerState: "retrying")
       return true
@@ -1273,27 +1314,28 @@ final class TransferQueue {
     }
     let downRate = rate(down)
     let upRate = rate(up)
-    if status.result == "receiving", elapsed >= 0.25 {
-      let date = Date()
-      liveSpeeds[job.id, default: SpeedSeries()].append(down: downRate, up: upRate, elapsed: elapsed, now: date)
-      let age = speeds[job.id]?.samples.last.map { date.timeIntervalSince($0.time) }
-      if foregroundCharts || age == nil || !(0..<4).contains(age ?? 0) {
-        speeds[job.id] = liveSpeeds[job.id]
-      }
+    // Use @Observable's backing storage only here and for export progress.
+    // Notify once for the batch, never defer a phase change or a checkpoint.
+    let sampled = status.result == "receiving" && elapsed >= 0.25
+    if sampled {
+      _speeds[job.id, default: SpeedSeries()].append(down: downRate, up: upRate, elapsed: elapsed)
     }
     var next = TransferMetrics(
       down: downRate, up: upRate, peers: status.Peers,
-      peerAddresses: status.PeerAddresses ?? [], trackerHost: status.TrackerHost, trackerState: status.TrackerState)
+      peerAddresses: wantsPeers(job.id) ? status.PeerAddresses ?? [] : [], trackerHost: status.TrackerHost, trackerState: status.TrackerState)
     if status.result == "receiving" && down == 0 { next.idleSince = metrics[job.id]?.idleSince ?? now }
-    if next != metrics[job.id] { metrics[job.id] = next }
+    let metricsChanged = next != metrics[job.id]
+    if metricsChanged { _metrics[job.id] = next }
     lastTick[job.id] = (now, status.Downloaded, status.Uploaded)
-    if jobs[i].completed != status.Completed || down != 0 || up != 0 {
+    let jobsChanged = jobs[i].completed != status.Completed || down != 0 || up != 0
+    if jobsChanged {
       var updated = jobs[i]
       updated.completed = status.Completed
       updated.downloaded = min(Int64.max / 2, updated.downloaded + down)
       updated.uploaded = min(Int64.max / 2, updated.uploaded + up)
-      jobs[i] = updated
+      _jobs[i] = updated
     }
+    publishProgress(now: now, jobsChanged: jobsChanged, metricsChanged: metricsChanged, sampled: sampled)
     if status.result == "ready" {
       guard metadata != nil, status.Completed == job.total else { throw ProbeError.reply }
       metrics.removeValue(forKey: job.id)

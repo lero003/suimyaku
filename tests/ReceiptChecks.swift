@@ -184,6 +184,8 @@ extension TransferChecks {
       progress.withLock { $0.append(update) }
     }
     let updates = progress.withLock { $0 }
+    try require(updates.first(where: { $0.stage == .readingBack })?.fraction == 0.5,
+      "clone advanced progress for nonexistent copy pass")
     try require(updates.map(\.fraction) == updates.map(\.fraction).sorted()
       && updates.last?.fraction == 1 && updates.dropLast().allSatisfy { $0.fraction < 1 }
       && Set(updates.map(\.stage)) == [.snapshot, .verifying, .cloning, .synchronizing, .readingBack, .publishing],

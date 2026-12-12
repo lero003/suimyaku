@@ -146,8 +146,8 @@ struct TransferInspectorView: View {
             .help("直近の平均速度から推定します。受信後の検証と保存は含みません。")
         }
         if let limits = queue.limits(for: job.id) {
-          let down = limits.down == 0 ? "無制限" : UIFormat.rate(Int64(limits.down))
-          let up = limits.up == 0 ? "無制限" : UIFormat.rate(Int64(limits.up))
+          let down = UIFormat.bandwidth(limits.down)
+          let up = UIFormat.bandwidth(limits.up)
           infoRow("現在の割り当て", "↓ \(down) · ↑ \(up)")
         }
       }

@@ -29,6 +29,11 @@ struct TransfersView: View {
   @State private var metadataError: String?
   @State private var dropTargeted = false
   @State private var mainViewVisible = false
+  @State private var windowVisible = false
+
+  private var requestedPeers: UUID? {
+    commands.showInspector && commands.inspectorTab == .network ? commands.selectedJobID : nil
+  }
   @State private var pendingMagnetSetup: UUID?
   @State private var clipboardMagnet: ClipboardMagnet?
   @State private var dismissedClipboardHash: String?
@@ -122,7 +127,14 @@ struct TransfersView: View {
           bandwidth = job
         }
       }
-      .task(id: queue.usageRevision) { await monitorStagingUsage() }
+      .background(WindowVisibility(visible: $windowVisible))
+      .onChange(of: windowVisible) {
+        queue.setPresentation(visible: mainViewVisible && windowVisible, peerDetail: requestedPeers)
+      }
+      .onChange(of: requestedPeers) {
+        queue.setPresentation(visible: mainViewVisible && windowVisible, peerDetail: requestedPeers)
+      }
+      .task(id: windowVisible ? queue.usageRevision : nil) { await monitorStagingUsage() }
   }
 
   private var transferLayout: some View {
@@ -155,11 +167,10 @@ struct TransfersView: View {
     .toolbar { toolbarContent }
     .onAppear {
       mainViewVisible = true
-      queue.foregroundCharts = windowState == .key
+      queue.setPresentation(visible: windowVisible, peerDetail: requestedPeers)
       if windowState == .key { refreshClipboardMagnet() }
     }
     .onChange(of: windowState) { _, state in
-      queue.foregroundCharts = mainViewVisible && state == .key
       if mainViewVisible && state == .key { refreshClipboardMagnet() }
     }
     .onChange(of: suggestClipboardMagnet) {
@@ -173,7 +184,7 @@ struct TransfersView: View {
     }
     .onDisappear {
       mainViewVisible = false
-      queue.foregroundCharts = false
+      queue.setPresentation(visible: false, peerDetail: nil)
       clipboardMagnet = nil
       pendingMagnetSetup = nil
       commands.selectedJobID = nil
@@ -335,6 +346,7 @@ struct TransfersView: View {
       openWindow(id: "main")
     }
     queue.load()
+    guard windowVisible else { return }
     do {
       repeat {
         stagingBytes = try await BlockingIO.run { check in try Self.usage(check: check) }
@@ -358,7 +370,6 @@ struct TransfersView: View {
               if count > 0 || item == .all {
                 Text("\(count)")
                   .uiFont(.caption2, monospacedDigit: true)
-                  .contentTransition(.numericText())
                   .foregroundStyle(active ? Color.white.opacity(0.85) : Color.secondary)
               }
             }
@@ -661,7 +672,6 @@ struct TransfersView: View {
             Spacer()
             Text(UIFormat.percent(progress))
               .uiFont(.caption, monospacedDigit: true)
-              .contentTransition(.numericText())
               .foregroundStyle(.secondary)
           }
           SlimProgressBar(
@@ -730,7 +740,6 @@ struct TransfersView: View {
       Label("稼働 \(queue.activeWorkerCount) / \(queue.settings.slots) 枠", systemImage: "bolt.horizontal.circle")
         .foregroundStyle(queue.activeWorkerCount > 0 ? SuimyakuTheme.stream : .secondary)
         .monospacedDigit()
-        .contentTransition(.numericText())
       Text("·").foregroundStyle(.tertiary)
 
       if queue.hasWorkers {
@@ -741,7 +750,6 @@ struct TransfersView: View {
             .foregroundStyle(.secondary)
         }
         .monospacedDigit()
-        .contentTransition(.numericText())
         Text("·").foregroundStyle(.tertiary)
       }
 
@@ -1033,5 +1041,40 @@ struct TransfersView: View {
       return
     }
     clipboardMagnet = ClipboardMagnet(hash: parsed.hash, name: parsed.name, raw: raw)
+  }
+}
+
+// Key status also changes when Settings opens. Observe the actual transfer
+// window so another app gaining focus does not slow down a still visible list.
+private struct WindowVisibility: NSViewRepresentable {
+  @Binding var visible: Bool
+
+  func makeNSView(context: Context) -> Probe { Probe(visible: $visible) }
+  func updateNSView(_ view: Probe, context: Context) {}
+
+  final class Probe: NSView {
+    private let visible: Binding<Bool>
+
+    init(visible: Binding<Bool>) {
+      self.visible = visible
+      super.init(frame: .zero)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      let center = NotificationCenter.default
+      center.removeObserver(self)
+      if let window {
+        center.addObserver(self, selector: #selector(refresh),
+          name: NSWindow.didChangeOcclusionStateNotification, object: window)
+      }
+      Task { @MainActor [weak self] in self?.refresh() }
+    }
+
+    @objc private func refresh() {
+      visible.wrappedValue = window?.occlusionState.contains(.visible) == true
+    }
   }
 }

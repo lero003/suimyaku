@@ -168,6 +168,9 @@ enum VerifiedExport {
       }
     }
 
+    // A clone has no full write pass. Give verification and readback similar
+    // weight, keeping each file's share fixed if cloning falls back to copying.
+    let verifiedEnd = legacyPublished || (cloning && copyFiles.isEmpty) ? 0.50 : 0.32
     progress(.init(stage: .verifying, fraction: 0.05))
     var nextPieceUpdate = ContinuousClock.now + .milliseconds(200)
     var cached: FileHandle?
@@ -240,7 +243,7 @@ enum VerifiedExport {
         verified += 1
         let now = ContinuousClock.now
         if verified == pieces.count || now >= nextPieceUpdate {
-          progress(.init(stage: .verifying, fraction: 0.05 + 0.27 * Double(verified) / Double(pieces.count)))
+          progress(.init(stage: .verifying, fraction: 0.05 + (verifiedEnd - 0.05) * Double(verified) / Double(pieces.count)))
           nextPieceUpdate = now + .milliseconds(200)
         }
       }
@@ -260,7 +263,7 @@ enum VerifiedExport {
         }
       }
       try receipt.verifyOutput(m, parent: dest, check: check) {
-        progress(.init(stage: .readingBack, fraction: 0.32 + $0 * 0.66))
+        progress(.init(stage: .readingBack, fraction: verifiedEnd + $0 * (0.98 - verifiedEnd)))
       }
       guard try final.matches(FileIdentity.at(dest, name)) else {
         throw TransferError("検証中に保存先の項目が変更されました。")
@@ -307,7 +310,7 @@ enum VerifiedExport {
       if firstWrite { wroteBytes = true }
       guard reported.insert(stage).inserted || firstWrite || now >= nextReport else { return }
       nextReport = now + .milliseconds(150)
-      progress(.init(stage: stage, fraction: 0.32 + 0.66 * ioUnits / max(1, 2 * Double(needed))))
+      progress(.init(stage: stage, fraction: verifiedEnd + (0.98 - verifiedEnd) * ioUnits / max(1, Double(needed))))
     }
     for f in files {
       try check()
@@ -364,10 +367,7 @@ enum VerifiedExport {
       let stage: ExportStage = cloned ? .cloning : .writing
       report(stage)
       try check()
-      if cloned {
-        ioUnits += Double(f.length)
-        report(stage)
-      } else if let reader {
+      if !cloned, let reader {
         var copied: Int64 = 0
         while let bytes = try reader.verificationChunk(upToCount: 1 << 20, step: "snapshot.read"), !bytes.isEmpty {
           try check()
@@ -380,7 +380,7 @@ enum VerifiedExport {
           untilSpaceCheck -= Int64(bytes.count)
           try OperationFailure.performing("export.write") { try writer.write(contentsOf: bytes) }
           copied += Int64(bytes.count)
-          ioUnits += Double(bytes.count)
+          ioUnits += Double(bytes.count) * 0.5
           report(stage)
         }
         guard copied == f.length else { throw missing }
@@ -404,7 +404,7 @@ enum VerifiedExport {
       {
         try check()
         destHash.update(data: bytes)
-        ioUnits += Double(bytes.count)
+        ioUnits += Double(bytes.count) * (cloned ? 1 : 0.5)
         report(.readingBack)
       }
       guard digest == destHash.finalize() else { throw TransferError("書き出し後のSHA-256が一致しません。") }

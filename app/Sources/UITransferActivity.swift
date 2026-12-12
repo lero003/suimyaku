@@ -81,6 +81,7 @@ struct SpeedGraph: View, Equatable {
           }
           .frame(height: 98 * fontScale)
           .accessibilityLabel("直近60秒の転送速度")
+          .accessibilityValue("下り \(UIFormat.rate(last.down))、上り \(UIFormat.rate(last.up))、最大下り \(UIFormat.rate(peakDown))、平均下り \(series.averageDown.map(UIFormat.rate) ?? "計測中")")
         }
       }
     }
@@ -88,7 +89,7 @@ struct SpeedGraph: View, Equatable {
 }
 
 /// Lightweight inline waveform for active rows without Swift Charts per-row layout overhead.
-struct MiniSparkline: View {
+struct MiniSparkline: View, Equatable {
   let samples: [SpeedSeries.Sample]
 
   var body: some View {
