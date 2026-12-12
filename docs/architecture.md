@@ -1,6 +1,6 @@
 # 転送と保存のアーキテクチャ
 
-この文書は公開版v0.8.0を対象とする。[前版v0.7.0の設計](https://github.com/lero003/suimyaku/blob/v0.7.0/docs/architecture.md)も参照できる。メインとヘルパーの最低対応OSはmacOS 26。
+この文書は公開版v0.8.1を対象とする。[前版v0.8.0の設計](https://github.com/lero003/suimyaku/blob/v0.8.0/docs/architecture.md)も参照できる。メインとヘルパーの最低対応OSはmacOS 26。
 
 ## プロセスと永続化
 
