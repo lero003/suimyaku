@@ -135,14 +135,17 @@ struct TransferRowView: View {
               let percent = UIFormat.percent(progressFraction)
               let eta = UIFormat.receptionEstimate(job, series: speedSeries, compact: true)
               let compact = eta.map { percent + " · " + $0 } ?? percent
+              let sparkline = MiniSparkline(samples: speedSeries.samples).equatable()
               ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
-                  ViewThatFits(in: .horizontal) {
-                    Text(summary)
-                    Text(compact)
-                  }
+                  Text(summary)
                   Spacer(minLength: 0)
-                  MiniSparkline(samples: speedSeries.samples).equatable()
+                  sparkline
+                }
+                HStack(spacing: 8) {
+                  Text(compact)
+                  Spacer(minLength: 0)
+                  sparkline
                 }
                 Text(compact)
                 Text(percent)

@@ -122,6 +122,8 @@ enum UIFormat {
     guard bps > 0 else { return "無制限" }
     if bps.isMultiple(of: 1 << 20) { return "\(bps >> 20) MiB/s" }
     if bps.isMultiple(of: 1024) { return "\(bps / 1024) KiB/s" }
+    if bps >= 1 << 20 { return String(format: "%.1f MiB/s", Double(bps) / 1_048_576) }
+    if bps >= 1024 { return String(format: "%.1f KiB/s", Double(bps) / 1024) }
     return "\(bps) B/s"
   }
 
