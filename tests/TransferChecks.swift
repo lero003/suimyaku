@@ -214,7 +214,21 @@ import Foundation
       "pause or private snapshot recovery")
     queue.rehash(id)
     try await wait(queue, id: id) { $0.phase == .paused && !queue.isRunning(id) }
-    try require(queue.job(id)?.completed == 4, "rehash after verification settled")
+    try require(queue.job(id)?.completed == 4, "rehash after verification settled: \(queue.job(id)?.completed ?? -1)/4")
+    // The two halves of the selection share distinct pieces with either neighbor.
+    for neighbor in [0, 2] {
+      let url = payload.appendingPathComponent(m.files[neighbor].storageName)
+      try Data(repeating: 0, count: members[neighbor].1.count).write(to: url)
+      queue.rehash(id)
+      try await wait(queue, id: id) { $0.phase == .paused && !queue.isRunning(id) }
+      try require(queue.job(id)?.completed == 2 && queue.job(id)?.readyToExport == false,
+        "corrupt boundary \(neighbor): \(queue.job(id)?.completed ?? -1)/4")
+      try members[neighbor].1.write(to: url)
+    }
+    queue.rehash(id)
+    try await wait(queue, id: id) { $0.phase == .paused && !queue.isRunning(id) }
+    try require(queue.job(id)?.completed == 4, "restored boundaries")
+    print("OK: partial rehash, selected bytes 4 → 2 → 2 → 4")
     try await queue.configure(id, metadata: m, selection: [0], folder: output, up: 0, down: 0)
     try require(queue.job(id)?.completed == 0, "stale bytes after reselection")
     queue.pause(id)
@@ -241,8 +255,24 @@ import Foundation
     // verify the remaining pieces before restoring the fixture's missing bytes.
     queue.start(id)
     try await wait(queue, id: id) { $0.phase == .downloading && queue.metrics[id] != nil }
+    let beforeLimit = queue.speeds[id]?.samples.last?.id ?? 0
+    queue.setLimits(id, down: 3, up: 0)
+    var live = settings
+    live.downKiB = 9
+    live.upKiB = 2
+    queue.applySettings(live)
+    try require(queue.job(id)?.phase == .downloading && queue.limits(for: id) == WorkerLimits(down: 3072, up: 2048),
+      "rate change requeued worker")
+    // A poll may already be in flight. Wait for a second response after each change.
+    try await wait(queue, id: id) { _ in (queue.speeds[id]?.samples.last?.id ?? 0) >= beforeLimit + 2 }
+    let beforeReset = queue.speeds[id]?.samples.last?.id ?? 0
+    queue.setLimits(id, down: 0, up: 0)
+    queue.applySettings(settings)
+    try require(queue.limits(for: id) == WorkerLimits(down: 0, up: 0), "unlimited reset")
+    try await wait(queue, id: id) { _ in (queue.speeds[id]?.samples.last?.id ?? 0) >= beforeReset + 2 }
     queue.pause(id)
     try await wait(queue, id: id) { _ in !queue.isRunning(id) }
+    try require(queue.speeds[id] == nil, "stale speed series")
     try members[1].1.write(to: selectedSource)
     try require(try Data(contentsOf: selectedSource) == members[1].1, "fixture restoration failed")
     let receiptURL = ExportReceipt.location(journal, id)
@@ -301,6 +331,21 @@ import Foundation
     try require(
       queue.job(id)?.stagingCleared == true && !fm.fileExists(atPath: removedStage.path),
       "interrupted cleanup recovery")
+    try require(queue.history.map(\.id) == [id, next], "lost, duplicated or reordered history")
+    let priorNotice = queue.notice
+    try fm.moveItem(at: queueFile, to: validJournal)
+    try fm.createDirectory(at: queueFile, withIntermediateDirectories: false)
+    try expectError("history write failure ignored") { try queue.clearHistory() }
+    try require(queue.history.map(\.id) == [id, next] && queue.notice == priorNotice,
+      "failed history deletion lost records or notified the parent window")
+    try fm.removeItem(at: queueFile)
+    try fm.moveItem(at: validJournal, to: queueFile)
+    try queue.clearHistory()
+    try require(queue.history.isEmpty && queue.job(id) != nil && fm.fileExists(atPath: file.path),
+      "clear history affected jobs or output")
+    let cleared = try JSONSerialization.jsonObject(with: Data(contentsOf: queueFile)) as! [String: Any]
+    try require(cleared["history"] == nil, "history remained in journal")
+    state.removeValue(forKey: "history")
     state.removeValue(forKey: "pendingRemovals")
     // Migrate an old published job without a receipt. A modified destination
     // must keep the only verified original until the user restores the saved file.
@@ -429,6 +474,14 @@ import Foundation
     umask(0o077)
     do {
       let args = CommandLine.arguments
+      if args.count == 2, args[1] == "--journal-trial" {
+        try await journalTrial()
+        return
+      }
+      if args.count == 3, args[1] == "--clone-trial", let mib = Int(args[2]), (1...1024).contains(mib) {
+        try checkCloneExport(mebibytes: mib, in: FileManager.default.temporaryDirectory)
+        return
+      }
       if args.count == 2, args[1] == "--fd-probe" {
         try await checkFileDescriptors()
         return
@@ -444,6 +497,8 @@ import Foundation
         return
       }
       try require(args.count == 1, "unexpected test arguments")
+      try checkActivity()
+      try await checkJournalOrdering()
       try MetadataChecks.run()
       try checkPrivateStorage()
       try await checkStagingPrivacy()

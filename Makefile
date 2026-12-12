@@ -6,6 +6,10 @@ BUILD_DIR := .build/probe
 GO_TAGS += suimyaku_probe
 SWIFT_FLAGS := -D SUIMYAKU_PROBE
 endif
+ifeq ($(PROFILE),review)
+BUILD_DIR := .build/review
+SWIFT_FLAGS := -O
+endif
 ifeq ($(PROFILE),release)
 BUILD_DIR := .build/release-build
 SWIFT_FLAGS := -O
@@ -31,6 +35,13 @@ $(BUILD_DIR)/signed: Makefile scripts/embed-build-info.py $(MAIN) $(WORKER) $(LA
 	cp app/Config/WorkerInfo.plist "$(HELPER)/Contents/Info.plist"
 	cp app/Info.plist "$(CONTENTS)/Info.plist"
 	python3 scripts/embed-build-info.py "$(GO)" "$(WORKER)" "$(CONTENTS)/Info.plist"
+ifeq ($(PROFILE),review)
+	plutil -replace CFBundleIdentifier -string dev.suimyaku.review "$(CONTENTS)/Info.plist"
+	plutil -replace CFBundleIdentifier -string dev.suimyaku.review.worker "$(HELPER)/Contents/Info.plist"
+	plutil -remove CFBundleURLTypes "$(CONTENTS)/Info.plist"
+	plutil -remove CFBundleDocumentTypes "$(CONTENTS)/Info.plist"
+	plutil -remove UTImportedTypeDeclarations "$(CONTENTS)/Info.plist"
+endif
 ifeq ($(PROFILE),probe)
 	cp app/Config/DebugWorker.entitlements "$(BUILD_DIR)/Probe.entitlements"
 	/usr/libexec/PlistBuddy -c 'Add :com.apple.security.temporary-exception.files.home-relative-path.read-write array' -c 'Add :com.apple.security.temporary-exception.files.home-relative-path.read-write:0 string /Library/SuimyakuStaging/' "$(BUILD_DIR)/Probe.entitlements"
@@ -49,7 +60,7 @@ ifeq ($(PROFILE),)
 endif
 	touch $@
 
-$(ICON): assets/suimyaku_logo_kari.png
+$(ICON): assets/Suimyaku.png
 	mkdir -p .build/Suimyaku.iconset
 	sips -z 16 16     "$<" --out .build/Suimyaku.iconset/icon_16x16.png >/dev/null
 	sips -z 32 32     "$<" --out .build/Suimyaku.iconset/icon_16x16@2x.png >/dev/null

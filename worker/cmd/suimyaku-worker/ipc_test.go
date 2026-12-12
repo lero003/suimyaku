@@ -6,6 +6,10 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/anacrolix/torrent"
+	"golang.org/x/time/rate"
 )
 
 const ipcID = "2eea7ca8-f48f-4f66-9db3-668248f972b8"
@@ -71,4 +75,58 @@ func FuzzIPC(f *testing.F) {
 			_, _ = readInput(r, req)
 		}
 	})
+}
+
+func TestLiveBandwidth(t *testing.T) {
+	cfg := torrent.NewDefaultClientConfig()
+	var live bandwidth
+	live.configure(cfg, 0, bandwidth{Up: 4000})
+	down, up := cfg.DownloadRateLimiter, cfg.UploadRateLimiter
+	for _, b := range []bandwidth{{5000, 0}, {999, 700}, {0, 0}} {
+		frame := fmt.Sprintf(`{"version":1,"op":"status","jobID":%q,"limits":{"down":%d,"up":%d}}`+"\n", ipcID, b.Down, b.Up)
+		req, err := readRequest(bufio.NewReader(strings.NewReader(frame)))
+		if err != nil || req.Limits == nil || *req.Limits != b {
+			t.Fatal("status did not convey both limits")
+		}
+		live.update(cfg, *req.Limits)
+		if down.Limit() != bytesRate(b.Down) || up.Limit() != bytesRate(b.Up) {
+			t.Fatal("existing limiters not updated")
+		}
+	}
+	if down.Limit() != rate.Inf || up.Limit() != rate.Inf {
+		t.Fatal("zero must remove both limits")
+	}
+	for _, frame := range []string{
+		`"op":"status","limits":{"down":-1,"up":1}`,
+		`"op":"status","limits":{"down":1,"up":1024000001}`,
+		`"op":"download","planBytes":1,"limits":{"up":1,"down":1}`,
+	} {
+		wire := fmt.Sprintf(`{"version":1,"jobID":%q,%s}`+"\n", ipcID, frame)
+		if _, err := readRequest(bufio.NewReader(strings.NewReader(wire))); err == nil {
+			t.Fatal("invalid rate frame")
+		}
+	}
+}
+
+func TestLiveBandwidthPendingUpload(t *testing.T) {
+	cfg := torrent.NewDefaultClientConfig()
+	var live bandwidth
+	live.configure(cfg, 0, bandwidth{})
+	up := cfg.UploadRateLimiter
+	// An unrestricted peer may already have a full request queued.
+	pending := cfg.MaxAllocPeerRequestDataPerConn
+	if up.Limit() != rate.Inf || pending <= 128*1024 {
+		t.Fatal("expected large unrestricted request")
+	}
+	next := bandwidth{Down: 4096, Up: 1024}
+	live.update(cfg, next)
+	if up.Limit() != 1024 || !up.ReserveN(time.Now(), pending).OK() {
+		t.Fatalf("cannot serve accepted %d-byte request after limiting upload (burst %d)", pending, up.Burst())
+	}
+	rotated := torrent.NewDefaultClientConfig()
+	live.configure(rotated, 1, bandwidth{})
+	if rotated.DownloadRateLimiter.Limit() != 4096 || rotated.UploadRateLimiter.Limit() != 1024 ||
+		rotated.UploadRateLimiter.Burst() < rotated.MaxAllocPeerRequestDataPerConn {
+		t.Fatal("tracker rotation lost the live limits or the upload burst")
+	}
 }

@@ -1,6 +1,10 @@
 import Darwin
 import Foundation
 
+struct WorkerLimits: Encodable, Sendable, Equatable {
+  let down, up: Int
+}
+
 struct WorkerPlan: Codable, Sendable {
   let hash: String
   let magnet: String
@@ -71,12 +75,14 @@ enum TransferSession {
   }
   static func receive(
     id: UUID, input: Data?, metadata: TorrentMetadata?, selection: Set<Int>, plan: WorkerPlan, rehash: Bool = false,
+    limits: @Sendable () async -> WorkerLimits? = { nil },
     update: @Sendable (WorkerStatus) async throws -> Bool
   ) async throws {
     struct Command: Encodable {
       let version = 1
       let op, jobID: String
       let planBytes, torrentBytes: Int
+      let limits: WorkerLimits?
     }
     let shared = try shared
     let key = id.uuidString.lowercased()
@@ -108,7 +114,8 @@ enum TransferSession {
         let initial = op != "status"
         let command = Command(
           op: op, jobID: key, planBytes: initial ? encoded.count : 0,
-          torrentBytes: initial ? (input?.count ?? 0) : 0)
+          torrentBytes: initial ? (input?.count ?? 0) : 0,
+          limits: initial || rehash ? nil : await limits())
         let (status, body) = try await socket.exchange(
           command, sending: initial ? [encoded, input ?? Data()] : []
         ) { (response: WorkerStatus) in

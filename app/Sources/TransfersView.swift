@@ -56,7 +56,7 @@ struct TransfersView: View {
   }
 
   private var readyMagnetSetup: UUID? {
-    guard mainViewVisible, windowState == .key, !searchFocused, setup == nil, bandwidth == nil,
+    guard !commands.showHistory, mainViewVisible, windowState == .key, !searchFocused, setup == nil, bandwidth == nil,
       deletionTarget == nil, !commands.showMagnetSheet, !commands.showTorrentPicker, queue.notice == nil,
       let id = pendingMagnetSetup, commands.selectedJobID == id, queue.job(id)?.phase == .configure,
       !queue.isRunning(id) else { return nil }
@@ -212,6 +212,7 @@ struct TransfersView: View {
 
   private var transferSheets: some View {
     importControls
+      .sheet(isPresented: $commands.showHistory) { DownloadHistorySheet(queue: queue) }
       .sheet(item: $bandwidth) { job in
         JobBandwidthSheet(queue: queue, job: job)
       }
@@ -237,8 +238,8 @@ struct TransfersView: View {
           Button("一覧とStagingのデータを削除", role: .destructive) { remove(job.id, staging: true) }
         }
       } message: { job in
-        if job.stagingCleared == true {
-          Text("「\(job.title)」の一覧の記録を削除します。保存先のファイルは残ります。")
+        if job.published && queue.history.contains(where: { $0.id == job.id }) {
+          Text("「\(job.title)」を一覧から削除します。保存先のファイルとダウンロード履歴は残ります。")
         } else {
           Text("「\(job.title)」を削除します。書き出したファイルは保存先に残ります。")
         }
@@ -637,6 +638,11 @@ struct TransfersView: View {
         Label("Magnetを追加", systemImage: "link")
       }
       .help("Magnetリンクを追加 (⌘U)")
+
+      Button { commands.showHistory = true } label: {
+        Label("ダウンロード履歴", systemImage: "clock.arrow.circlepath")
+      }
+      .help("ダウンロード履歴 (⌘⇧H)")
     }
 
     ToolbarItemGroup(placement: .automatic) {

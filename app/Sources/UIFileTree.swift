@@ -1,0 +1,83 @@
+import SwiftUI
+
+@Observable @MainActor
+final class FileTreeModel {
+  let tree: FileTree
+  var selection: FileTree.Selection
+  var rows: [FileTree.Row]
+  private var displayed: Set<String> = []
+  var expanded: Set<String> = []
+
+  init(tree: FileTree, selection: FileTree.Selection, rows: [FileTree.Row]) {
+    self.tree = tree
+    self.selection = selection
+    self.rows = rows
+  }
+
+  func updateRows() async {
+    guard displayed != expanded else { return }
+    let folders = expanded
+    do {
+      let visible = try await BlockingIO.run { [tree] check in
+        try tree.rows(expanded: folders, check: check)
+      }
+      try Task.checkCancellation()
+      displayed = folders
+      rows = visible
+    } catch is CancellationError {
+      return
+    } catch {
+      assertionFailure("Unexpected file listing error")
+    }
+  }
+}
+
+struct FileTreeList: View {
+  let model: FileTreeModel
+  let change: (ArraySlice<TorrentFile>, Bool) -> Void
+
+  var body: some View {
+    List(model.rows) { row in
+      HStack(spacing: 6) {
+        switch row.id {
+        case .folder(let path):
+          let open = model.expanded.contains(path)
+          Button {
+            if open { model.expanded.remove(path) } else { model.expanded.insert(path) }
+          } label: {
+            Image(systemName: open ? "chevron.down" : "chevron.right")
+              .uiFont(.caption, weight: .bold).frame(minWidth: 16, minHeight: 18)
+          }
+          .buttonStyle(.borderless)
+          .accessibilityLabel("\(row.name)を\(open ? "閉じる" : "開く")")
+          let count = model.selection.count(in: row)
+          let all = count == row.files.count
+          Button { change(row.files, !all) } label: {
+            HStack(spacing: 6) {
+              Image(systemName: all ? "checkmark.square.fill" : count == 0 ? "square" : "minus.square.fill")
+                .foregroundStyle(count > 0 ? SuimyakuTheme.stream : .secondary)
+              Image(systemName: open ? "folder.fill" : "folder").foregroundStyle(SuimyakuTheme.stream)
+              Text(row.name).lineLimit(1).truncationMode(.middle)
+              Text("\(count)/\(row.files.count)")
+                .uiFont(.caption, monospacedDigit: true).foregroundStyle(.secondary).fixedSize()
+            }
+            .uiFont(.callout)
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel("\(row.name)を一括\(all ? "解除" : "選択")")
+          .accessibilityValue("\(row.files.count)件中\(count)件選択")
+        case .file(let id):
+          Toggle(isOn: Binding(get: { model.selection.ids.contains(id) }, set: { change(row.files, $0) })) {
+            Label(row.name, systemImage: UIFormat.fileSymbol(for: row.name))
+              .uiFont(.callout).lineLimit(1).truncationMode(.middle)
+          }
+          .toggleStyle(.checkbox)
+          .padding(.leading, 22)
+        }
+        Spacer(minLength: 4)
+        Text(UIFormat.bytes(row.bytes)).uiFont(.caption, monospacedDigit: true).foregroundStyle(.secondary)
+      }
+      .padding(.leading, CGFloat(min(row.depth, 10)) * 14)
+    }
+  }
+}

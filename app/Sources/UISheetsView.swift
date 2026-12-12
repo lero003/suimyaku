@@ -5,13 +5,13 @@ struct FileSetupLoader: View {
   let queue: TransferQueue
   let job: TransferJob
   @Environment(\.dismiss) private var dismiss
-  @State private var metadata: TorrentMetadata?
+  @State private var loaded: (TorrentMetadata, FileTreeModel)?
   @State private var error: String?
 
   var body: some View {
     Group {
-      if let metadata {
-        FileSelectionSheet(queue: queue, job: job, metadata: metadata)
+      if let (metadata, model) = loaded {
+        FileSelectionSheet(queue: queue, job: job, metadata: metadata, model: model)
       } else {
         VStack(spacing: 14) {
           if let error { Text(error) }
@@ -26,7 +26,14 @@ struct FileSetupLoader: View {
         let value = try await queue.metadata(job.id)
         try Task.checkCancellation()
         guard value.hash == job.hash else { throw TransferError("メタデータの内容が一致しません。") }
-        metadata = value
+        let selected = job.selected
+        let (tree, selection, rows) = try await BlockingIO.run { check in
+          let tree = try FileTree(value.selectableFiles, check: check)
+          let selection = FileTree.Selection(tree: tree, selected: selected)
+          return (tree, selection, try tree.rows(expanded: [], check: check))
+        }
+        try Task.checkCancellation()
+        loaded = (value, FileTreeModel(tree: tree, selection: selection, rows: rows))
       } catch {
         if !Task.isCancelled { self.error = error.localizedDescription }
       }
@@ -47,7 +54,8 @@ struct FileSelectionSheet: View {
 
   @Environment(\.dismiss) private var dismiss
   @Environment(\.uiFontScale) private var fontScale
-  @State private var selection: Set<Int>
+  let model: FileTreeModel
+  private var selection: Set<Int> { model.selection.ids }
   @State private var folder: URL?
   @State private var folderIdentity: FileIdentity?
   @State private var outputName: String
@@ -65,13 +73,12 @@ struct FileSelectionSheet: View {
   private var realFiles: [TorrentFile] { metadata.selectableFiles }
   @State private var appliedFilter = ""
   @State private var filtered: [TorrentFile]?
-  @State private var selectedBytes: Int64 = 0
 
-  init(queue: TransferQueue, job: TransferJob, metadata: TorrentMetadata) {
+  init(queue: TransferQueue, job: TransferJob, metadata: TorrentMetadata, model: FileTreeModel) {
     self.queue = queue
     self.job = job
     self.metadata = metadata
-    _selection = State(initialValue: job.selected)
+    self.model = model
     _outputName = State(initialValue: job.outputName ?? metadata.name)
     _up = State(initialValue: String(job.upLimit))
     _down = State(initialValue: String(job.downLimit))
@@ -80,23 +87,9 @@ struct FileSelectionSheet: View {
 
   private var visibleFiles: [TorrentFile] { filtered ?? realFiles }
 
-  private func select(_ file: TorrentFile, _ on: Bool) {
-    if on {
-      if selection.insert(file.id).inserted { selectedBytes += file.length }
-    } else if selection.remove(file.id) != nil { selectedBytes -= file.length }
-  }
-
-  private func changeAll(_ on: Bool) {
+  private func change(_ files: ArraySlice<TorrentFile>, _ on: Bool) {
     guard filterText == appliedFilter else { return }
-    var updated = selection
-    var bytes = selectedBytes
-    for file in visibleFiles {
-      if on {
-        if updated.insert(file.id).inserted { bytes += file.length }
-      } else if updated.remove(file.id) != nil { bytes -= file.length }
-    }
-    selection = updated
-    selectedBytes = bytes
+    model.selection.set(files, on)
     refreshCount += 1
   }
 
@@ -179,50 +172,59 @@ struct FileSelectionSheet: View {
           .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
 
           Button("すべて選択") {
-            changeAll(true)
+            change(visibleFiles[...], true)
           }
           .disabled(filterText != appliedFilter)
           .controlSize(.small)
           Button("解除") {
-            changeAll(false)
+            change(visibleFiles[...], false)
           }
           .disabled(filterText != appliedFilter)
           .controlSize(.small)
         }
       }
 
-      List(visibleFiles) { file in
-        Toggle(
-          isOn: Binding(
-            get: { selection.contains(file.id) },
-            set: { select(file, $0); refreshCount += 1 }
-          )
-        ) {
-          HStack(spacing: 8) {
-            Image(systemName: UIFormat.fileSymbol(for: file.path))
-              .foregroundStyle(.secondary)
-              .frame(width: 14)
-            VStack(alignment: .leading, spacing: 1) {
-              Text(file.components.last ?? file.path)
-                .uiFont(.callout)
-                .lineLimit(1)
-                .truncationMode(.middle)
-              if file.components.count > 1 {
-                Text(file.components.dropLast().joined(separator: "/"))
-                  .uiFont(.caption2)
+      Group {
+        if filtered == nil {
+          FileTreeList(model: model, change: change)
+        } else if visibleFiles.isEmpty {
+          ContentUnavailableView.search(text: appliedFilter)
+        } else {
+          List(visibleFiles) { file in
+            Toggle(
+              isOn: Binding(
+                get: { selection.contains(file.id) },
+                set: { model.selection.set(file, $0); refreshCount += 1 }
+              )
+            ) {
+              HStack(spacing: 8) {
+                Image(systemName: UIFormat.fileSymbol(for: file.path))
                   .foregroundStyle(.secondary)
-                  .lineLimit(1)
-                  .truncationMode(.head)
+                  .frame(width: 14)
+                VStack(alignment: .leading, spacing: 1) {
+                  Text(file.components.last ?? file.path)
+                    .uiFont(.callout)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                  if file.components.count > 1 {
+                    Text(file.components.dropLast().joined(separator: "/"))
+                      .uiFont(.caption2)
+                      .foregroundStyle(.secondary)
+                      .lineLimit(1)
+                      .truncationMode(.head)
+                  }
+                }
+                Spacer(minLength: 8)
+                Text(UIFormat.bytes(file.length))
+                  .uiFont(.caption, monospacedDigit: true)
+                  .foregroundStyle(.secondary)
               }
             }
-            Spacer(minLength: 8)
-            Text(UIFormat.bytes(file.length))
-              .uiFont(.caption, monospacedDigit: true)
-              .foregroundStyle(.secondary)
+            .toggleStyle(.checkbox)
           }
         }
-        .toggleStyle(.checkbox)
       }
+      .disabled(filterText != appliedFilter)
       .listStyle(.bordered)
       .frame(minHeight: 140, maxHeight: 240)
 
@@ -311,7 +313,7 @@ struct FileSelectionSheet: View {
     .uiFont(.callout)
     .disabled(saving)
     .interactiveDismissDisabled(saving)
-    .onAppear { selectedBytes = realFiles.reduce(0) { selection.contains($1.id) ? $0 + $1.length : $0 } }
+    .task(id: model.expanded) { await model.updateRows() }
     .task(id: filterText) { await filterFiles(filterText) }
     .task(id: forecastRequest) { await refreshForecast(forecastRequest) }
     .task(id: saving) { if saving { await startTransfer() } }
@@ -320,7 +322,7 @@ struct FileSelectionSheet: View {
   @ViewBuilder
   private var capacityDetails: some View {
     HStack {
-      Text("選択中 \(selection.count)件 · \(UIFormat.bytes(selectedBytes))")
+      Text("選択中 \(selection.count)件 · \(UIFormat.bytes(model.selection.bytes))")
         .uiFont(.caption, monospacedDigit: true)
       Spacer()
       if folder != nil && !selection.isEmpty {

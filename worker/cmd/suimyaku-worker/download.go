@@ -99,12 +99,34 @@ func compatibleLayout(info *metainfo.Info) bool {
 	return i == len(files)
 }
 
-func limiter(bytesPerSecond int) *rate.Limiter {
-	if bytesPerSecond <= 0 {
-		return rate.NewLimiter(rate.Inf, 128*1024)
+func bytesRate(n int) rate.Limit {
+	if n == 0 {
+		return rate.Inf
 	}
-	return rate.NewLimiter(rate.Limit(bytesPerSecond), 128*1024)
+	return rate.Limit(n)
 }
+
+func (b *bandwidth) configure(cfg *torrent.ClientConfig, attempt int, initial bandwidth) {
+	if attempt == 0 {
+		*b = initial
+	}
+	cfg.DownloadRateLimiter = rate.NewLimiter(bytesRate(b.Down), 128*1024)
+	// Unlimited uploads can queue requests up to the per-peer allocation cap.
+	// ReserveN must still accept those requests after a live limit change.
+	cfg.UploadRateLimiter = rate.NewLimiter(bytesRate(b.Up), cfg.MaxAllocPeerRequestDataPerConn)
+}
+
+// Keep the same limiters for existing peer connections. A tracker rotation
+// creates a new client, so also retain the most recent rates across attempts.
+func (b *bandwidth) update(cfg *torrent.ClientConfig, next bandwidth) {
+	if next == *b {
+		return
+	}
+	*b = next
+	cfg.DownloadRateLimiter.SetLimit(bytesRate(b.Down))
+	cfg.UploadRateLimiter.SetLimit(bytesRate(b.Up))
+}
+
 func downloadSession(ctx context.Context, id, job string, ops <-chan request, conn net.Conn, checkOnly bool, input transferInput) error {
 	policy, err := newPolicy()
 	if err != nil {
@@ -114,8 +136,9 @@ func downloadSession(ctx context.Context, id, job string, ops <-chan request, co
 }
 
 func runTransfer(ctx context.Context, id, job string, ops <-chan request, conn net.Conn, checkOnly bool, policy transferNetwork, input transferInput) error {
+	var latest bandwidth
 	for attempt := 0; ; attempt++ {
-		err := downloadAttempt(ctx, id, job, ops, conn, attempt, checkOnly, policy, input)
+		err := downloadAttempt(ctx, id, job, ops, conn, attempt, checkOnly, policy, input, &latest)
 		if !errors.Is(err, errRotateTracker) {
 			return err
 		}
@@ -127,7 +150,7 @@ func runTransfer(ctx context.Context, id, job string, ops <-chan request, conn n
 	}
 }
 
-func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, conn net.Conn, attempt int, checkOnly bool, policy transferNetwork, input transferInput) error {
+func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, conn net.Conn, attempt int, checkOnly bool, policy transferNetwork, input transferInput, latest *bandwidth) error {
 	var peers *privatePeers
 	status := jobStatus{Version: 1, JobID: id, Result: "receiving"}
 	send := func() error {
@@ -151,6 +174,10 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	failed := func(reason string) error { status.Result = reason; return send() }
 	var plan downloadPlan
 	if json.Unmarshal(input.plan, &plan) != nil || (plan.Magnet == "") != (len(input.torrent) > 0) || len(plan.Selected) > 50_000 || len(plan.Hash) != 40 || len(plan.Magnet) > 16384 {
+		return failed("invalid")
+	}
+	limits := bandwidth{plan.DownBPS, plan.UpBPS}
+	if !limits.valid() {
 		return failed("invalid")
 	}
 	var spec torrent.TorrentSpec
@@ -222,6 +249,12 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 				if req.JobID != id || req.Op != "status" {
 					return errProtocol
 				}
+				if req.Limits != nil {
+					if checkOnly || !req.Limits.valid() {
+						return errProtocol
+					}
+					latest.update(cfg, *req.Limits)
+				}
 				return nil
 			}
 		}
@@ -285,8 +318,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	cfg.TotalHalfOpenConns = 16
 	cfg.MaxPendingIncomingHandshakes = 5
 	cfg.Seed = true
-	cfg.DownloadRateLimiter = limiter(plan.DownBPS)
-	cfg.UploadRateLimiter = limiter(plan.UpBPS)
+	latest.configure(cfg, attempt, limits)
 	cfg.Slogger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	root, store, err := transferStorage(job, input.broker, metadataOnly, checkOnly)
 	if err != nil {

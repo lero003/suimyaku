@@ -31,6 +31,7 @@ struct TransferJob: Identifiable, Codable, Sendable {
   var destinationMount: String?
   var waitingForVolume: Bool?
   var stagingSize: Int64?
+  var startedAt: Date?
   var selected: Set<Int> = []
   var total: Int64 = 0
   var phase: JobPhase = .configure
@@ -64,6 +65,10 @@ struct QueueSettings: Codable, Equatable {
   var downKiB = 0, upKiB = 0
   var discovery = true, preventSleep = true
 
+  func requiresReconnect(from old: Self) -> Bool {
+    slots != old.slots || basePort != old.basePort || discovery != old.discovery
+  }
+
   var slots: Int { max(1, min(Self.maxConcurrency, concurrency)) }
 
   func bytesPerSecond(jobKiB: Int, globalKiB: Int) -> Int {
@@ -82,22 +87,12 @@ struct TransferMetrics {
   var exportStage: ExportStage?
   var idleSince: SuspendingClock.Instant?
 }
-private struct PendingRemoval: Codable {
-  let id: UUID
-  let staging: Bool
-}
-private struct Journal: Codable {
-  let jobs: [TransferJob]
-  let settings: QueueSettings
-  let pendingRemovals: [PendingRemoval]?
-  let active: [ActiveTransfer]?
-  let privateStaging: Bool?
-}
-
 @Observable @MainActor
 final class TransferQueue {
   private(set) var jobs: [TransferJob] = []
   var settings = QueueSettings()
+  private(set) var history: [DownloadRecord] = []
+  private(set) var speeds: [UUID: SpeedSeries] = [:]
   var metrics: [UUID: TransferMetrics] = [:]
   var notice: String?
   private(set) var usageRevision = 0
@@ -121,11 +116,14 @@ final class TransferQueue {
   @ObservationIgnored private var journalLock: FileHandle?
   @ObservationIgnored private var pendingRemovals: [PendingRemoval] = []
   let root: URL
+  private let writer: JournalWriter
   init(root: URL? = nil) {
-    self.root =
+    let directory =
       root
       ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
       .appendingPathComponent("Suimyaku/Transfers")
+    self.root = directory
+    writer = JournalWriter(root: directory)
   }
   func load() {
     guard !loaded else { return }
@@ -147,6 +145,7 @@ final class TransferQueue {
           && (state.jobs.contains { $0.stagingCleared != true } || !(state.pendingRemovals ?? []).isEmpty)
         jobs = state.jobs
         settings = state.settings
+        history = state.history ?? []
         let liveIDs = Set(jobs.map(\.id))
         pendingRemovals = (state.pendingRemovals ?? []).filter { !liveIDs.contains($0.id) }
         for i in jobs.indices {
@@ -198,15 +197,21 @@ final class TransferQueue {
       notice = "旧版の一時ファイルを整理できません。Stagingのアクセス権を確認してから再起動してください。"
     } catch { notice = "キューを開けません。保存済みのデータを確認してください。" }
   }
-  private func persist(cleanExit: Bool = false) throws {
+  private func snapshot(cleanExit: Bool = false) throws -> Journal {
     guard loaded else { throw TransferError("キューが使用できません。") }
-    let journal = Journal(
+    return Journal(
       jobs: jobs, settings: settings,
       pendingRemovals: pendingRemovals.isEmpty ? nil : pendingRemovals,
       active: cleanExit || running.isEmpty ? nil : running.keys.map {
         ActiveTransfer(id: $0, metrics: metrics[$0])
-      }, privateStaging: !needsMigration)
-    try DurableFile.replace(JSONEncoder().encode(journal), at: root.appendingPathComponent("queue.json"))
+      }, privateStaging: !needsMigration, history: history.isEmpty ? nil : history)
+  }
+  private func persist(cleanExit: Bool = false) throws {
+    try writer.commit(snapshot(cleanExit: cleanExit))
+  }
+  private func saveProgress() async {
+    do { try await writer.progress(snapshot()) }
+    catch { notice = "進捗の保存に失敗しました。" }
   }
   func checkpoint() {
     guard loaded else { return }
@@ -511,9 +516,11 @@ final class TransferQueue {
     jobs[i].outputName = name == metadata.name ? nil : name
     if jobs[i].selected != selection {
       jobs[i].readyToExport = nil
+      jobs[i].startedAt = nil
       jobs[i].completed = 0
     }
     jobs[i].selected = selection
+    if jobs[i].startedAt == nil { jobs[i].startedAt = Date() }
     jobs[i].total = plan.size.output
     jobs[i].stagingSize = plan.size.staging
     jobs[i].upLimit = up
@@ -716,29 +723,38 @@ final class TransferQueue {
       save()
     }
   }
+
+  func clearHistory() throws {
+    let previous = history
+    history = []
+    do { try persist() } catch {
+      history = previous
+      throw error
+    }
+  }
+
+  func limits(for id: UUID) -> WorkerLimits? {
+    guard let job = job(id) else { return nil }
+    return WorkerLimits(
+      down: settings.bytesPerSecond(jobKiB: job.downLimit, globalKiB: settings.downKiB),
+      up: settings.bytesPerSecond(jobKiB: job.upLimit, globalKiB: settings.upKiB))
+  }
+
   func setLimits(_ id: UUID, down: Int, up: Int) {
     guard let i = index(id), !jobs[i].published else { return }
-    jobs[i].downLimit = max(0, down)
-    jobs[i].upLimit = max(0, up)
-    if let task = running[id], jobs[i].offlineCheck != true,
-      [.queued, .metadata, .downloading, .checking].contains(jobs[i].phase)
-    {
-      jobs[i].phase = .queued
-      task.cancel()
-    }
+    jobs[i].downLimit = min(1_000_000, max(0, down))
+    jobs[i].upLimit = min(1_000_000, max(0, up))
     save()
-    schedule()
   }
   func applySettings(_ value: QueueSettings) {
     load()
     guard loaded else { return }
-    var previous = settings
-    previous.preventSleep = value.preventSleep
+    let reconnect = value.requiresReconnect(from: settings)
     settings = value
     settings.concurrency = value.slots
     for (id, task) in running {
       updateAssertion(id)
-      if previous != settings, let i = index(id), jobs[i].offlineCheck != true, !jobs[i].published,
+      if reconnect, let i = index(id), jobs[i].offlineCheck != true, !jobs[i].published,
         [.queued, .metadata, .downloading, .checking].contains(jobs[i].phase)
       {
         jobs[i].phase = .queued
@@ -773,6 +789,7 @@ final class TransferQueue {
         ProcessInfo.processInfo.endActivity(token)
       }
       ports.removeValue(forKey: job.id)
+      speeds.removeValue(forKey: job.id)
       lastTick.removeValue(forKey: job.id)
       metrics.removeValue(forKey: job.id)
       if let i = index(job.id) { jobs[i].offlineCheck = nil }
@@ -829,15 +846,18 @@ final class TransferQueue {
         port = free
         ports[job.id] = free
       }
+      guard let rates = limits(for: job.id) else { return }
       let plan = WorkerPlan(
         hash: job.hash, magnet: job.magnet ?? "", selected: names,
-        downBPS: settings.bytesPerSecond(jobKiB: job.downLimit, globalKiB: settings.downKiB),
-        upBPS: settings.bytesPerSecond(jobKiB: job.upLimit, globalKiB: settings.upKiB),
+        downBPS: rates.down, upBPS: rates.up,
         listenPort: port, discovery: settings.discovery, publicMagnet: job.publicMagnet ?? false)
       guard let i = index(job.id) else { return }
       jobs[i].phase = checkOnly ? .checking : (m == nil ? .metadata : .downloading)
       save()
-      try await TransferSession.receive(id: job.id, input: raw, metadata: m, selection: job.selected, plan: plan, rehash: checkOnly) {
+      try await TransferSession.receive(
+        id: job.id, input: raw, metadata: m, selection: job.selected, plan: plan, rehash: checkOnly,
+        limits: { [self] in await limits(for: job.id) }
+      ) {
         [self] status in
         try await consume(status, job: job, metadata: m)
       }
@@ -970,6 +990,10 @@ final class TransferQueue {
     }
     // Once rename has committed, finish this transaction even if pause races it.
     guard let current = index(job.id) else { return }
+    if !jobs[current].published {
+      history.insert(DownloadRecord(job: jobs[current], finished: Date()), at: 0)
+      if history.count > 100 { history.removeLast(history.count - 100) }
+    }
     jobs[current].published = true
     jobs[current].completed = job.total
     metrics.removeValue(forKey: job.id)
@@ -1028,7 +1052,7 @@ final class TransferQueue {
         metrics[id] = TransferMetrics(verification: progress.fraction, exportStage: progress.stage)
         if first || lastCheckpoint.map({ $0.duration(to: now) >= .seconds(10) }) != false {
           lastCheckpoint = now
-          save()
+          await saveProgress()
         }
       }
       try await group.waitForAll()
@@ -1065,6 +1089,7 @@ final class TransferQueue {
     }
     if status.result == "retryTracker" {
       jobs[i].message = "次の指定トラッカーに接続します。"
+      speeds.removeValue(forKey: job.id)
       lastTick.removeValue(forKey: job.id)
       metrics[job.id] = TransferMetrics(trackerState: "retrying")
       return true
@@ -1095,6 +1120,9 @@ final class TransferQueue {
     func rate(_ delta: Int64) -> Int64 {
       elapsed < 0.25 ? 0 : Int64(min(Double(Int64.max / 2), Double(delta) / elapsed))
     }
+    if status.result == "receiving", elapsed >= 0.25 {
+      speeds[job.id, default: SpeedSeries()].append(down: rate(down), up: rate(up))
+    }
     let idleSince = metrics[job.id]?.idleSince
     metrics[job.id] = TransferMetrics(
       down: rate(down), up: rate(up), peers: status.Peers,
@@ -1111,9 +1139,12 @@ final class TransferQueue {
       save()
       return false
     }
-    if oldPhase != jobs[i].phase || lastSave.duration(to: now) >= .seconds(5) {
+    if oldPhase != jobs[i].phase {
       lastSave = now
       save()
+    } else if lastSave.duration(to: now) >= .seconds(5) {
+      lastSave = now
+      await saveProgress()
     }
     return true
   }

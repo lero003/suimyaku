@@ -121,6 +121,12 @@ struct TransferInspectorView: View {
       }
     }
 
+    if let series = queue.speeds[job.id], job.phase == .downloading {
+      InspectorCard(title: "転送速度 · 直近60秒") {
+        SpeedGraph(series: series)
+      }
+    }
+
     InspectorCard(title: "転送サマリー") {
       infoRow("完了 / 選択容量", "\(UIFormat.bytes(job.completed)) / \(UIFormat.bytes(job.total))")
       infoRow("受信合計", UIFormat.bytes(job.downloaded))

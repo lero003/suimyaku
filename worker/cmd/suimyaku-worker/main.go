@@ -20,12 +20,23 @@ const (
 var jobIDPattern = regexp.MustCompile("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 var errProtocol = errors.New("invalid request")
 
+type bandwidth struct {
+	Down int `json:"down"`
+	Up   int `json:"up"`
+}
+
+func (b bandwidth) valid() bool {
+	const max = 1_000_000 * 1024
+	return b.Down >= 0 && b.Down <= max && b.Up >= 0 && b.Up <= max
+}
+
 type request struct {
-	Version      int    `json:"version"`
-	Op           string `json:"op"`
-	JobID        string `json:"jobID"`
-	PlanBytes    int    `json:"planBytes,omitempty"`
-	TorrentBytes int    `json:"torrentBytes,omitempty"`
+	Limits       *bandwidth `json:"limits,omitempty"`
+	Version      int        `json:"version"`
+	Op           string     `json:"op"`
+	JobID        string     `json:"jobID"`
+	PlanBytes    int        `json:"planBytes,omitempty"`
+	TorrentBytes int        `json:"torrentBytes,omitempty"`
 }
 
 type response struct {
@@ -48,6 +59,9 @@ func readRequest(reader *bufio.Reader) (request, error) {
 	if decoder.Decode(&req) != nil || decoder.Decode(new(any)) != io.EOF ||
 		req.Version != 1 || !jobIDPattern.MatchString(req.JobID) {
 		return req, errProtocol
+	}
+	if req.Limits != nil && (req.Op != "status" || !req.Limits.valid()) {
+		return request{}, errProtocol
 	}
 	if req.Op == "download" || req.Op == "rehash" {
 		if req.PlanBytes < 1 || req.PlanBytes > maxPlan || req.TorrentBytes < 0 ||

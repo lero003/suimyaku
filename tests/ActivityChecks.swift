@@ -1,0 +1,132 @@
+import Foundation
+
+extension TransferChecks {
+  static func checkActivity() throws {
+    func file(_ id: Int, _ path: String, pad: Bool = false) -> TorrentFile {
+      TorrentFile(id: id, components: ["T"] + path.components(separatedBy: "/"),
+        offset: 0, length: Int64(id + 1), padding: pad)
+    }
+    let tree = try FileTree([file(0, "A/C/0"), file(1, "B/1"), file(2, "A/2"), file(3, "A/p", pad: true)])
+    let top = try tree.rows(expanded: [])
+    var selection = FileTree.Selection(tree: tree, selected: [0, 1, 3])
+    try require(top.count == 2 && top[0].bytes == 4 && top[0].files.count == 2
+      && selection.count(in: top[0]) == 1 && selection.bytes == 3, "partial folder includes padding or unrelated sibling")
+    let nested = try tree.rows(expanded: ["T/A", "T/A/C"])
+    try require(nested.map(\.depth) == [0, 1, 1, 2, 0] && nested[3].id == .file(0),
+      "unstable expansion for unsorted Torrent")
+    selection.set(top[0].files, true)
+    selection.set(nested[3].files.first!, false)
+    try require(selection.count(in: nested[2]) == 0 && selection.count(in: top[0]) == 1
+      && selection.count(in: top[1]) == 1 && selection.ids == [1, 2] && selection.bytes == 5,
+      "filtered toggle out of sync with nested selection")
+    let start = ContinuousClock.now
+    let large = try FileTree((0..<50_000).map { file($0, "Folder/\($0)") })
+    let rows = try large.rows(expanded: ["T/Folder"])
+    try require(rows.count == 50_001, "lost tree children")
+    var many = FileTree.Selection(tree: large, selected: Set(0..<50_000))
+    for index in stride(from: 0, to: large.files.count, by: 2) {
+      many.set(large.files[index], false)
+      try require(many.count(in: rows[0]) == 49_999 - index / 2, "large folder count drift")
+    }
+    many.set(rows[0].files, false)
+    try require(many.ids.isEmpty && many.bytes == 0, "bulk clear lost sync")
+    print("OK: 50000 file tree (model only) in \(start.duration(to: .now))")
+    try expectError("tree traversal ignored cancellation") {
+      _ = try large.rows(expanded: []) { throw CancellationError() }
+    }
+    var samples = SpeedSeries()
+    let now = Date()
+    samples.append(down: 0, up: 0, now: now)
+    try require(samples.samples.count == 1 && samples.rateDomain == 0...1024, "initial idle sample")
+    samples.append(down: 0, up: 0, now: now)
+    try require(samples.rateDomain == 0...1024, "flat speed graph")
+    samples.append(down: 512, up: 8192, now: now)
+    try require(samples.rateDomain == 0...8192, "upload peak missing")
+    for i in 0..<120 { samples.append(down: Int64(i), up: 0, now: now.addingTimeInterval(Double(i))) }
+    try require(samples.samples.count == 61 && samples.samples.first?.down == 59, "speed window")
+    var job = TransferJob(hash: "unused", title: "title")
+    job.startedAt = now
+    job.total = 1024
+    job.outputName = "renamed"
+    let record = DownloadRecord(job: job, finished: now.addingTimeInterval(4))
+    try require(record.name == "renamed" && record.average == 256, "average rate")
+    try require(DownloadRecord(job: job, finished: now).average == nil, "zero interval")
+  }
+}
+
+extension TransferChecks {
+  @MainActor static func checkJournalOrdering() async throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try fm.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? fm.removeItem(at: root) }
+    let file = root.appendingPathComponent("queue.json")
+    let writer = JournalWriter(root: root)
+    var job = TransferJob(hash: "test", title: "fixture")
+    job.selected = Set(0..<50_000)
+    job.phase = .downloading
+    let progress = Journal(jobs: [job], settings: QueueSettings(), pendingRemovals: nil,
+      active: [ActiveTransfer(id: job.id, metrics: nil)], privateStaging: true, history: nil)
+    job.phase = .paused
+    let stopped = Journal(jobs: [job], settings: QueueSettings(), pendingRemovals: nil,
+      active: nil, privateStaging: true, history: nil)
+    // The next MainActor turn commits a pause while progress is on the writer.
+    let finalCommit = Task { @MainActor in try writer.commit(stopped) }
+    try await writer.progress(progress)
+    try await finalCommit.value
+    let saved = try JSONDecoder().decode(Journal.self, from: Data(contentsOf: file))
+    try require(saved.active == nil && saved.jobs.first?.phase == .paused, "stale progress after stop")
+    try fm.removeItem(at: file)
+    try fm.createDirectory(at: file, withIntermediateDirectories: false)
+    do {
+      try await writer.progress(progress)
+      throw TransferError("failed journal write reported success")
+    } catch is OperationFailure {}
+    try fm.removeItem(at: file)
+    try writer.commit(stopped)
+    print("OK: progress ordered before stop, journal failure and retry")
+  }
+
+  @MainActor static func journalTrial() async throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try fm.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? fm.removeItem(at: root) }
+    let queueFile = root.appendingPathComponent("queue.json")
+    struct Fixture: Encodable {
+      let jobs: [TransferJob]
+      let settings = QueueSettings()
+      let privateStaging = true
+    }
+    var job = TransferJob(hash: "fixture", title: "fixture")
+    job.phase = .paused
+    job.selected = Set(0..<50_000)
+    try JSONEncoder().encode(Fixture(jobs: [job])).write(to: queueFile)
+    let queue = TransferQueue(root: root)
+    queue.load()
+    try require(queue.loaded && queue.jobs.first?.selected.count == 50_000, "benchmark setup")
+    for busy in [false, true] {
+      let writer = Task.detached {
+        guard busy else { return }
+        let block = Data(repeating: 0x61, count: 4 << 20)
+        for _ in 0..<64 {
+          if Task.isCancelled { break }
+          try DurableFile.replace(block, at: root.appendingPathComponent("load"))
+        }
+      }
+      try await Task.sleep(for: .milliseconds(10))
+      var times = [Duration]()
+      for _ in 0..<20 {
+        let start = ContinuousClock.now
+        queue.checkpoint()
+        times.append(start.duration(to: .now))
+        await Task.yield()
+      }
+      writer.cancel()
+      try await writer.value
+      try require(queue.notice == nil, "checkpoint failed")
+      times.sort()
+      print("checkpoint 50k, competing writer=\(busy), n=20, median=\(times[9]), p95=\(times[18]), max=\(times[19])")
+    }
+  }
+}

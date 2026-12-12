@@ -284,6 +284,7 @@ final class AppCommandsState {
   var showInspector = false
   var inspectorTab: InspectorTab = .overview
   var showTorrentPicker = false
+  var showHistory = false
   var showMagnetSheet = false
   var magnetInput = ""
   var publicMagnet = false

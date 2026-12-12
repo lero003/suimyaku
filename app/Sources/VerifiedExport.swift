@@ -357,7 +357,7 @@ enum VerifiedExport {
     TransferError("保存先に同名の項目があります（\(step), errno \(EEXIST)）。別の名前または保存先を選択してください。")
   }
 
-  private static func quarantine(_ fd: Int32) throws {
+  static func quarantine(_ fd: Int32) throws {
     func present() -> Bool {
       var bytes = [UInt8](repeating: 0, count: 4096)
       let count = bytes.withUnsafeMutableBytes {

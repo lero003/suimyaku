@@ -210,7 +210,9 @@ struct QueuePreferencesView: View {
             .uiFont(.caption)
             .foregroundStyle(.red)
         } else if hasNetworkChanges && queue.hasWorkers {
-          Label("適用すると稼働中の転送が一時的に再接続します", systemImage: "info.circle")
+          Label(networkDraft?.requiresReconnect(from: queue.settings) == true
+            ? "接続設定の変更により稼働中の転送が再接続します"
+            : "帯域上限は転送を止めずに反映されます", systemImage: "info.circle")
             .uiFont(.caption)
             .foregroundStyle(.secondary)
         } else {

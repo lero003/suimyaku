@@ -281,7 +281,7 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 				case <-time.After(35 * time.Millisecond):
 				}
 				select {
-				case ops <- request{JobID: "job", Op: "status"}:
+				case ops <- request{JobID: "job", Op: "status", Limits: &bandwidth{512 * 1024, 128 * 1024}}:
 				case <-ctx.Done():
 					t.Fatal(ctx.Err())
 				}

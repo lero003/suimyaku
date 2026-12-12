@@ -217,6 +217,15 @@ private struct SuimyakuCommands: Commands {
 
       Divider()
 
+      Button("ダウンロード履歴…") {
+        commands.openMainWindow?()
+        commands.showHistory = true
+      }
+      .keyboardShortcut("h", modifiers: [.command, .shift])
+      .disabled(commands.showHistory)
+
+      Divider()
+
       Button("削除…") {
         commands.requestDeleteSelected()
       }
