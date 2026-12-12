@@ -166,6 +166,7 @@ func TestPerWorkerConnectionLoad(t *testing.T) {
 		cfg.NoDHT, cfg.DisablePEX, cfg.DisableWebseeds, cfg.DisableWebtorrent, cfg.NoDefaultPortForwarding = true, true, true, true, true
 		if !configureLoad(cfg, test.load, test.restricted) || cfg.EstablishedConnsPerTorrent != test.established ||
 			cfg.HalfOpenConnsPerTorrent != test.attempts || cfg.TotalHalfOpenConns != test.attempts ||
+			cfg.SuimyakuPipeline != (test.load == "high") || cfg.MaxUnverifiedBytes != 64<<20 ||
 			cfg.MaxPendingIncomingHandshakes != 5 || cfg.MaxPendingIncomingHandshakesPerIp != 8 ||
 			!cfg.NoDHT || !cfg.DisablePEX || !cfg.DisableWebseeds || !cfg.DisableWebtorrent || !cfg.NoDefaultPortForwarding || cfg.PieceHashersPerTorrent != 2 {
 			t.Fatalf("incorrect load %+v", test)
@@ -203,7 +204,7 @@ func (p *recoveryPieces) setHigh(i int, high bool) {
 	}
 }
 
-func allAdvertised() *roaring.Bitmap { return nil }
+func allAdvertised() (*roaring.Bitmap, bool) { return nil, true }
 
 func TestRequestRecoveryDebounce(t *testing.T) {
 	var r requestRecovery
@@ -282,9 +283,9 @@ func TestRecoveryAdvertised(t *testing.T) {
 	}}
 	at := func(seconds, first int, bytes int64) int {
 		return r.poll(now.Add(time.Duration(seconds)*time.Second), bytes, 0, first,
-			[]pieceSpan{{0, 100}, {520, 900}, {1000, 1100}}, p, func() *roaring.Bitmap {
+			[]pieceSpan{{0, 100}, {520, 900}, {1000, 1100}}, p, func() (*roaring.Bitmap, bool) {
 				count++
-				return have
+				return have, true
 			})
 	}
 	if at(0, 0, 0)+at(5, 0, 0) != 0 || count != 0 {
@@ -320,11 +321,11 @@ func TestEarlyWindow(t *testing.T) {
 		r := requestRecovery{earlyMax: 448 - 64}
 		at := func(ms int) int {
 			return r.poll(now.Add(time.Duration(ms)*time.Millisecond), 0, 0, 0,
-				[]pieceSpan{{0, 448}}, p, func() *roaring.Bitmap {
+				[]pieceSpan{{0, 448}}, p, func() (*roaring.Bitmap, bool) {
 					if n == 448 {
-						return nil
+						return nil, true
 					}
-					return have
+					return have, true
 				})
 		}
 		if at(0)+at(749) != 0 {
@@ -357,7 +358,7 @@ func TestRecoveryRetiresCompletedBatch(t *testing.T) {
 	r := requestRecovery{earlyMax: 2}
 	at := func(ms int, n int64) int {
 		return r.poll(start.Add(time.Duration(ms)*time.Millisecond), n, 0, 0, []pieceSpan{{0, 100}},
-			p, func() *roaring.Bitmap { return have })
+			p, func() (*roaring.Bitmap, bool) { return have, true })
 	}
 	if at(0, 0) != 0 || at(800, 0) != 2 || at(1600, 1) != 0 || len(p.restored) != 0 {
 		t.Fatal("premature restoration")

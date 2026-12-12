@@ -46,6 +46,11 @@ def main():
             archive.extractall(work)
         engine = work / "torrent"
         (work / f"{MODULE}@{VERSION}").rename(engine)
+        patch(engine / "config.go", "9e3d4809ff869304e610f3781e969366977899d93adda8a31669e9d476616148",
+              "MaxUnverifiedBytes int64", "MaxUnverifiedBytes int64\n\tSuimyakuPipeline bool")
+        patch(engine / "peerconn.go", "9755ce4e6889097f7ccf0c9b419e36207b095180f3ad76e16ccb1b07a73a0841",
+              'if c.isLowOnRequests() {\n\t\t\t\tc.onNeedUpdateRequests("Peer.receiveChunk deleted request")',
+              'if c.isLowOnRequests() || (requested && c.suimyakuRefill()) {\n\t\t\t\tc.onNeedUpdateRequests("Peer.receiveChunk deleted request")')
         patch(engine / "requesting.go", "37411dbbf2bbbd257b50363dd789def3d524c605d2209d32ccb95a67109fcf03",
               "existing := t.requestingPeer(req)",
               """existing := t.requestingPeer(req)

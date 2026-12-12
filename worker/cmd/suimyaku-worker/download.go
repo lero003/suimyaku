@@ -398,6 +398,9 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		if plan.ConnectionLoad != "low" {
 			fd.limit = 64
 		}
+		if plan.ConnectionLoad == "high" {
+			fd.hashBuffers = make(chan []byte, 2)
+		}
 	}
 	if input.seed {
 		s, ok := store.(*fdStore)
@@ -581,6 +584,8 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		}
 	}
 	var recovery requestRecovery
+	var lastRefresh time.Time
+	var refreshedComplete int
 	source := recoverySource{t, fd}
 	// Even if every completed or advertised piece belongs to our selection,
 	// can the remaining unavailable pieces fill the entire request window?
@@ -681,7 +686,13 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 				first = incomplete.BeginPieceIndex()
 			}
 			recovery.earlyMax = earlyMax - stats.PiecesComplete
-			recovery.poll(time.Now(), status.Downloaded, latest.Down, first, spans, source, t.SuimyakuAvailable)
+			now := time.Now()
+			if cfg.SuimyakuPipeline && stats.ActivePeers > 1 && stats.PiecesComplete > refreshedComplete &&
+				status.Downloaded > 0 && now.Sub(lastRefresh) >= 750*time.Millisecond {
+				t.SuimyakuRefreshIdle()
+				lastRefresh, refreshedComplete = now, stats.PiecesComplete
+			}
+			recovery.poll(now, status.Downloaded, latest.Down, first, spans, source, t.SuimyakuAvailable)
 		}
 		// A final tracker error may race the last piece or the next IPC poll.
 		// Give verified selected data precedence over a switch to another client.

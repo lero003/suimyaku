@@ -1,6 +1,34 @@
 import Foundation
 
 extension TransferChecks {
+  @MainActor static func checkIdlePoll() async throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try fm.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? fm.removeItem(at: root) }
+    let queue = TransferQueue(root: root.appendingPathComponent("journal"))
+    try queue.applySettings(QueueSettings(discovery: false))
+    queue.setPresentation(visible: false, peerDetail: nil)
+    let input = root.appendingPathComponent("idle.torrent")
+    let data = hybrid(Data([1, 2, 3]))
+    try data.write(to: input)
+    let id = try await queue.importTorrent(input)
+    try await queue.configure(id, metadata: TorrentMetadata(data), selection: [0], folder: root, up: 0, down: 0)
+    try await wait(queue, id: id) { _ in (queue.metrics[id]?.waitingSeconds ?? 0) >= 38 }
+    let samples = queue.speeds[id]?.samples ?? []
+    let initial = samples.prefix(10).map(\.elapsed)
+    let idle = samples.suffix(3).map(\.elapsed)
+    try require(initial.count == 10 && initial.allSatisfy { $0 < 1.6 } && idle.allSatisfy { $0 >= 2.3 },
+      "unexpected idle polling intervals")
+    queue.setPresentation(visible: true, peerDetail: nil)
+    try await wait(queue, id: id) { _ in queue.speeds[id]?.samples.last?.id != samples.last?.id }
+    try require((queue.speeds[id]?.samples.last?.elapsed ?? 10) < 1.6, "foreground wake delayed")
+    queue.pause(id)
+    try await wait(queue, id: id) { _ in !queue.hasWorkers }
+    try await queue.remove(id, staging: true)
+    print("OK: hidden peerless polling seconds", initial.reduce(0, +) / 10, idle.reduce(0, +) / 3)
+  }
+
   // One long-lived queue, no tracker or discovery. Supply the missing bytes
   // locally while paused, so the normal resume, verification and export paths run.
   @MainActor static func soak(seconds: Int, idle: Int) async throws {

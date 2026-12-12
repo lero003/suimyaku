@@ -85,6 +85,7 @@ type fdEntry struct {
 }
 
 type fdStore struct {
+	hashBuffers  chan []byte
 	fresh        bool
 	diagnostics  atomic.Pointer[ioCounters]
 	seed         bool
@@ -134,7 +135,13 @@ func (s *fdStore) OpenTorrent(ctx context.Context, info *metainfo.Info, _ metain
 	}
 	stop := context.AfterFunc(ctx, func() { s.socket.Close(); s.close() })
 	return storage.TorrentImpl{
-		Piece: func(p metainfo.Piece) storage.PieceImpl { return fdPiece{s, p} },
+		Piece: func(p metainfo.Piece) storage.PieceImpl {
+			f := fdPiece{s, p}
+			if s.hashBuffers != nil && p.Length() > 32<<10 {
+				return bufferedPiece{f}
+			}
+			return f
+		},
 		CloseWriters: func() error {
 			s.mu.Lock()
 			defer s.mu.Unlock()
@@ -288,6 +295,31 @@ func (s *fdStore) release(e *fdEntry, c *ioCounters) {
 type fdPiece struct {
 	s *fdStore
 	p metainfo.Piece
+}
+
+// Only change the read granularity for the engine's hash pass. Read back
+// through the same FD grants, padding and file boundaries on every pass.
+type bufferedPiece struct{ fdPiece }
+
+func (f bufferedPiece) WriteTo(w io.Writer) (int64, error) {
+	var buf []byte
+	select {
+	case buf = <-f.s.hashBuffers:
+	default:
+		buf = make([]byte, 256<<10)
+	}
+	defer func() {
+		select {
+		case f.s.hashBuffers <- buf:
+		default:
+		}
+	}()
+	size := f.p.Length()
+	n, err := io.CopyBuffer(w, io.NewSectionReader(f, 0, size), buf)
+	if err == nil && n != size {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
 }
 
 func (f fdPiece) MarkComplete() error    { return f.mark(true) }

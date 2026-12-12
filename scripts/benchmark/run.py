@@ -64,6 +64,9 @@ class Peer(socketserver.StreamRequestHandler):
         if getattr(self.server, "delayed", False):
             time.sleep(14)
         self.wfile.write(struct.pack(">IB", 1, 1))
+        self.send_blocks()
+
+    def send_blocks(self):
         sent = 0
         start = time.monotonic()
         while hasattr(self.server, "bits") or sent < COUNT * MIB:
@@ -188,7 +191,7 @@ def sample(app, fixtures, peers, hidden, options):
                         fd_samples.append((sum(counts.values()), len(groups["worker"])))
                 if fast:
                     for key, v in groups["worker"].items():
-                        snapshots.append((t, key, v.footprint / MIB, (v.user + v.system) * factor))
+                        snapshots.append((t, key, v.footprint / MIB, (v.user + v.system) * factor, v.interrupt_wakeups))
                 elif len(groups["worker"]) == jobs:
                     counts = tools["descriptors"](pid for group in groups.values() for pid, _ in group)
                     group = {**groups["main"], **groups["worker"]}
@@ -253,7 +256,8 @@ def sample(app, fixtures, peers, hidden, options):
         for i, key in enumerate(keys):
             rows = [row for row in snapshots if row[1] == key]
             print("worker", i, "sampled peak MiB", round(max(r[2] for r in rows), 2),
-                  "sampled CPU s", round(rows[-1][3] - rows[0][3], 3))
+                  "sampled CPU s", round(rows[-1][3] - rows[0][3], 3),
+                  "interrupt wakeups", rows[-1][4] - rows[0][4])
         return
     print("phase s MiB main_cpu_pct worker_cpu_pct peak_MiB max_FDs pkg_idle_wakeups/s interrupt_wakeups/s cpu_s/100MiB"
           " main_median_MiB main_peak_MiB worker_median_MiB worker_peak_MiB total_median_MiB")
@@ -302,10 +306,10 @@ def run(app, hidden=False, jobs=1, options=(), sources=1):
         sample(app, fixtures, peers, hidden, options)
 
 
-def swarm(stack, jobs, options, sources, inbound=False):
+def swarm(stack, jobs, options, sources, inbound=False, peer_class=Peer):
     fixtures, peers = [], []
     for index in range(jobs):
-        group = [stack.enter_context(socketserver.ThreadingTCPServer(LOCAL, Peer)) for _ in range(sources)]
+        group = [stack.enter_context(socketserver.ThreadingTCPServer(LOCAL, peer_class)) for _ in range(sources)]
         if "--tail" in options:
             prefix = stack.enter_context(socketserver.ThreadingTCPServer(LOCAL, Peer))
             prefix.finished = threading.Event()
@@ -352,6 +356,7 @@ def swarm(stack, jobs, options, sources, inbound=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", type=Path)
+    parser.add_argument("--high", action="store_true", help="high connection load in supported builds")
     parser.add_argument("--hidden", action="store_true", help="hide the window instead of minimizing it")
     parser.add_argument("--jobs", type=int, choices=(1, 3, 8), default=1, help="concurrent 192 MiB downloads")
     parser.add_argument("--list", action="store_true", help="leave the inspector closed")
@@ -383,5 +388,5 @@ if __name__ == "__main__":
         parser.error("--split requires multiple sources")
     if args.uncapped and args.wait or args.sources > 1 and not args.uncapped:
         parser.error("multiple sources require --uncapped, incompatible with --wait")
-    options = [flag for flag in ("--list", "--reduced", "--wait", "--uncapped", "--sharing", "--split", "--steady", "--many", "--tail") if getattr(args, flag[2:])]
+    options = [flag for flag in ("--high", "--list", "--reduced", "--wait", "--uncapped", "--sharing", "--split", "--steady", "--many", "--tail") if getattr(args, flag[2:])]
     run(args.app.resolve(), args.hidden, args.jobs, options, args.sources)

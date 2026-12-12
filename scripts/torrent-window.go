@@ -3,6 +3,19 @@ package torrent
 
 import "github.com/RoaringBitmap/roaring/v2"
 
+// Start replenishing a busy connection before the last blocks arrive.
+// Keep the engine's ramp-up, remote queue, cancellation and storage limits.
+func (c *PeerConn) suimyakuRefill() bool {
+	cfg := c.t.cl.config
+	if !cfg.SuimyakuPipeline {
+		return false
+	}
+	limit := c.nominalMaxRequests()
+	return limit >= 64 && c.wireState.NumRequests() == min(limit/2, 128) &&
+		c.wireState.NumCancelled() == 0 &&
+		!c.wireState.PeerChoking() && limiting(cfg.DownloadRateLimiter) == nil
+}
+
 // One torrent per Suimyaku worker. Called with the torrent lock held, at
 // request admission and again for late replies to cancelled requests.
 // A normal reply removes its request before acceptChunk adds the dirty bit
@@ -49,7 +62,7 @@ func (t *Torrent) suimyakuFits(req RequestIndex, free int64) bool {
 
 // Only used on stalled scans. Prefer peers currently permitting requests.
 // If all are choking, retain advertised pieces to allow expressing interest.
-func (t *Torrent) SuimyakuAvailable() *roaring.Bitmap {
+func (t *Torrent) SuimyakuAvailable() (*roaring.Bitmap, bool) {
 	t.rLockDomain()
 	defer t.rUnlockDomain()
 	ready, other := roaring.New(), roaring.New()
@@ -64,12 +77,36 @@ func (t *Torrent) SuimyakuAvailable() *roaring.Bitmap {
 		target.Or(c.newPeerPieces())
 	}
 	ready.AndNot(&t._completedPieces.Bitmap)
-	if ready.IsEmpty() {
+	permitted := !ready.IsEmpty()
+	if !permitted {
 		other.AndNot(&t._completedPieces.Bitmap)
 		ready = other
 	}
 	if ready.GetCardinality()+t._completedPieces.GetCardinality() == uint64(t.numPieces()) {
-		return nil
+		return nil, permitted
 	}
-	return ready
+	return ready, permitted
+}
+
+// A verification can move previously unreachable pieces into the window.
+// Only reconsider idle peers, leaving outstanding requests untouched.
+func (t *Torrent) SuimyakuRefreshIdle() {
+	t.lockDomain()
+	defer t.unlockDomain()
+	if !t.cl.config.SuimyakuPipeline || t.closed.IsSet() || t.dataDownloadDisallowed.Bool() || t.suimyakuFreeBlocks() <= 0 ||
+		limiting(t.cl.config.DownloadRateLimiter) != nil {
+		return
+	}
+	left := 8
+	for c := range t.conns {
+		if c.wireState == nil || !c.isLowOnRequests() || c.wireState.PeerChoking() || !c.peerHasWantedPieces() {
+			continue
+		}
+		// Use the engine’s no-steal path for this opportunistic refill.
+		c.onNeedUpdateRequests(peerUpdateRequestsPeerCancelReason)
+		left--
+		if left == 0 {
+			break
+		}
+	}
 }

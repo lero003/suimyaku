@@ -649,6 +649,10 @@ import os
         try await checkFileDescriptors()
         return
       }
+      if args.count == 2, args[1] == "--idle-poll" {
+        try await checkIdlePoll()
+        return
+      }
       if args.count == 4, args[1] == "--soak", let seconds = Int(args[2]), let idle = Int(args[3]) {
         try await soak(seconds: seconds, idle: idle)
         return

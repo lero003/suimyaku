@@ -3,7 +3,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha1"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -435,6 +437,77 @@ func TestFDDelayedGrant(t *testing.T) {
 				var data [4]byte
 				if _, err := cold.ReadAt(data[:], 0); err != nil || data != [4]byte{} || len(s.lru) != 0 {
 					t.Fatal("late grant kept or written", err)
+				}
+			}
+		})
+	}
+}
+
+func TestBufferedHashRead(t *testing.T) {
+	dir := t.TempDir()
+	const size = 512 << 10
+	last := fixtureFD(t, dir, size)
+	s := startFDStore(t, 1, []*os.File{fixtureFD(t, dir, size-5), nil, last}, 1)
+	s.hashBuffers = make(chan []byte, 2)
+	info := metainfo.Info{PieceLength: size, Pieces: make([]byte, 40),
+		Files: []metainfo.FileInfo{{Length: size - 5}, {Length: 3}, {Length: size}}}
+	info.Files[1].Attr = "p"
+	store, err := storage.NewClient(s).OpenTorrent(t.Context(), &info, metainfo.Hash{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for i := range 2 {
+		piece := store.Piece(info.Piece(i))
+		data := bytes.Repeat([]byte{byte(1 + i)}, int(info.Piece(i).Length()))
+		if _, err := piece.WriteAt(data, 0); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			clear(data[size-5 : size-2])
+		}
+		var out bytes.Buffer
+		if n, err := piece.WriteTo(&out); err != nil || n != int64(len(data)) || !bytes.Equal(out.Bytes(), data) {
+			t.Fatal(i, n, err)
+		}
+	}
+	if len(s.hashBuffers) != 1 {
+		t.Fatal("expected reuse")
+	}
+	if err := last.Truncate(3); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := store.Piece(info.Piece(1)).WriteTo(sha1.New()); n != 1 || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatal("short hash read", n, err)
+	}
+}
+
+func BenchmarkFDHashRead(b *testing.B) {
+	const size = 1 << 20
+	for _, load := range []string{"standard", "high"} {
+		b.Run(load, func(b *testing.B) {
+			fd := fixtureFD(b, b.TempDir(), size)
+			if _, err := fd.WriteAt(bytes.Repeat([]byte{1}, size), 0); err != nil {
+				b.Fatal(err)
+			}
+			s := startFDStore(b, 1, []*os.File{fd}, 64)
+			if load == "high" {
+				s.hashBuffers = make(chan []byte, 2)
+			}
+			info := metainfo.Info{Name: "sample", Length: size, PieceLength: size, Pieces: make([]byte, 20)}
+			store, err := storage.NewClient(s).OpenTorrent(b.Context(), &info, metainfo.Hash{})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer store.Close()
+			piece := store.Piece(info.Piece(0))
+			h := sha1.New()
+			b.SetBytes(size)
+			b.ReportAllocs()
+			for b.Loop() {
+				h.Reset()
+				if n, err := piece.WriteTo(h); err != nil || n != size {
+					b.Fatal(n, err)
 				}
 			}
 		})

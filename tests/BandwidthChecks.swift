@@ -3,6 +3,24 @@ import Foundation
 extension TransferChecks {
   @MainActor static func checkPollCancellation() async throws {
     let poll = WorkerPoll()
+    for seconds in [29, 30] {
+      for peers in [0, 1] {
+        for hidden in [false, true] {
+          for capped in [false, true] {
+            for progress in [false, true] {
+              let metrics = TransferMetrics(peers: peers, waitingSeconds: Int64(seconds))
+              poll.updateIdleWait(hidden: hidden, metrics: metrics, progressed: progress, unlimited: !capped)
+              try require(poll.relaxed == (seconds == 30 && peers == 0 && hidden && !progress && !capped),
+                "wrong status polling interval")
+            }
+          }
+        }
+      }
+    }
+    poll.updateIdleWait(hidden: true, metrics: TransferMetrics(waitingSeconds: 30), progressed: false, unlimited: true)
+    poll.resumePolling()
+    try require(!poll.relaxed, "foreground did not reset polling")
+    try await poll.wait()
     poll.request()
     poll.request()
     try await poll.wait()
@@ -14,6 +32,7 @@ extension TransferChecks {
     } catch is CancellationError {}
     for cancel in [false, true] {
       for request in [false, true] where cancel || request {
+        poll.updateIdleWait(hidden: true, metrics: TransferMetrics(waitingSeconds: 30), progressed: false, unlimited: true)
         let waiting = Task { try await poll.wait() }
         let deadline = ContinuousClock.now + .milliseconds(600)
         while !poll.isWaiting && ContinuousClock.now < deadline { await Task.yield() }

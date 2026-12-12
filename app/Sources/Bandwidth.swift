@@ -149,11 +149,25 @@ enum ConnectionLoad: String, CaseIterable, Codable, Sendable {
 @MainActor final class WorkerPoll {
   private var requested = false
   private var sleeper: Task<Void, Error>?
+  private(set) var relaxed = false
+
+  // Only the controller sleeps longer. Peer discovery and network I/O
+  // continue independently. A control request always interrupts the wait.
+  func updateIdleWait(hidden: Bool, metrics: TransferMetrics, progressed: Bool, unlimited: Bool) {
+    relaxed = hidden && unlimited && !progressed && metrics.peers == 0
+      && (metrics.waitingSeconds ?? 0) >= 30 && metrics.trackerState != "retrying"
+  }
+
+  func resumePolling() {
+    guard relaxed else { return }
+    request()
+  }
   #if SUIMYAKU_CHECKS || FD_CHECKS
     var isWaiting: Bool { sleeper != nil }
   #endif
 
   func request() {
+    relaxed = false
     if let sleeper { sleeper.cancel() }
     else { requested = true }
   }
@@ -164,7 +178,8 @@ enum ConnectionLoad: String, CaseIterable, Codable, Sendable {
       requested = false
       return
     }
-    let delay = Task { try await Task.sleep(for: .milliseconds(800)) }
+    let interval: Duration = relaxed ? .milliseconds(2400) : .milliseconds(800)
+    let delay = Task { try await Task.sleep(for: interval) }
     sleeper = delay
     defer { sleeper = nil }
     await withTaskCancellationHandler {

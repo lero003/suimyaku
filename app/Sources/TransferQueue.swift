@@ -203,6 +203,7 @@ final class TransferQueue {
 
   func setPresentation(visible: Bool, peerDetail: UUID?) {
     if windowVisible && !visible { lastDisplay = .now }
+    if visible && !windowVisible { for poll in polls.values { poll.resumePolling() } }
     windowVisible = visible
     peerDetailID = visible ? peerDetail : nil
     if visible { flushDisplay() }
@@ -907,6 +908,7 @@ final class TransferQueue {
   func connectionChanged(available: Bool, now: SuspendingClock.Instant = .now) {
     guard !terminating else { return }
     let eligible = networkJobs.filter { job($0)?.phase == .downloading && lastTick[$0] != nil }
+    if available { for id in eligible { polls[id]?.resumePolling() } }
     recovery.changed(eligible: available ? eligible : [], now: now)
   }
 
@@ -1775,6 +1777,8 @@ final class TransferQueue {
     let retrying = status.result == "retryTracker"
     let completed = retrying ? jobs[i].completed : (session != nil ? job.total : status.Completed)
     let jobsChanged = jobs[i].completed != completed || down != 0 || up != 0
+    polls[job.id]?.updateIdleWait(hidden: !windowVisible, metrics: next, progressed: jobsChanged,
+      unlimited: applied?.down == 0 && applied?.up == 0 && settings.daily == nil)
     if recovery.shouldReconnect(job.id, progressed: jobsChanged, peers: status.Peers,
       tracker: retrying ? "retrying" : status.TrackerState, now: now) {
       // Normal teardown waits for the worker before reusing its port and slot.

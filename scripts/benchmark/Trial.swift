@@ -28,6 +28,7 @@ func runTrial(_ queue: TransferQueue, _ commands: AppCommandsState) async {
     let reduced = CommandLine.arguments.contains("--reduced")
     var settings = QueueSettings(concurrency: fixtures.count, discovery: false, peerEncryption: .disabled)
     if sharing { settings.downKiB = 30 * 1024 }
+    if CommandLine.arguments.contains("--high") { settings.connectionLoad = .high }
     settings.reduceUpdates = reduced
     try queue.applySettings(settings)
     var trials: [(UUID, TorrentMetadata)] = []

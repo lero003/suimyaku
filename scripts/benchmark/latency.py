@@ -1,0 +1,90 @@
+"""Pipeline local TCP replies with a fixed minimum request delay and a per-peer rate."""
+import argparse
+from contextlib import ExitStack
+from pathlib import Path
+import plistlib
+import queue
+import socket
+import struct
+import threading
+import time
+
+import run
+
+
+class DelayedPeer(run.Peer):
+    def send_blocks(self):
+        # Continue reading while previous replies are in flight. Sleeping once per
+        # message in the read loop would incorrectly serialize the whole link.
+        pending = queue.Queue(maxsize=1024)
+        done = threading.Event()
+
+        def receive():
+            try:
+                while True:
+                    header = self.rfile.read(4)
+                    if not header:
+                        break
+                    size, = struct.unpack(">I", header)
+                    if size > 65536:
+                        raise ValueError
+                    msg = self.rfile.read(size)
+                    if not msg.startswith(b"\x06"):
+                        continue
+                    index, offset, count = struct.unpack(">III", msg[1:])
+                    if (index >= run.COUNT or not self.server.bits[index // 8] & (128 >> (index % 8))
+                            or count != 16384 or offset % count or offset + count > run.MIB):
+                        raise ValueError
+                    pending.put_nowait((time.monotonic() + self.delay, index, offset, count))
+            except (struct.error, queue.Full, ValueError):
+                self.server.wrong.set()
+            except OSError:
+                pass
+            finally:
+                done.set()
+
+        reader = threading.Thread(target=receive, daemon=True)
+        reader.start()
+        end = 0
+        while not done.is_set() and not self.stop.is_set():
+            try:
+                due, index, offset, count = pending.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            end = max(due, end) + count / self.rate
+            delay = end - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            if not hasattr(self.server, "first"):
+                self.server.first = time.monotonic()
+            self.wfile.write(struct.pack(">IBII", count + 9, 7, index, offset) + self.piece(index)[offset:offset+count])
+            with self.server.lock:
+                self.server.blocks.setdefault(index, []).append((offset, offset + count))
+                self.server.sent += count
+                self.server.last = time.monotonic()
+        try:
+            self.connection.shutdown(socket.SHUT_RD)
+        except OSError:
+            pass
+        reader.join(timeout=1)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("app", type=Path)
+    parser.add_argument("--high", action="store_true")
+    parser.add_argument("--delay-ms", type=int, default=50, choices=range(0, 151), metavar="MS")
+    parser.add_argument("--rate", type=int, default=48, choices=range(4, 257), metavar="MIB/S")
+    parser.add_argument("--sources", type=int, default=1, choices=(1, 2, 4))
+    args = parser.parse_args()
+    app = args.app.resolve()
+    with (app / "Contents/Info.plist").open("rb") as f:
+        if plistlib.load(f)["CFBundleIdentifier"] != "dev.suimyaku.localbench":
+            raise SystemExit("Use only the disposable trial build")
+    DelayedPeer.stop = threading.Event()
+    DelayedPeer.delay, DelayedPeer.rate = args.delay_ms / 1000, args.rate * run.MIB
+    options = ["--split", "--uncapped"] + (["--high"] if args.high else [])
+    with ExitStack() as stack:
+        fixtures, peers = run.swarm(stack, 1, options, args.sources, peer_class=DelayedPeer)
+        stack.callback(DelayedPeer.stop.set)
+        run.sample(app, fixtures, peers, True, options)

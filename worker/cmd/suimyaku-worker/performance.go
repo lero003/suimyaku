@@ -132,6 +132,7 @@ func configureLoad(cfg *torrent.ClientConfig, load string, restricted bool) bool
 			cfg.HalfOpenConnsPerTorrent = 8
 		}
 	case "high":
+		cfg.SuimyakuPipeline = true
 		if !restricted {
 			cfg.HalfOpenConnsPerTorrent = 25
 		}
@@ -182,6 +183,7 @@ type requestRecovery struct {
 	earlyMax              int
 	early                 bool
 	exhausted             *roaring.Bitmap
+	wasPermitted          bool
 }
 
 type pieceRequests interface {
@@ -246,7 +248,7 @@ func (r *requestRecovery) rewind(first int, spans []pieceSpan) {
 // MaxUnverifiedBytes even if this peer has no blocks to offer. On a stall,
 // move a bounded batch of advertised pieces ahead of that gap. Keep the
 // engine's unverified window, selection and download permission unchanged.
-func (r *requestRecovery) poll(now time.Time, bytes int64, limit, first int, spans []pieceSpan, t pieceRequests, advertised func() *roaring.Bitmap) int {
+func (r *requestRecovery) poll(now time.Time, bytes int64, limit, first int, spans []pieceSpan, t pieceRequests, advertised func() (*roaring.Bitmap, bool)) int {
 	if first < 0 || (limit > 0 && limit < 16<<10) {
 		r.restore(t)
 		*r = requestRecovery{}
@@ -276,11 +278,16 @@ func (r *requestRecovery) poll(now time.Time, bytes int64, limit, first int, spa
 	if len(spans) == 0 {
 		return 0
 	}
-	have := advertised()
+	have, permitted := advertised()
+	// A late unchoke can make the same advertised pieces usable. Remember
+	// the transition even if an unchanged stall is in its 30-second backoff.
+	justPermitted := permitted && !r.wasPermitted
+	r.wasPermitted = permitted
 	if r.attempts >= 3 || r.span == len(spans) {
 		// Don't continually retry an unchanged stall. Check the actual
 		// ranges, not just the count: peers can swap equally sized sets.
-		if have == r.exhausted || (have != nil && r.exhausted != nil && have.Equals(r.exhausted)) {
+		same := have == r.exhausted || (have != nil && r.exhausted != nil && have.Equals(r.exhausted))
+		if same && !justPermitted {
 			r.next = now.Add(30 * time.Second)
 			return 0
 		}

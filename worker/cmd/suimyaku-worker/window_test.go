@@ -24,7 +24,16 @@ const windowPiece = 1 << 20
 
 // A real engine and real loopback TCP peers. No external discovery or DNS.
 func windowReceiver(t *testing.T, pieces int) (*torrent.Torrent, *atomic.Int64, *atomic.Int64) {
+	return loadReceiver(t, pieces, "standard", 0)
+}
+
+func loadReceiver(t *testing.T, pieces int, load string, down int) (*torrent.Torrent, *atomic.Int64, *atomic.Int64) {
 	cfg := fixtureConfig(t.TempDir(), false)
+	if !configureLoad(cfg, load, true) {
+		t.Fatal(load)
+	}
+	var limits bandwidth
+	limits.configure(cfg, 0, bandwidth{Down: down})
 	cfg.IPBlocklist = fixtureNetwork{}
 	encryptionDisabled.configure(cfg)
 	var held, peak atomic.Int64
@@ -207,7 +216,7 @@ func TestPartialWindow(t *testing.T) {
 		}
 	}
 	windowWait(t, func() bool { return tr.Stats().PiecesComplete == 1 })
-	h := tr.SuimyakuAvailable()
+	h, _ := tr.SuimyakuAvailable()
 	if h == nil || h.GetCardinality() != 63 || h.Contains(uint32(pending[0].Index)) {
 		t.Fatal("completed piece counted again on resume")
 	}
@@ -236,7 +245,7 @@ func TestLatePeerAfterChoke(t *testing.T) {
 	tr.DownloadPieces(0, 128)
 	windowPeer(t, tr, 0, 64, false)
 	windowWait(t, func() bool {
-		h := tr.SuimyakuAvailable()
+		h, _ := tr.SuimyakuAvailable()
 		return h != nil && h.GetCardinality() == 64 && h.Contains(0)
 	})
 	var r requestRecovery
@@ -248,7 +257,7 @@ func TestLatePeerAfterChoke(t *testing.T) {
 	}
 	c, decoder := windowPeer(t, tr, 64, 128, true)
 	windowWait(t, func() bool {
-		h := tr.SuimyakuAvailable()
+		h, _ := tr.SuimyakuAvailable()
 		return h != nil && h.GetCardinality() == 64 && h.Contains(64) && !h.Contains(0)
 	})
 	if at(53) != 0 || at(54) != 64 || r.attempts != 1 {
@@ -272,4 +281,154 @@ func TestLatePeerAfterChoke(t *testing.T) {
 		break
 	}
 	windowWait(t, func() bool { stats := tr.Stats(); return stats.BytesReadUsefulData.Int64() > 0 })
+}
+
+// Unchoking can make a previously useless range actionable without changing
+// its bitmap. Keep the same TCP connection through the retry limit.
+func TestLateUnchokeSameRange(t *testing.T) {
+	tr, _, _ := windowReceiver(t, 128)
+	tr.DownloadPieces(0, 128)
+	conn, decoder := windowPeer(t, tr, 0, 64, false)
+	waitPermission := func(want bool) {
+		t.Helper()
+		windowWait(t, func() bool {
+			h, permitted := tr.SuimyakuAvailable()
+			return permitted == want && h != nil && h.GetCardinality() == 64 && h.Contains(0)
+		})
+	}
+	waitPermission(false)
+	r := requestRecovery{earlyMax: 64}
+	at := func(sec int) int {
+		return r.poll(time.Unix(int64(sec), 0), 0, 0, 0, []pieceSpan{{0, 128}}, recoverySource{Torrent: tr}, tr.SuimyakuAvailable)
+	}
+	if at(0) != 0 || at(1) != 64 || at(7) != 64 || at(13) != 64 || at(19) != 0 || len(r.boosted) != 0 {
+		t.Fatal("unexpected recovery before unchoke")
+	}
+	if _, err := conn.Write((pp.Message{Type: pp.Unchoke}).MustMarshalBinary()); err != nil {
+		t.Fatal(err)
+	}
+	waitPermission(true)
+	if at(48) != 0 || at(49) != 64 || r.attempts != 1 {
+		t.Fatal("missed late unchoke or skipped backoff")
+	}
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		var m pp.Message
+		if err := decoder.Decode(&m); err != nil {
+			t.Fatal(err)
+		}
+		if m.Type != pp.Request {
+			continue
+		}
+		if m.Index >= 64 || m.Length != 16<<10 {
+			t.Fatal(m)
+		}
+		if _, err := conn.Write((pp.Message{Type: pp.Piece, Index: m.Index, Begin: m.Begin, Piece: make([]byte, m.Length)}).MustMarshalBinary()); err != nil {
+			t.Fatal(err)
+		}
+		break
+	}
+	windowWait(t, func() bool { s := tr.Stats(); return s.BytesReadUsefulData.Int64() == 16<<10 })
+}
+
+// v1.66.0 starts with one request and doubles its next batch after each
+// drained queue. At 128 outstanding the nominal ceiling reaches 250.
+func TestPipeline(t *testing.T) {
+	for _, tc := range []struct {
+		load   string
+		down   int
+		refill bool
+	}{
+		{"standard", 0, false}, {"high", 0, true}, {"high", 128 << 20, false},
+	} {
+		tr, _, _ := loadReceiver(t, 32, tc.load, tc.down)
+		tr.DownloadPieces(0, 32)
+		conn, decoder := windowPeer(t, tr, 0, 32, true)
+		request := func() (pp.Message, error) {
+			for {
+				var m pp.Message
+				if err := decoder.Decode(&m); err != nil {
+					return m, err
+				}
+				if m.Type == pp.Request {
+					return m, nil
+				}
+			}
+		}
+		data := make([]byte, 16<<10)
+		for batch := 1; batch <= 128; batch *= 2 {
+			reqs := make([]pp.Message, batch)
+			for i := range reqs {
+				m, err := request()
+				if err != nil || m.Length != 16<<10 {
+					t.Fatal(tc, batch, i, err)
+				}
+				reqs[i] = m
+			}
+			if batch == 128 {
+				reqs = reqs[:3]
+			}
+			for _, m := range reqs {
+				if _, err := conn.Write((pp.Message{Type: pp.Piece, Index: m.Index, Begin: m.Begin, Piece: data}).MustMarshalBinary()); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		windowWait(t, func() bool { s := tr.Stats(); return s.BytesReadUsefulData.Int64() == 130*(16<<10) })
+		conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		_, err := request()
+		if tc.refill && err != nil || !tc.refill && !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatal(tc, err)
+		}
+		conn.Close()
+	}
+}
+
+// The second half is initially outside the 64 MiB window. Verifying a piece
+// in the first half makes piece 64 requestable without any new HAVE or Unchoke message.
+func TestPipelineIdlePeer(t *testing.T) {
+	tr, _, _ := loadReceiver(t, 128, "high", 0)
+	tr.DownloadPieces(0, 128)
+	back, reader := windowPeer(t, tr, 64, 128, true)
+	windowWait(t, func() bool {
+		h, ready := tr.SuimyakuAvailable()
+		return ready && h != nil && h.GetCardinality() == 64
+	})
+	front, requests := windowPeer(t, tr, 0, 64, true)
+	data := make([]byte, 16<<10)
+	var sent [64]int
+	for {
+		var m pp.Message
+		if err := requests.Decode(&m); err != nil {
+			t.Fatal(err)
+		}
+		if m.Type != pp.Request {
+			continue
+		}
+		if m.Index >= 64 || m.Length != 16<<10 {
+			t.Fatal(m)
+		}
+		if _, err := front.Write((pp.Message{Type: pp.Piece, Index: m.Index, Begin: m.Begin, Piece: data}).MustMarshalBinary()); err != nil {
+			t.Fatal(err)
+		}
+		sent[m.Index]++
+		if sent[m.Index] == 64 {
+			break
+		}
+	}
+	windowWait(t, func() bool { return tr.Stats().PiecesComplete >= 1 })
+	tr.SuimyakuRefreshIdle()
+	back.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		var m pp.Message
+		if err := reader.Decode(&m); err != nil {
+			t.Fatal(err)
+		}
+		if m.Type == pp.Request {
+			if m.Index < 64 || m.Length != 16<<10 {
+				t.Fatal(m)
+			}
+			break
+		}
+	}
 }

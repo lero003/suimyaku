@@ -17,8 +17,8 @@ def replace(path, old, new):
 
 
 def build(which, limits=False, io=False):
-    if which not in ("v0.6.0", "v0.8.0", "v0.9.0", "v0.9.1", "v0.9.2", "current", "seed"):
-        raise SystemExit("Expected v0.6.0, v0.8.0, v0.9.0, v0.9.1, v0.9.2, current or seed")
+    if which not in ("v0.6.0", "v0.8.0", "v0.9.0", "v0.9.1", "v0.9.2", "v0.9.3", "current", "seed"):
+        raise SystemExit("Expected v0.6.0, v0.8.0, v0.9.0, v0.9.1, v0.9.2, v0.9.3, current or seed")
     (ROOT / ".build").mkdir(exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=f"trial-{which}-", dir=ROOT / ".build"))
     if which in ("current", "seed"):
@@ -32,8 +32,8 @@ def build(which, limits=False, io=False):
         (work / "src.tar").unlink()
     src = work / "app/Sources"
     if limits:
-        if which not in ("v0.9.1", "v0.9.2", "current"):
-            raise SystemExit("Limits trial requires v0.9.1, v0.9.2 or current")
+        if which not in ("v0.9.1", "v0.9.2", "v0.9.3", "current"):
+            raise SystemExit("Limits trial requires v0.9.1, v0.9.2, v0.9.3 or current")
         shutil.copy(Path(__file__).with_name("LimitsTrial.swift"), src / "SuimyakuApp.swift")
         queue = src / "TransferQueue.swift"
         confirm = next(line for line in queue.read_text().splitlines()
@@ -54,6 +54,9 @@ def build(which, limits=False, io=False):
                 '    if status.result == "ready" {\n      markTrial("ready")')
         replace(src / "TransferQueue.swift", '      try VerifiedExport.run(',
                 '      markTrial("export-\\(job.id)")\n      defer { markTrial("published-\\(job.id)") }\n      try VerifiedExport.run(')
+        if which not in ("v0.9.1", "v0.9.2", "v0.9.3", "current"):
+            replace(src / "Trial.swift", 'if CommandLine.arguments.contains("--high") { settings.connectionLoad = .high }',
+                    'if CommandLine.arguments.contains("--high") { throw ProbeError.request }')
         if which == "v0.6.0":
             replace(src / "Trial.swift", 'settings.reduceUpdates = reduced', 'if reduced { throw ProbeError.request }')
     makefile = work / "Makefile"
@@ -63,8 +66,8 @@ def build(which, limits=False, io=False):
     makefile.write_text(makefile.read_text().replace("dev.suimyaku.review", bundle))
     go = work / "worker/cmd/suimyaku-worker"
     if io:
-        if which not in ("v0.9.1", "v0.9.2", "current"):
-            raise SystemExit("I/O trial requires v0.9.1, v0.9.2 or current")
+        if which not in ("v0.9.1", "v0.9.2", "v0.9.3", "current"):
+            raise SystemExit("I/O trial requires v0.9.1, v0.9.2, v0.9.3 or current")
         # Only the disposable build records every worker from the first poll.
         replace(go / "download.go", "includePeers := false", "includePeers := true")
         replace(go / "download.go", "includePeers = req.IncludePeers", "includePeers = true")
