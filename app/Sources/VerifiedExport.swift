@@ -54,7 +54,6 @@ enum VerifiedExport {
     defer { close(dest) }
     let identity = try FileIdentity(fd: dest)
     if let expectedDestination, !expectedDestination.matches(identity) { throw DestinationUnavailable() }
-    progress(.init(stage: .snapshot, fraction: 0))
     let receiptURL = ExportReceipt.location(privateRoot, id)
     var legacyReceipt: ExportReceipt?
     var verifiedTemporary: ExportReceipt?
@@ -105,10 +104,11 @@ enum VerifiedExport {
       // RENAME_EXCL also enforces this if a name appears during the copy.
       var item = stat()
       if fstatat(dest, name, &item, AT_SYMLINK_NOFOLLOW) == 0 {
-        throw nameConflict(at: "export.check-name")
+        throw OperationFailure("export.check-name", EEXIST)
       }
       guard errno == ENOENT else { throw OperationFailure("export.check-name") }
     }
+    progress(.init(stage: .snapshot, fraction: 0))
     var receipt = ExportReceipt(
       token: UUID(), hash: m.hash, selected: selected, destination: identity, outputName: outputName)
     // Selected files can start or end midway through a v1 piece. Snapshot
@@ -430,17 +430,13 @@ enum VerifiedExport {
     try check()
     try requireSpace(free(), bytes: 0, reserved: reserved)
     guard renameatx_np(base, m.name, dest, name, UInt32(RENAME_EXCL)) == 0 else {
-      if errno == EEXIST { throw nameConflict(at: "export.publish") }
+      if errno == EEXIST { throw OperationFailure("export.publish", EEXIST) }
       if errno == ENOTSUP || errno == EOPNOTSUPP { throw DestinationVolume.exclusiveRenameError }
       throw OperationFailure("export.publish")
     }
     try DurableFile.syncDirectory(dest)
     try DurableFile.syncDirectory(base)
     progress(.init(stage: .publishing, fraction: 1))
-  }
-
-  private static func nameConflict(at step: String) -> TransferError {
-    TransferError("保存先に同名の項目があります（\(step), errno \(EEXIST)）。別の名前または保存先を選択してください。")
   }
 
   @discardableResult

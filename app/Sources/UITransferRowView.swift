@@ -204,8 +204,8 @@ struct TransferRowView: View {
 
   @ViewBuilder
   private var quickAction: some View {
-    if job.phase == .configure {
-      Button("選択…") { onConfigure() }
+    if job.phase == .configure || (job.canRenameAfterConflict && !isRunning) {
+      Button(job.canRenameAfterConflict ? "保存名を変更…" : "選択…") { onConfigure() }
         .buttonStyle(.borderedProminent)
         .controlSize(.small)
         .tint(SuimyakuTheme.stream)

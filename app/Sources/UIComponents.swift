@@ -87,7 +87,7 @@ enum SuimyakuTheme {
     case .seeding: return "シード中"
     case .paused: return job.waitingForVolume == true ? "ドライブ待ち" : "一時停止"
     case .complete: return "保存完了"
-    case .failed: return "停止"
+    case .failed: return job.failureStage.map { "\($0.title)で停止" } ?? "停止"
     }
   }
 }
@@ -526,6 +526,15 @@ struct SecurityPipelineView: View {
   ]
 
   private var activeIndex: Int? {
+    if job.phase == .failed {
+      switch job.failureStage {
+      case .receiving: return 0
+      case .verifying: return 1
+      case .checkingName, .publishingName, .saving: return 2
+      case .cleanup: return 3
+      case .metadata, .rehash, nil: return nil
+      }
+    }
     if job.stagingCleared == true { return 4 }
     switch job.phase {
     case .complete: return 4
@@ -536,8 +545,8 @@ struct SecurityPipelineView: View {
       case .snapshot, .verifying, nil: return 1
       }
     case .seeding: return 2
-    case .metadata, .configure: return nil
-    case .downloading, .queued, .paused, .checking, .failed:
+    case .metadata, .configure, .failed: return nil
+    case .downloading, .queued, .paused, .checking:
       if job.published { return 2 }
       if job.readyToExport == true { return 1 }
       return job.magnet == nil ? 0 : nil
@@ -552,7 +561,9 @@ struct SecurityPipelineView: View {
     VStack(alignment: .leading, spacing: 8) {
       HStack(alignment: .top, spacing: 0) {
         ForEach(stages) { stage in
-          let done = activeIndex.map { stage.id < $0 } ?? false
+          // The destination can fail its preflight before any independent verification.
+          let unconfirmed = stage.id == 1 && (job.failureStage == .checkingName || job.failureStage == .saving)
+          let done = !unconfirmed && (activeIndex.map { stage.id < $0 } ?? false)
           let current = stage.id == activeIndex && job.phase != .queued && job.phase != .paused
           let failedHere = current && job.phase == .failed
           let color: Color =
@@ -602,6 +613,9 @@ struct SecurityPipelineView: View {
               .padding(.top, 11)
           }
         }
+      }
+      if job.phase == .failed, job.failureStage == nil {
+        Text("停止した工程は不明です。").uiFont(.caption).foregroundStyle(.secondary)
       }
     }
     .padding(.vertical, 4)

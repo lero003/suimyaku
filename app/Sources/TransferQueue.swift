@@ -35,7 +35,10 @@ struct TransferJob: Identifiable, Codable, Sendable {
   var startedAt: Date?
   var selected: Set<Int> = []
   var total: Int64 = 0
-  var phase: JobPhase = .configure
+  var phase: JobPhase = .configure {
+    didSet { if phase != .failed { failureStage = nil } }
+  }
+  var failureStage: FailureStage?
   var priority: QueuePriority?
   var published = false
   var downLimit = 0, upLimit = 0
@@ -1295,7 +1298,7 @@ final class TransferQueue {
           detail = "処理に失敗しました（" + domain + " " + String(ns.code) + "）。"
         }
         // Never store URLs, tracker query strings, peer addresses or NSError.userInfo.
-        jobs[i].recordFailure(detail, active: ActiveTransfer(id: job.id, metrics: metrics[job.id]))
+        jobs[i].recordFailure(detail, active: ActiveTransfer(id: job.id, metrics: metrics[job.id]), cause: error)
         save()
         onEvent?(job.id, .failed)
       }
@@ -1436,7 +1439,9 @@ final class TransferQueue {
       var lastPaint: SuspendingClock.Instant?
       var lastCheckpoint: SuspendingClock.Instant?
       var seen: Set<ExportStage> = []
+      var lastProgress: ExportProgress?
       for await progress in updates where job(id)?.phase == phase {
+        lastProgress = progress
         let now = SuspendingClock.now
         let first = seen.insert(progress.stage).inserted
         // Multi-file jobs can alternate copy, sync and readback thousands of times per second.
@@ -1450,7 +1455,15 @@ final class TransferQueue {
           await saveProgress()
         }
       }
-      return try await group.next()!
+      do {
+        return try await group.next()!
+      } catch {
+        // The last update may have been throttled for display. Preserve it for diagnostics.
+        if let lastProgress, job(id)?.phase == phase {
+          _metrics[id] = TransferMetrics(verification: lastProgress.fraction, exportStage: lastProgress.stage)
+        }
+        throw error
+      }
     }
   }
 

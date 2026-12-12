@@ -130,6 +130,55 @@ import SwiftUI
     tick()
     guard queue.jobs.map(\.id) == [rows[0].id] else { exit(9) }
     print("OK: search excludes hidden selections from the delete command")
+    let paused = TransferJob(hash: rows[0].hash, title: "Paused", phase: .paused)
+    let single = RemovalConfirmation.message(for: [paused], offersStagingDeletion: true)
+    let mixed = RemovalConfirmation.message(for: [paused, rows[0]])
+    let cleared = RemovalConfirmation.message(for: [rows[0]])
+    guard single.contains("再開できません"), single.contains("受信データ"), !single.contains("再シード"),
+      mixed.contains("未完了の1件"), mixed.contains("再シード"), mixed.contains("受信データは残ります"),
+      !cleared.contains("再開できません"), cleared.contains("再シード"),
+      [single, mixed, cleared].allSatisfy({ $0.contains("SHA-256") && $0.contains("ダウンロード履歴は残ります") })
+    else { throw TransferError("inconsistent deletion warning") }
+    print("OK: removal warnings cover single, mixed and completed jobs without relying on history")
+    try checkFileSelection()
+  }
+
+  @MainActor static func checkFileSelection() throws {
+    let files = [4_100_000_000, 980_000_000, 16_384, 8192, 1290].enumerated().map { i, size in
+      TorrentFile(id: i, components: ["Coast", "Files", "\(i)" + ([2, 3].contains(i) ? ".vtt" : ".bin")],
+        offset: 0, length: Int64(size), padding: false)
+    }
+    let tree = try FileTree(files)
+    let all = Set(files.map(\.id))
+    let rows = try tree.rows(expanded: [])
+    let model = FileTreeModel(tree: tree, selection: FileTree.Selection(tree: tree, selected: all), rows: rows)
+    let matches = files.filter { $0.path.hasSuffix(".vtt") }
+    model.showMatches(matches)
+    guard model.hiddenSelected == 3, model.selection.ids == all else { exit(10) }
+    model.setVisible(matches[...], false)
+    guard model.hiddenSelected == 3, model.selection.ids == [0, 1, 4] else { exit(11) }
+    model.setVisible(matches[...], true)
+    model.selectOnlyMatches()
+    guard model.selection.ids == [2, 3], model.selection.bytes == 24_576,
+      model.hiddenSelected == 0, model.selection.count(in: rows[0]) == 2 else { exit(12) }
+    model.showMatches(nil)
+    guard model.selection.ids == [2, 3], model.canUndoReplacement else { exit(13) }
+    model.undoReplacement()
+    guard model.selection.ids == all, model.selection.bytes == 5_080_025_866,
+      model.selection.count(in: rows[0]) == 5, !model.canUndoReplacement else { exit(14) }
+    model.showMatches([])
+    model.selectOnlyMatches()
+    guard model.selection.ids == all, model.hiddenSelected == 5 else { exit(15) }
+    model.showMatches(matches)
+    model.selectOnlyMatches()
+    model.showMatches([files[2]])
+    guard model.hiddenSelected == 1 else { exit(16) }
+    model.undoReplacement()
+    guard model.hiddenSelected == 4, model.selection.ids == all else { exit(17) }
+    model.selectOnlyMatches()
+    model.setVisible(files[2...2], false)
+    guard !model.canUndoReplacement, model.selection.ids.isEmpty else { exit(18) }
+    print("OK: visible-only edits, replace, clear, undo, changed search, empty results, bytes and folder counts")
   }
 }
 class LocalWindow: NSWindow {

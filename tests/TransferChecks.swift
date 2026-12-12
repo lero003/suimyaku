@@ -199,15 +199,31 @@ import os
     try require(
       queue.jobs.first?.id == next && !queue.isRunning(next) && queue.job(next)?.phase == .queued,
       "queue priority or concurrency")
+    let occupied = output.appendingPathComponent("hybrid")
+    try Data("existing".utf8).write(to: occupied, options: .withoutOverwriting)
     queue.pause(id)
     try await wait(queue, id: id) { _ in !queue.isRunning(id) }
+    try await wait(queue, id: next) { $0.phase == .failed && !queue.isRunning(next) }
+    queue = nil
+    queue = TransferQueue(root: journal)
+    queue.load()
+    guard let stopped = queue.job(next) else { throw TransferError("missing stopped transfer") }
+    try require(stopped.failureStage == .checkingName && stopped.canRenameAfterConflict
+      && stopped.message?.contains("保持") == true && stopped.message?.contains("errno") == false
+      && stopped.diagnosticText.contains("export.check-name"), "lost name conflict on restart")
+    try await queue.configure(next, metadata: hybridMeta, selection: [0], folder: output,
+      up: 0, down: 0, outputName: "hybrid-renamed")
+    try require(queue.job(next)?.readyToExport == true && queue.job(next)?.failureStage == nil,
+      "rename discarded the export checkpoint or retained failure")
     try await wait(queue, id: next) { $0.phase == .complete && !queue.isRunning(next) }
     try require(
       queue.job(next)?.stagingCleared == true && !fm.fileExists(atPath: hybridStage.path),
       "hybrid staging cleanup")
     try require(
-      try Data(contentsOf: output.appendingPathComponent("hybrid")) == hybridContent,
-      "hybrid export")
+      try Data(contentsOf: output.appendingPathComponent("hybrid-renamed")) == hybridContent
+        && Data(contentsOf: occupied) == Data("existing".utf8)
+        && queue.job(next)?.downloaded == stopped.downloaded, "hybrid export after rename")
+    print("OK: name conflict persisted across restart, renamed without discarding data or replacing output")
     queue.pause(next)
     queue.start(next)
     try require(
@@ -260,7 +276,8 @@ import os
     queue.start(id)
     try await wait(queue, id: id) { $0.phase == .failed && !queue.isRunning(id) }
     try require(
-      queue.job(id)?.readyToExport != true && queue.job(id)?.completed == 0,
+      queue.job(id)?.readyToExport != true && queue.job(id)?.completed == 0
+        && queue.job(id)?.failureStage == .verifying && queue.job(id)?.canRenameAfterConflict == false,
       "missing source kept export shortcut")
     // No tracker or discovery in this fixture. Observe the worker resume and
     // verify the remaining pieces before restoring the fixture's missing bytes.

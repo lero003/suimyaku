@@ -191,7 +191,7 @@ extension TransferChecks {
       queue = TransferQueue(root: journal)
       queue.load()
       guard let saved = queue.job(key), saved.phase == .failed, !queue.hasWorkers,
-        saved.readyToExport == true, saved.diagnostics?.count == 3,
+        saved.readyToExport == true, saved.diagnostics?.count == 3, saved.failureStage == .saving,
         saved.diagnosticText.contains("session.interrupted"),
         saved.diagnosticText.contains("読み戻し 76%"), !saved.diagnosticText.contains(root.path)
       else { throw TransferError("verification crash loop or missing diagnostics") }

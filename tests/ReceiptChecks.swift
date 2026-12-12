@@ -63,6 +63,43 @@ extension TransferChecks {
     try bytes.write(to: payload.appendingPathComponent(metadata.files[0].storageName))
     let original = payload.appendingPathComponent(metadata.files[0].storageName)
     try require(chmod(original.path, 0o600) == 0, "staging permissions")
+    // The name is still available at preflight and taken just before the exclusive rename.
+    let conflict = destination.appendingPathComponent("conflict.bin")
+    var stopped = TransferJob(hash: metadata.hash, title: metadata.name)
+    stopped.phase = .verifying
+    stopped.readyToExport = true
+    do {
+      try VerifiedExport.run(metadata: metadata, selected: [0], staging: staging, privateRoot: folder,
+        destination: destination, id: stopped.id, outputName: "conflict.bin") { update in
+          if update.stage == .publishing && update.fraction < 1 {
+            try? Data([42]).write(to: conflict, options: .withoutOverwriting)
+          }
+        }
+      throw TransferError("late collision overwrote destination")
+    } catch let failure as OperationFailure {
+      stopped.recordFailure(failure.localizedDescription, active: ActiveTransfer(id: stopped.id, metrics: nil),
+        cause: failure)
+    }
+    let restored = try JSONDecoder().decode(TransferJob.self, from: JSONEncoder().encode(stopped))
+    try require(try restored.failureStage == .publishingName && restored.canRenameAfterConflict
+      && restored.diagnosticText.contains("export.publish") && Data(contentsOf: conflict) == Data([42])
+      && Data(contentsOf: original) == bytes, "wrong phase or data lost after late collision")
+    try fm.removeItem(at: conflict)
+    try fm.removeItem(at: ExportReceipt.location(folder, stopped.id))
+    var legacyJob = restored
+    legacyJob.failureStage = nil
+    let old = try JSONDecoder().decode(TransferJob.self, from: JSONEncoder().encode(legacyJob))
+    try require(old.phase == .failed && old.readyToExport == true && old.failureStage == nil
+      && !old.canRenameAfterConflict, "guessed legacy failure from checkpoint or diagnostic text")
+    let stale = ActiveTransfer(id: stopped.id, metrics: TransferMetrics(exportStage: .verifying))
+    do {
+      try VerifiedExport.requireSpace(0, bytes: 1)
+      throw TransferError("missed output space error")
+    } catch let failure as TransferError {
+      try require(failure.message.contains("容量不足")
+        && FailureStage(phase: .verifying, active: stale, cause: failure) == .saving,
+        "capacity error assigned to previous verification stage")
+    }
     let group = [("first", Data([1, 2])), ("empty", Data()), ("last", Data([3, 4, 5, 6, 7]))]
     let grouped = try TorrentMetadata(encoded("spanning", group))
     for f in grouped.files where f.length > 0 {

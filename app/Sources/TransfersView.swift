@@ -2,6 +2,26 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+enum RemovalConfirmation {
+  static func message(for jobs: [TransferJob], offersStagingDeletion: Bool = false) -> String {
+    let unfinished = jobs.count { !$0.published }
+    var lines: [String] = []
+    if unfinished > 0 {
+      lines.append(jobs.count == 1 ? "一覧から外すと、この転送は再開できません。" : "未完了の\(unfinished)件は再開できません。")
+    }
+    if jobs.count > unfinished {
+      lines.append("削除した転送からは再シードできません。")
+    }
+    if jobs.contains(where: { $0.stagingCleared != true }) {
+      lines.append(offersStagingDeletion
+        ? "受信データを残す場合は後でStagingから整理できます。"
+        : "Stagingの受信データは残ります。")
+    }
+    lines.append("保存先のファイルとダウンロード履歴は残ります。対象のSHA-256記録と診断履歴は削除されます。")
+    return lines.joined(separator: "\n")
+  }
+}
+
 struct TransfersView: View {
   @Bindable var queue: TransferQueue
   @Bindable var commands: AppCommandsState
@@ -320,21 +340,18 @@ struct TransfersView: View {
 
   private var transferDialogs: some View {
     transferSheets
-      .confirmationDialog("ジョブの削除", isPresented: Binding(
+      .confirmationDialog("「\(deletionTarget?.title ?? "")」を削除しますか？", isPresented: Binding(
         get: { deletionTarget != nil }, set: { if !$0 { deletionTarget = nil } }
       ), presenting: deletionTarget) { job in
         if job.stagingCleared == true {
           Button("一覧から削除", role: .destructive) { remove(job.id, staging: false) }
         } else {
-          Button("一覧から削除") { remove(job.id, staging: false) }
-          Button("一覧とStagingのデータを削除", role: .destructive) { remove(job.id, staging: true) }
+          Button("受信データを残して一覧から削除", role: .destructive) { remove(job.id, staging: false) }
+          Button("受信データも削除", role: .destructive) { remove(job.id, staging: true) }
         }
+        Button("キャンセル", role: .cancel) {}
       } message: { job in
-        if job.published && queue.history.contains(where: { $0.id == job.id }) {
-          Text("「\(job.title)」を一覧から削除します。対象のSHA-256記録と診断履歴も削除します。保存先のファイルとダウンロード履歴は残ります。")
-        } else {
-          Text("「\(job.title)」を削除します。書き出したファイルは保存先に残ります。")
-        }
+        Text(RemovalConfirmation.message(for: [job], offersStagingDeletion: job.stagingCleared != true))
       }
       .confirmationDialog("選択したジョブを一覧から削除", isPresented: Binding(
         get: { batchRemoval != nil }, set: { if !$0 { batchRemoval = nil } }
@@ -347,17 +364,17 @@ struct TransfersView: View {
             } catch { queue.notice = error.localizedDescription }
           }
         }
+        Button("キャンセル", role: .cancel) {}
       } message: { ids in
-        let unfinished = queue.jobs.filter { ids.contains($0.id) && !$0.published }.count
-        let warning = unfinished > 0 ? "未完了の\(unfinished)件は再開できなくなります。" : ""
-        Text("\(warning)保存先のファイル、Staging、ダウンロード履歴は残ります。対象のSHA-256記録と診断履歴は削除されます。")
+        Text(RemovalConfirmation.message(for: queue.jobs.filter { ids.contains($0.id) }))
       }
       .confirmationDialog("完了済みを整理", isPresented: $confirmingClearCompleted) {
         Button("一覧から\(clearCandidates.count)件を外す", role: .destructive) {
           clearCompletedJobs()
         }
+        Button("キャンセル", role: .cancel) {}
       } message: {
-        Text("完了してStagingの整理が終わった \(clearCandidates.count) 件を一覧から外します。対象のSHA-256記録と診断履歴も削除します。保存先のファイルとダウンロード履歴は残ります。")
+        Text(RemovalConfirmation.message(for: queue.jobs.filter { clearCandidates.contains($0.id) }))
       }
       .alert(
         "Suimyaku",
@@ -415,6 +432,7 @@ struct TransfersView: View {
           .accessibilityAddTraits(active ? .isSelected : [])
         }
       }
+      .fixedSize(horizontal: true, vertical: false)
       .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: filter)
 
       Spacer(minLength: 12)
@@ -445,7 +463,7 @@ struct TransfersView: View {
           .textFieldStyle(.plain)
           .uiFont(.callout)
           .focused($searchFocused)
-          .frame(width: (170 * (1 + (fontScale - 1) * 0.45)).rounded())
+          .frame(minWidth: 72, maxWidth: (170 * (1 + (fontScale - 1) * 0.45)).rounded())
           .onExitCommand {
             searchText = ""
             searchFocused = false
@@ -632,8 +650,12 @@ struct TransfersView: View {
         Text(reason)
           .uiFont(.caption)
           .foregroundStyle(.primary)
-          .lineLimit(2)
+          .fixedSize(horizontal: false, vertical: true)
         Spacer()
+        if row.canRenameAfterConflict && !queue.isRunning(row.id) {
+          Button("保存名を変更…") { configure(row) }
+            .buttonStyle(.borderedProminent).controlSize(.small)
+        }
         if row.canStart && !queue.isRunning(row.id) {
           Button("再試行") { queue.start(row.id) }
             .controlSize(.small)
@@ -641,7 +663,7 @@ struct TransfersView: View {
           Button("再ハッシュ") { queue.rehash(row.id) }
             .controlSize(.small)
         }
-        if !row.published && !queue.isRunning(row.id) {
+        if !row.published && !row.canRenameAfterConflict && !queue.isRunning(row.id) {
           Button(row.magnet == nil ? "保存先を選び直す…" : "Magnetの設定…") { editTransfer(row) }
             .controlSize(.small)
         }
@@ -1014,7 +1036,7 @@ struct TransfersView: View {
   }
 
   private func toggleRunState(_ job: TransferJob) {
-    if job.phase == .configure {
+    if job.phase == .configure || (job.canRenameAfterConflict && !queue.isRunning(job.id)) {
       configure(job)
     } else if job.canPause {
       queue.pause(job.id)

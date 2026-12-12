@@ -3,7 +3,11 @@ import SwiftUI
 @Observable @MainActor
 final class FileTreeModel {
   let tree: FileTree
-  var selection: FileTree.Selection
+  private(set) var selection: FileTree.Selection
+  private(set) var filtered: [TorrentFile]?
+  private(set) var hiddenSelected = 0
+  private var beforeReplacement: FileTree.Selection?
+  var canUndoReplacement: Bool { beforeReplacement != nil }
   var rows: [FileTree.Row]
   private var displayed: Set<String> = []
   var expanded: Set<String> = []
@@ -12,6 +16,37 @@ final class FileTreeModel {
     self.tree = tree
     self.selection = selection
     self.rows = rows
+  }
+
+  func showMatches(_ matches: [TorrentFile]?) {
+    filtered = matches
+    recountHidden()
+  }
+
+  private func recountHidden() {
+    guard let filtered else { hiddenSelected = 0; return }
+    let selected = selection.ids
+    hiddenSelected = selected.count - filtered.count { selected.contains($0.id) }
+  }
+
+  // A checkbox or bulk action changes only visible files, so the hidden count stays valid.
+  func setVisible(_ files: ArraySlice<TorrentFile>, _ on: Bool) {
+    beforeReplacement = nil
+    selection.set(files, on)
+  }
+
+  func selectOnlyMatches() {
+    guard let filtered, !filtered.isEmpty, hiddenSelected > 0 else { return }
+    beforeReplacement = selection
+    selection = FileTree.Selection(tree: tree, selected: Set(filtered.map(\.id)))
+    hiddenSelected = 0
+  }
+
+  func undoReplacement() {
+    guard let beforeReplacement else { return }
+    selection = beforeReplacement
+    self.beforeReplacement = nil
+    recountHidden()
   }
 
   func updateRows() async {

@@ -59,6 +59,7 @@ struct FileSelectionSheet: View {
   @State private var folder: URL?
   @State private var folderIdentity: FileIdentity?
   @State private var outputName: String
+  @FocusState private var editingOutputName: Bool
   @State private var forecast: CapacityForecast?
   @State private var forecastFor: ForecastRequest?
   @State private var forecastError: String?
@@ -72,7 +73,7 @@ struct FileSelectionSheet: View {
 
   private var realFiles: [TorrentFile] { metadata.selectableFiles }
   @State private var appliedFilter = ""
-  @State private var filtered: [TorrentFile]?
+  private var filtered: [TorrentFile]? { model.filtered }
 
   init(queue: TransferQueue, job: TransferJob, metadata: TorrentMetadata, model: FileTreeModel) {
     self.queue = queue
@@ -86,16 +87,17 @@ struct FileSelectionSheet: View {
   }
 
   private var visibleFiles: [TorrentFile] { filtered ?? realFiles }
+  private var retryingSave: Bool { job.canRenameAfterConflict && selection == job.selected }
 
   private func change(_ files: ArraySlice<TorrentFile>, _ on: Bool) {
     guard filterText == appliedFilter else { return }
-    model.selection.set(files, on)
+    model.setVisible(files, on)
     refreshCount += 1
   }
 
   private func filterFiles(_ text: String) async {
     let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !q.isEmpty else { filtered = nil; appliedFilter = text; return }
+    guard !q.isEmpty else { model.showMatches(nil); appliedFilter = text; return }
     let files = realFiles
     do {
       try await Task.sleep(for: .milliseconds(150))
@@ -107,7 +109,7 @@ struct FileSelectionSheet: View {
       }
       guard !Task.isCancelled, text == filterText else { return }
       appliedFilter = text
-      filtered = matches
+      model.showMatches(matches)
     } catch {}
   }
 
@@ -121,7 +123,7 @@ struct FileSelectionSheet: View {
   }
 
   private var readyToStart: Bool {
-    guard !saving, TorrentMetadata.isValidComponent(outputName), !selection.isEmpty, folder != nil,
+    guard !saving, filterText == appliedFilter, TorrentMetadata.isValidComponent(outputName), !selection.isEmpty, folder != nil,
       parseBandwidth(down) != nil, parseBandwidth(up) != nil,
       forecastError == nil, forecastFor == forecastRequest, let forecast else { return false }
     return forecast.volumes.allSatisfy { $0.shortfall == 0 }
@@ -147,7 +149,11 @@ struct FileSelectionSheet: View {
         Spacer()
       }
 
-      if job.phase == .configure, let message = job.message, error == nil {
+      if retryingSave && error == nil {
+        Label("保存名または保存先を変更してください。受信済みのデータを再検証して保存します。", systemImage: "info.circle")
+          .uiFont(.caption)
+          .fixedSize(horizontal: false, vertical: true)
+      } else if job.phase == .configure, let message = job.message, error == nil {
         Label(message, systemImage: "info.circle")
           .uiFont(.caption)
           .fixedSize(horizontal: false, vertical: true)
@@ -177,17 +183,18 @@ struct FileSelectionSheet: View {
           .padding(.vertical, 5)
           .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
 
-          Button("すべて選択") {
+          Button(filtered == nil ? "すべて選択" : "表示分を選択") {
             change(visibleFiles[...], true)
           }
-          .disabled(filterText != appliedFilter)
+          .disabled(filterText != appliedFilter || visibleFiles.isEmpty)
           .controlSize(.small)
-          Button("解除") {
+          Button(filtered == nil ? "解除" : "表示分を解除") {
             change(visibleFiles[...], false)
           }
-          .disabled(filterText != appliedFilter)
+          .disabled(filterText != appliedFilter || visibleFiles.isEmpty)
           .controlSize(.small)
         }
+        filterSummary
       }
 
       Group {
@@ -200,7 +207,7 @@ struct FileSelectionSheet: View {
             Toggle(
               isOn: Binding(
                 get: { selection.contains(file.id) },
-                set: { model.selection.set(file, $0); refreshCount += 1 }
+                set: { change([file][...], $0) }
               )
             ) {
               HStack(spacing: 8) {
@@ -242,6 +249,8 @@ struct FileSelectionSheet: View {
           TextField("ファイルまたはフォルダ名", text: $outputName)
             .textFieldStyle(.roundedBorder)
             .accessibilityLabel("保存名")
+            .focused($editingOutputName)
+            .onAppear { if job.canRenameAfterConflict { editingOutputName = true } }
         }
         if !TorrentMetadata.isValidComponent(outputName) {
           Text("保存名にはフォルダのパスを含めず、255バイト以内の名前を入力してください。")
@@ -304,7 +313,9 @@ struct FileSelectionSheet: View {
         Spacer()
         Button("閉じる") { dismiss() }
           .keyboardShortcut(.cancelAction)
-        Button(saving ? "確認中…" : "転送を開始") { saving = true }
+        Button(saving ? "確認中…" : retryingSave ? "再検証して保存" : "転送を開始") {
+          saving = true
+        }
         .keyboardShortcut(.defaultAction)
         .buttonStyle(.borderedProminent)
         .tint(SuimyakuTheme.stream)
@@ -323,6 +334,38 @@ struct FileSelectionSheet: View {
     .task(id: filterText) { await filterFiles(filterText) }
     .task(id: forecastRequest) { await refreshForecast(forecastRequest) }
     .task(id: saving) { if saving { await startTransfer() } }
+  }
+
+  @ViewBuilder
+  private var filterSummary: some View {
+    if filterText != appliedFilter {
+      Text("絞り込み中…").uiFont(.caption).foregroundStyle(.secondary)
+    } else if filtered != nil || model.canUndoReplacement {
+      HStack(spacing: 8) {
+        if let filtered {
+          Text("表示 \(filtered.count)件／全\(realFiles.count)件")
+          Text("選択 \(selection.count)件（非表示 \(model.hiddenSelected)件）")
+            .foregroundStyle(model.hiddenSelected > 0 ? Color.primary : Color.secondary)
+        } else {
+          Text("検索結果だけを選択しました。")
+        }
+        Spacer(minLength: 0)
+        if model.canUndoReplacement {
+          Button("選択を元に戻す") {
+            model.undoReplacement()
+            refreshCount += 1
+          }
+        }
+        if model.hiddenSelected > 0 && !visibleFiles.isEmpty {
+          Button("検索結果だけを選択") {
+            model.selectOnlyMatches()
+            refreshCount += 1
+          }
+        }
+      }
+      .controlSize(.small)
+      .uiFont(.caption, monospacedDigit: true)
+    }
   }
 
   @ViewBuilder
