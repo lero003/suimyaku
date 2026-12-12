@@ -557,6 +557,8 @@ struct MagnetSheet: View {
       } else {
         VStack(alignment: .leading, spacing: 6) {
           TransferDestinationPicker(job: existingJob, folder: $folder, identity: $identity, error: $error)
+          Text("メタデータを3分間で取得できない場合は、10分休んで再検索を繰り返します。")
+            .uiFont(.caption).foregroundStyle(.secondary)
           Toggle("メタデータ取得後に全ファイルを自動受信", isOn: $autoReceiveAll)
           Text(autoReceiveAll
             ? "容量はメタデータ取得後に分かります。空き容量と保存先を確認できれば、自動で受信を始めます。"

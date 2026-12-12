@@ -59,10 +59,11 @@ struct WorkerStatus: Decodable, Sendable {
 }
 
 enum TransferSession {
+  struct MetadataTimeout: Error {}
+
   static func checkMetadataWait(_ elapsed: Duration, status: String) throws {
     guard elapsed >= .seconds(180), status == "metadata" || status == "retryTracker" else { return }
-    throw TransferError(
-      "3分間でメタデータを取得できませんでした。ピアの状況やトラッカーを確認して再開するか、同じTorrentファイルを追加してください。（magnet.timeout）")
+    throw MetadataTimeout()
   }
 
   // Only the IPC endpoint lives in the group. Data stays in the main sandbox.

@@ -65,6 +65,7 @@ import os
     try checkReceipt(root)
     try await checkMagnetDestination(root)
     #if SUIMYAKU_CHECKS
+      try await checkMagnetRetry(root)
       try await checkMagnetAutoReceive(root)
     #endif
     let members = [

@@ -71,6 +71,7 @@ enum SuimyakuTheme {
   static func badgeLabel(for job: TransferJob, metrics: TransferMetrics?, isActive: Bool) -> String {
     switch job.phase {
     case .configure: return "選択待ち"
+    case .queued where job.magnetRetryAt != nil: return "再検索待ち"
     case .queued: return isActive ? "事前確認" : "転送枠待ち"
     case .metadata: return "メタデータ取得"
     case .downloading:
@@ -133,6 +134,10 @@ struct TransferRate: View {
 }
 
 enum UIFormat {
+  static func magnetRetrySummary(_ date: Date) -> String {
+    "メタデータを\(date.formatted(date: .omitted, time: .shortened))以降に再検索"
+  }
+
   static func exportFraction(_ job: TransferJob, _ metrics: TransferMetrics?) -> Double {
     min(metrics?.verification ?? 0, job.published ? 1 : 0.999)
   }

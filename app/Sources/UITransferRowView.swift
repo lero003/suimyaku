@@ -77,6 +77,7 @@ struct TransferRowView: View {
     case .downloading, .queued, .paused:
       if job.magnet != nil {
         if job.phase == .paused { return "メタデータ取得を一時停止中" }
+        if let date = job.magnetRetryAt { return UIFormat.magnetRetrySummary(date) }
         return isRunning ? "メタデータ取得の準備中" : "メタデータ取得の順番待ち"
       }
       let base = "\(UIFormat.byteProgress(job)) (\(UIFormat.percent(progressFraction)))"

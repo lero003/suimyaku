@@ -14,7 +14,11 @@ import SwiftUI
     }
     guard badge() == "転送枠待ち", badge(true) == "事前確認",
       UIFormat.byteProgress(job) == "メタデータ取得後に確定" else { exit(30) }
+    job.magnetRetryAt = Date().addingTimeInterval(600)
+    guard badge() == "再検索待ち", job.canPause, !job.canResume,
+      TransferFilter.active.matches(job) else { exit(41) }
     job.phase = .paused
+    guard job.magnetRetryAt == nil else { exit(42) }
     guard TransferFilter.paused.matches(job), !TransferFilter.attention.matches(job) else { exit(31) }
     job.waitingForVolume = true
     guard !TransferFilter.paused.matches(job), TransferFilter.attention.matches(job) else { exit(32) }

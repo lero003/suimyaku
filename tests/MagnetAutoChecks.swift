@@ -2,6 +2,70 @@
 import Foundation
 
 extension TransferChecks {
+  @MainActor static func checkMagnetRetry(_ root: URL) async throws {
+    let journal = root.appendingPathComponent("magnet-retry")
+    let file = journal.appendingPathComponent("queue.json")
+    let data = encoded("retry", [("a", Data([1]))])
+    let link = "magnet:?xt=urn:btih:" + (try TorrentMetadata(data).hash)
+    let other = encoded("other-retry", [("b", Data([2]))])
+    let second = "magnet:?xt=urn:btih:" + (try TorrentMetadata(other).hash)
+    let settings = QueueSettings(concurrency: 1, discovery: false)
+    var queue: TransferQueue! = TransferQueue(root: journal)
+    try queue.applySettings(settings)
+    queue.simulateMetadataTimeout = true
+    var failures = 0
+    queue.onEvent = { _, event in if event == .failed { failures += 1 } }
+    let start = Date()
+    let id = try await queue.importMagnet(link, folder: root)
+    let fallback = try await queue.importMagnet(second, folder: root, autoReceiveAll: true)
+    try await wait(queue, id: fallback) { $0.magnetRetryAt != nil && !queue.hasWorkers }
+    guard let due = queue.job(id)?.magnetRetryAt else { throw TransferError("missing Magnet retry") }
+    try require(due >= start.addingTimeInterval(600) && due <= Date().addingTimeInterval(600)
+      && failures == 0 && queue.job(id)?.phase == .queued && queue.job(id)?.diagnostics == nil
+      && queue.job(fallback)?.autoReceiveAll == true, "timeout blocked the next job or reported failure")
+    queue.prepareToQuit()
+    queue.checkpoint()
+    queue = nil
+    queue = TransferQueue(root: journal)
+    queue.simulateMetadataTimeout = true
+    queue.load()
+    try require(queue.job(id)?.magnetRetryAt == due && !queue.hasWorkers, "early retry on restart")
+    queue.pause(id)
+    queue.retryMagnetNow(id)
+    try require(queue.job(id)?.phase == .paused && queue.job(id)?.magnetRetryAt == nil
+      && !queue.hasWorkers, "stale retry resumed a paused Magnet")
+    queue.start(id)
+    try await wait(queue, id: id) { $0.magnetRetryAt != nil && !queue.hasWorkers }
+    let replacement = root.appendingPathComponent("retry.torrent")
+    try other.write(to: replacement)
+    try require(try await queue.importTorrent(replacement) == fallback, "retry fallback duplicated job")
+    try require(queue.job(fallback)?.magnetRetryAt == nil && queue.job(fallback)?.phase == .configure
+      && queue.job(fallback)?.bookmark != nil, "fallback kept retry or lost destination")
+    queue.prepareToQuit()
+    queue = nil
+
+    // Shorten only the stored deadline. Exercise the real queue wake and a second timeout.
+    let state = try JSONDecoder().decode(Journal.self, from: Data(contentsOf: file))
+    var jobs = state.jobs
+    guard let i = jobs.firstIndex(where: { $0.id == id }) else { throw TransferError("lost Magnet") }
+    jobs[i].magnetRetryAt = Date().addingTimeInterval(0.5)
+    try JournalWriter(root: journal).commit(Journal(jobs: jobs, settings: settings,
+      pendingRemovals: nil, active: nil, privateStaging: true, history: nil))
+    queue = TransferQueue(root: journal)
+    queue.simulateMetadataTimeout = true
+    queue.load()
+    try await wait(queue, id: id) {
+      ($0.magnetRetryAt ?? .distantPast) > due && !queue.hasWorkers
+    }
+    queue.simulateMetadataTimeout = false
+    queue.magnetFixture = data
+    queue.retryMagnetNow(id)
+    try await wait(queue, id: id) { $0.phase == .configure && !queue.hasWorkers }
+    try require(queue.job(id)?.magnet == nil && queue.job(id)?.magnetRetryAt == nil
+      && queue.job(id)?.bookmark != nil, "successful retry bypassed manual selection")
+    print("OK: Magnet retry delay, free slot, restart, pause, fallback, timer and manual retry")
+  }
+
   @MainActor static func checkMagnetAutoReceive(_ root: URL) async throws {
     let fm = FileManager.default
     let queue = TransferQueue(root: root.appendingPathComponent("auto-journal"))

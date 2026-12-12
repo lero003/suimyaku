@@ -21,6 +21,7 @@ struct TransferJob: Identifiable, Codable, Sendable {
   let hash: String
   var title: String
   var magnet: String?
+  var magnetRetryAt: Date?
   var publicMagnet: Bool?
   var autoReceiveAll: Bool? // Missing on older Magnets: keep manual selection.
   var offlineCheck: Bool?
@@ -39,7 +40,10 @@ struct TransferJob: Identifiable, Codable, Sendable {
   var selected: Set<Int> = []
   var total: Int64 = 0
   var phase: JobPhase = .configure {
-    didSet { if phase != .failed { failureStage = nil } }
+    didSet {
+      if phase != .failed { failureStage = nil }
+      magnetRetryAt = nil
+    }
   }
   var failureStage: FailureStage?
   var priority: QueuePriority?
@@ -257,6 +261,7 @@ final class TransferQueue {
     }.map(\.id))
   }
   private var running: [UUID: Task<Void, Never>] = [:]
+  @ObservationIgnored private var magnetWake: Task<Void, Never>?
   private var networkJobs = Set<UUID>()
   @ObservationIgnored private var reservations = BandwidthReservations()
   @ObservationIgnored private var downloadDemand: [UUID: BandwidthDemand] = [:]
@@ -269,6 +274,7 @@ final class TransferQueue {
   #if SUIMYAKU_CHECKS
     @ObservationIgnored var onReceive: ((UUID) -> Void)?
     @ObservationIgnored var magnetFixture: Data?
+    @ObservationIgnored var simulateMetadataTimeout = false
     @ObservationIgnored var seedPollFixture: WorkerStatus?
     func consumeFixture(_ status: WorkerStatus, job: TransferJob) async throws -> Bool {
       try await consume(status, job: job, metadata: nil)
@@ -293,6 +299,7 @@ final class TransferQueue {
     self.root = directory
     writer = JournalWriter(root: directory)
   }
+  isolated deinit { magnetWake?.cancel() }
   func load() {
     guard !loaded else { return }
     do {
@@ -360,6 +367,7 @@ final class TransferQueue {
       volumeMonitor = VolumeMonitor(wake: { [weak self] in
         guard let self else { return }
         resumeMountedJobs()
+        schedule()
         connectionChanged(available: connectionMonitor?.offline == false)
       }) { [weak self] url, mounted in
         if mounted { self?.resumeMountedJobs() } else { self?.pauseForUnmount(url) }
@@ -473,6 +481,7 @@ final class TransferQueue {
 
   func prepareToQuit() {
     terminating = true
+    magnetWake?.cancel()
     for task in running.values { task.cancel() }
   }
   func waitForQuit() async {
@@ -521,6 +530,7 @@ final class TransferQueue {
         jobs[i].message = nil
         do { try persist() } catch { jobs[i] = previous; throw error }
         running[id]?.cancel()
+        schedule()
       }
       return id
     }
@@ -768,6 +778,13 @@ final class TransferQueue {
     save()
     schedule()
   }
+  func retryMagnetNow(_ id: UUID) {
+    guard let i = index(id), running[id] == nil, jobs[i].phase == .queued,
+      jobs[i].magnet != nil, jobs[i].magnetRetryAt != nil else { return }
+    jobs[i].magnetRetryAt = nil
+    save()
+    schedule()
+  }
   func rehash(_ id: UUID) {
     guard !cleaningStaging, !terminating, !needsMigration else { return }
     guard let i = index(id), running[id] == nil, jobs[i].bookmark != nil, jobs[i].magnet == nil,
@@ -816,6 +833,7 @@ final class TransferQueue {
     guard let i = index(id), jobs[i].canPause else { return }
     pauseJob(at: i)
     save()
+    schedule()
   }
   private func pauseJob(at i: Int) {
     plannedSeeds[jobs[i].id] = nil
@@ -835,6 +853,7 @@ final class TransferQueue {
       pauseJob(at: i)
     }
     save()
+    schedule()
   }
   func resumeAll() {
     guard canResumeAny else { return }
@@ -995,6 +1014,7 @@ final class TransferQueue {
       metrics.removeValue(forKey: id)
       speeds.removeValue(forKey: id)
     }
+    schedule()
     usageRevision += 1
     let base = root
     var failed = false
@@ -1153,8 +1173,12 @@ final class TransferQueue {
   }
   private func schedule() {
     guard !cleaningStaging, !terminating, !needsMigration else { return }
+    magnetWake?.cancel()
+    magnetWake = nil
     // A manually started seed must never hold the last slot indefinitely.
-    if running.count >= settings.slots, jobs.contains(where: { $0.phase == .queued && running[$0.id] == nil }),
+    if running.count >= settings.slots, jobs.contains(where: {
+      $0.phase == .queued && $0.magnetRetryAt == nil && running[$0.id] == nil
+    }),
       seedingOnly, !running.values.contains(where: { $0.isCancelled }),
       let i = jobs.lastIndex(where: { $0.phase == .seeding && running[$0.id] != nil }) {
       pauseJob(at: i)
@@ -1164,10 +1188,36 @@ final class TransferQueue {
     // retain their slots and fair bandwidth allocation.
     for priority in QueuePriority.allCases {
       guard running.count < settings.slots else { break }
-      for item in jobs where item.phase == .queued && item.queuePriority == priority && running[item.id] == nil {
+      for item in jobs where item.phase == .queued && item.magnetRetryAt == nil
+        && item.queuePriority == priority && running[item.id] == nil {
         running[item.id] = Task { await execute(item) }
         if running.count == settings.slots { break }
       }
+    }
+    // Background searches only use spare slots. A full queue is rescheduled
+    // when a worker exits. Otherwise one wake serves all waiting Magnets.
+    guard running.count < settings.slots else { return }
+    let now = Date()
+    let pending = jobs.compactMap { item -> (UUID, Date)? in
+      guard item.phase == .queued, item.magnet != nil, let date = item.magnetRetryAt,
+        running[item.id] == nil else { return nil }
+      return (item.id, date)
+    }.sorted { $0.1 < $1.1 }
+    for (id, date) in pending {
+      guard running.count < settings.slots else { break }
+      if date > now {
+        magnetWake = Task { [weak self] in
+          do { try await Task.sleep(for: .seconds(max(0, date.timeIntervalSinceNow))) }
+          catch { return }
+          guard !Task.isCancelled else { return }
+          self?.schedule()
+        }
+        break
+      }
+      guard let i = index(id) else { continue }
+      jobs[i].magnetRetryAt = nil
+      let item = jobs[i]
+      running[id] = Task { await execute(item) }
     }
   }
   private func execute(_ job: TransferJob, checkOnly: Bool = false, seedLimit: SeedLimit? = nil) async {
@@ -1327,6 +1377,9 @@ final class TransferQueue {
             _ = try await consume(seedPollFixture, job: job, metadata: m)
             return
           }
+          if job.magnet != nil, simulateMetadataTimeout {
+            try TransferSession.checkMetadataWait(.seconds(180), status: "metadata")
+          }
           if job.magnet != nil, let magnetFixture {
             try await resolveMagnet(job, bytes: magnetFixture)
             return
@@ -1350,6 +1403,13 @@ final class TransferQueue {
       }
     } catch {
       guard let i = index(job.id) else { return }
+      if error is TransferSession.MetadataTimeout, !Task.isCancelled, !terminating,
+        job.magnet != nil, jobs[i].magnet == job.magnet, jobs[i].phase == .metadata {
+        jobs[i].phase = .queued
+        jobs[i].magnetRetryAt = Date().addingTimeInterval(10 * 60)
+        jobs[i].message = nil
+        return
+      }
       if seedLimit != nil {
         if !Task.isCancelled {
           jobs[i].message = error is DestinationUnavailable || Self.isLostVolume(error)

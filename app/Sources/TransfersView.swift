@@ -728,17 +728,25 @@ struct TransfersView: View {
       HStack(spacing: 10) {
         Image(systemName: "doc.text.magnifyingglass").foregroundStyle(SuimyakuTheme.stream)
         VStack(alignment: .leading, spacing: 2) {
-          Text(row.phase == .paused ? "メタデータ取得を一時停止中" :
-            (row.phase == .queued ? "メタデータ取得の順番待ち" : "メタデータを取得中"))
-            .uiFont(.caption, weight: .medium)
-          let nextStep = row.autoReceiveAll == true
-            ? "取得後に全ファイルを自動受信します。" : "取得後にファイルを選んで受信を開始します。"
-          Text(UIFormat.waitingReason(row, queue.metrics[row.id]) ??
-            (row.phase == .metadata ? "3分間メタデータを取得できなければ停止し、再試行できます。" : nextStep))
-            .uiFont(.caption).foregroundStyle(.secondary)
+          if let date = row.magnetRetryAt {
+            Text(UIFormat.magnetRetrySummary(date)).uiFont(.caption, weight: .medium)
+            Text("転送枠が空き次第、再検索します。一時停止すると自動検索も止まります。")
+              .uiFont(.caption).foregroundStyle(.secondary)
+          } else {
+            Text(row.phase == .paused ? "メタデータ取得を一時停止中" :
+              (row.phase == .queued ? "メタデータ取得の順番待ち" : "メタデータを取得中"))
+              .uiFont(.caption, weight: .medium)
+            let nextStep = row.autoReceiveAll == true
+              ? "取得後に全ファイルを自動受信します。" : "取得後にファイルを選んで受信を開始します。"
+            Text(UIFormat.waitingReason(row, queue.metrics[row.id]) ??
+              (row.phase == .metadata ? "3分間で取得できなければ、10分待って再検索します。" : nextStep))
+              .uiFont(.caption).foregroundStyle(.secondary)
+          }
         }
         Spacer()
-        if row.phase == .paused && !queue.isRunning(row.id) {
+        if row.magnetRetryAt != nil {
+          Button("今すぐ再検索") { queue.retryMagnetNow(row.id) }.controlSize(.small)
+        } else if row.phase == .paused && !queue.isRunning(row.id) {
           Button("再開") {
             pendingMagnetSetup = row.id
             queue.start(row.id)
