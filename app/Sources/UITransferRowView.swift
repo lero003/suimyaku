@@ -174,8 +174,9 @@ struct TransferRowView: View {
             if job.phase == .complete, let msg = job.message, !msg.isEmpty {
               Text(msg)
                 .uiFont(.caption)
-                .foregroundStyle(.green)
+                .foregroundStyle(.secondary)
                 .lineLimit(1)
+                .help(msg)
             }
           }
         }
