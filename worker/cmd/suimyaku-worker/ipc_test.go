@@ -11,6 +11,7 @@ import (
 
 	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/anacrolix/torrent"
+	"github.com/anacrolix/torrent/storage"
 	"golang.org/x/time/rate"
 )
 
@@ -370,3 +371,34 @@ func TestRecoveryRetiresCompletedBatch(t *testing.T) {
 		t.Fatal("inspected retired batch during normal progress")
 	}
 }
+
+func TestSkipVerifiedSelectionGap(t *testing.T) {
+	s := &fdStore{pieces: make([]storage.Completion, 11000)}
+	for i := 100; i < 10000; i++ {
+		s.pieces[i] = storage.Completion{Ok: true, Complete: true}
+	}
+	source := recoverySource{store: s}
+	if source.skipVerified(100, 11000) != 8292 || source.skipVerified(100, 999) != 999 || source.skipVerified(10, 11000) != 10 {
+		t.Fatal("FD scan exceeded its budget or crossed a missing piece")
+	}
+	p := &gapPieces{source: source}
+	var r requestRecovery
+	at := func(sec int) int {
+		return r.poll(time.Unix(int64(sec), 0), 1, 0, 0, []pieceSpan{{0, 10}, {100, 5000}}, p, allAdvertised)
+	}
+	// Finish the first span exactly at the requeue limit. The cursor
+	// now points into the unselected gap preceding the next span.
+	p.state = func(i int) torrent.PieceState {
+		return torrent.PieceState{Completion: storage.Completion{Ok: true, Complete: i < 2}, Priority: torrent.PiecePriorityNormal}
+	}
+	if at(0) != 0 || at(6) != 8 || r.span != 1 || r.piece != 10 || at(12) != 0 || len(p.seen) != 10 {
+		t.Fatal("verified prefix after selection gap was not skipped", r.span, r.piece, len(p.seen))
+	}
+}
+
+type gapPieces struct {
+	recoveryPieces
+	source recoverySource
+}
+
+func (p *gapPieces) skipVerified(i, end int) int { return p.source.skipVerified(i, end) }

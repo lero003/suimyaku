@@ -78,9 +78,9 @@ $(ICON): assets/Suimyaku.png
 	iconutil -c icns .build/Suimyaku.iconset -o "$@"
 	rm -rf .build/Suimyaku.iconset
 
-$(WORKER): $(GO_SRC) worker/go.mod worker/go.sum
+$(WORKER): $(GO_SRC) worker/go.mod worker/go.sum scripts/worker-go.py scripts/torrent-window.go Makefile
 	mkdir -p "$(@D)"
-	cd worker && "$(GO)" build -trimpath -tags "$(GO_TAGS)" -o "$(abspath $@)" ./cmd/suimyaku-worker
+	python3 scripts/worker-go.py "$(GO)" build -trimpath -tags "$(GO_TAGS)" -o "$(abspath $@)" ./cmd/suimyaku-worker
 
 $(LAUNCHER): worker/launcher/main.swift Makefile
 	mkdir -p "$(@D)"
@@ -92,8 +92,8 @@ $(MAIN): Makefile $(SWIFT_HEADER) $(SWIFT)
 
 test:
 	python3 -B scripts/benchmark/test_split.py
-	cd worker && "$(GO)" test -tags nowebtorrent ./...
-	cd worker && "$(GO)" test -tags "nowebtorrent suimyaku_probe" ./...
+	python3 scripts/worker-go.py "$(GO)" test -tags nowebtorrent ./...
+	python3 scripts/worker-go.py "$(GO)" test -tags "nowebtorrent suimyaku_probe" ./...
 
 smoke:
 	$(MAKE) PROFILE=probe build

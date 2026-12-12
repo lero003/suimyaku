@@ -1,0 +1,275 @@
+//go:build suimyaku_probe && darwin
+
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/sha1"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/anacrolix/torrent"
+	"github.com/anacrolix/torrent/bencode"
+	"github.com/anacrolix/torrent/metainfo"
+	pp "github.com/anacrolix/torrent/peer_protocol"
+)
+
+const windowPiece = 1 << 20
+
+// A real engine and real loopback TCP peers. No external discovery or DNS.
+func windowReceiver(t *testing.T, pieces int) (*torrent.Torrent, *atomic.Int64, *atomic.Int64) {
+	cfg := fixtureConfig(t.TempDir(), false)
+	cfg.IPBlocklist = fixtureNetwork{}
+	encryptionDisabled.configure(cfg)
+	var held, peak atomic.Int64
+	// This fixture completes no piece until explicitly allowed to. Independently
+	// count all useful bytes and every outstanding block at request time.
+	account := func(delta int64) {
+		v := held.Add(delta)
+		for high := peak.Load(); v > high; high = peak.Load() {
+			if peak.CompareAndSwap(high, v) {
+				break
+			}
+		}
+	}
+	cfg.Callbacks.SentRequest = []func(torrent.PeerRequestEvent){func(e torrent.PeerRequestEvent) { account(int64(e.Length)) }}
+	cfg.Callbacks.DeletedRequest = []func(torrent.PeerRequestEvent){func(e torrent.PeerRequestEvent) { account(-int64(e.Length)) }}
+	cfg.Callbacks.ReceivedUsefulData = []func(torrent.ReceivedUsefulDataEvent){func(e torrent.ReceivedUsefulDataEvent) { account(int64(len(e.Message.Piece))) }}
+	cl, err := torrent.NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cl.Close() })
+	sum := sha1.Sum(make([]byte, windowPiece))
+	raw, err := bencode.Marshal(metainfo.Info{Name: "window", Length: int64(pieces * windowPiece),
+		PieceLength: windowPiece, Pieces: bytes.Repeat(sum[:], pieces)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := torrent.TorrentSpec{InfoBytes: raw, InfoHash: metainfo.HashBytes(raw)}
+	spec.DisableInitialPieceCheck = true
+	tr, _, err := cl.AddTorrentSpec(&spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tr, &held, &peak
+}
+
+func windowPeer(t *testing.T, tr *torrent.Torrent, begin, end int, unchoke bool) (net.Conn, *pp.Decoder) {
+	l, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	l.SetDeadline(time.Now().Add(5 * time.Second))
+	tr.AddPeers([]torrent.PeerInfo{{Addr: l.Addr(), Source: torrent.PeerSourceTracker}})
+	c, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	c.SetDeadline(time.Now().Add(15 * time.Second))
+	var hello [68]byte
+	if _, err := io.ReadFull(c, hello[:]); err != nil {
+		t.Fatal(err)
+	}
+	clear(hello[20:28])
+	for i := 48; i < len(hello); i++ {
+		hello[i] = byte(begin + 1)
+	}
+	if _, err := c.Write(hello[:]); err != nil {
+		t.Fatal(err)
+	}
+	bits := make([]bool, tr.NumPieces())
+	for i := begin; i < end; i++ {
+		bits[i] = true
+	}
+	if _, err := c.Write((pp.Message{Type: pp.Bitfield, Bitfield: bits}).MustMarshalBinary()); err != nil {
+		t.Fatal(err)
+	}
+	if unchoke {
+		if _, err := c.Write((pp.Message{Type: pp.Unchoke}).MustMarshalBinary()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return c, &pp.Decoder{R: bufio.NewReader(c), MaxLength: 1 << 20}
+}
+
+func windowWait(t *testing.T, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !condition() {
+		if time.Now().After(deadline) {
+			t.Fatal("window condition not met")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestPartialWindow(t *testing.T) {
+	tr, held, peak := windowReceiver(t, 128)
+	tr.DownloadPieces(0, 64)
+	// Use separate peers so their adaptive pipeline can't fill with
+	// withheld requests before all 64 pieces are partially downloaded.
+	zeros := make([]byte, 16<<10)
+	for i := range 64 {
+		front, decoder := windowPeer(t, tr, i, i+1, true)
+		for range 64 {
+			var m pp.Message
+			for m.Type != pp.Request {
+				if err := decoder.Decode(&m); err != nil {
+					t.Fatalf("prefix piece %d: %v", i, err)
+				}
+			}
+			if int(m.Index) != i || m.Length != 16<<10 {
+				t.Fatal(m)
+			}
+			if m.Begin+m.Length != windowPiece {
+				if _, err := front.Write((pp.Message{Type: pp.Piece, Index: m.Index, Begin: m.Begin, Piece: zeros}).MustMarshalBinary()); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		front.Close()
+		windowWait(t, func() bool { return tr.Stats().ActivePeers == 0 && held.Load() == int64((i+1)*63*len(zeros)) })
+	}
+	for i := range 64 {
+		if !tr.PieceState(i).Partial {
+			t.Fatal("not partial", i)
+		}
+	}
+	t.Logf("64 partial pieces, retained %d bytes", held.Load())
+	tr.DownloadPieces(64, 128)
+	back, decoder := windowPeer(t, tr, 64, 128, true)
+	windowWait(t, func() bool {
+		peers := tr.PeerConns()
+		return len(peers) == 1 && peers[0].Stats().RemotePieceCount == 64
+	})
+	received := int64(63 << 20)
+	var recovery requestRecovery
+	at := func(sec int) {
+		recovery.poll(time.Unix(int64(sec), 0), received, 0, 0, []pieceSpan{{0, 128}}, recoverySource{Torrent: tr}, tr.SuimyakuAvailable)
+	}
+	at(0)
+	at(6)
+	back.SetReadDeadline(time.Now().Add(4 * time.Second))
+	var pending, withheld []pp.Message
+	for len(pending) < 64 {
+		var m pp.Message
+		if err := decoder.Decode(&m); err != nil {
+			t.Fatalf("tail requests %d: %v", len(pending), err)
+		}
+		if m.Type == pp.Request {
+			if m.Index < 64 || m.Length != 16<<10 {
+				t.Fatal(m)
+			}
+			pending = append(pending, m)
+			if m.Begin+m.Length == windowPiece || len(pending) == 64 {
+				withheld = append(withheld, m)
+			} else {
+				if _, err := back.Write((pp.Message{Type: pp.Piece, Index: m.Index, Begin: m.Begin, Piece: zeros}).MustMarshalBinary()); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	for _, sec := range []int{12, 18, 24, 60} {
+		at(sec)
+	}
+	back.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+	for {
+		var m pp.Message
+		if err := decoder.Decode(&m); err != nil {
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				break
+			}
+			t.Fatal(err)
+		}
+		if m.Type == pp.Request {
+			t.Fatal("issued more than 1 MiB beyond retained data")
+		}
+	}
+	if peak.Load() > 64<<20 || held.Load() != 64<<20 {
+		t.Fatalf("peak %d held %d", peak.Load(), held.Load())
+	}
+	t.Logf("peak useful + outstanding %d bytes", peak.Load())
+	// Leave the accounting trial here: after a piece verifies, held
+	// still counts its bytes. Now prove the last slot can be reused.
+	for _, m := range withheld {
+		if _, err := back.Write((pp.Message{Type: pp.Piece, Index: m.Index, Begin: m.Begin, Piece: zeros}).MustMarshalBinary()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	windowWait(t, func() bool { return tr.Stats().PiecesComplete == 1 })
+	h := tr.SuimyakuAvailable()
+	if h == nil || h.GetCardinality() != 63 || h.Contains(uint32(pending[0].Index)) {
+		t.Fatal("completed piece counted again on resume")
+	}
+	received = 64 << 20
+	at(61)
+	at(67)
+	back.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		var m pp.Message
+		if err := decoder.Decode(&m); err != nil {
+			t.Fatal("no new request after verification", err)
+		}
+		if m.Type == pp.Request {
+			if m.Index < 64 || m.Index == pending[0].Index {
+				t.Fatal(m)
+			}
+			break
+		}
+	}
+}
+
+// The first peer keeps the connection but never unchokes. A second one
+// announces the disjoint half after all three retries. The union is full.
+func TestLatePeerAfterChoke(t *testing.T) {
+	tr, _, _ := windowReceiver(t, 128)
+	tr.DownloadPieces(0, 128)
+	windowPeer(t, tr, 0, 64, false)
+	windowWait(t, func() bool {
+		h := tr.SuimyakuAvailable()
+		return h != nil && h.GetCardinality() == 64 && h.Contains(0)
+	})
+	var r requestRecovery
+	at := func(sec int) int {
+		return r.poll(time.Unix(int64(sec), 0), 0, 0, 0, []pieceSpan{{0, 128}}, recoverySource{Torrent: tr}, tr.SuimyakuAvailable)
+	}
+	if at(0) != 0 || at(6) != 64 || at(12) != 64 || at(18) != 64 || at(24) != 0 || r.attempts != 3 {
+		t.Fatal("unchanged stall exceeded retry policy", r.attempts)
+	}
+	c, decoder := windowPeer(t, tr, 64, 128, true)
+	windowWait(t, func() bool {
+		h := tr.SuimyakuAvailable()
+		return h != nil && h.GetCardinality() == 64 && h.Contains(64) && !h.Contains(0)
+	})
+	if at(53) != 0 || at(54) != 64 || r.attempts != 1 {
+		t.Fatal("failed to refresh after availability change")
+	}
+	c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		var m pp.Message
+		if err := decoder.Decode(&m); err != nil {
+			t.Fatal(err)
+		}
+		if m.Type != pp.Request {
+			continue
+		}
+		if m.Index < 64 || m.Length != 16<<10 {
+			t.Fatal(m)
+		}
+		if _, err := c.Write((pp.Message{Type: pp.Piece, Index: m.Index, Begin: m.Begin, Piece: make([]byte, m.Length)}).MustMarshalBinary()); err != nil {
+			t.Fatal(err)
+		}
+		break
+	}
+	windowWait(t, func() bool { stats := tr.Stats(); return stats.BytesReadUsefulData.Int64() > 0 })
+}

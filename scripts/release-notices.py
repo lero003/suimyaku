@@ -55,6 +55,8 @@ def main():
 
     with args.output.open("w", encoding="utf-8") as output:
         output.write("Suimyaku — third-party software in the Go transfer worker\n")
+        output.write("Suimyaku modifies anacrolix/torrent locally at build time. "
+                     "See scripts/worker-go.py and scripts/torrent-window.go in the Suimyaku source.\n")
         for (name, source, root), files in sorted(components.items()):
             if not files:
                 raise ValueError(f"No license file found for {name}")

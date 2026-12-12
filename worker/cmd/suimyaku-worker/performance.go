@@ -181,6 +181,7 @@ type requestRecovery struct {
 	boosted               []int
 	earlyMax              int
 	early                 bool
+	exhausted             *roaring.Bitmap
 }
 
 type pieceRequests interface {
@@ -220,19 +221,6 @@ func (s recoverySource) setHigh(i int, high bool) {
 	s.Piece(i).SetPriority(p)
 }
 
-// PeerPieces returns a clone. Combine snapshots only on a stalled scan,
-// never in the hot receive path. nil denotes full advertised coverage.
-func (s recoverySource) advertised() *roaring.Bitmap {
-	have := roaring.New()
-	for _, peer := range s.PeerConns() {
-		have.Or(peer.PeerPieces())
-		if have.GetCardinality() == uint64(s.NumPieces()) {
-			return nil
-		}
-	}
-	return have
-}
-
 func (r *requestRecovery) restore(t pieceRequests) {
 	for _, i := range r.boosted {
 		t.setHigh(i, false)
@@ -267,6 +255,7 @@ func (r *requestRecovery) poll(now time.Time, bytes int64, limit, first int, spa
 	const stall, page = 6 * time.Second, 750 * time.Millisecond
 	if r.next.IsZero() || bytes != r.lastBytes {
 		r.lastBytes, r.attempts, r.next = bytes, 0, now.Add(stall)
+		r.exhausted = nil
 		r.early = bytes == 0 && r.earlyMax > 0
 		if r.early {
 			r.next = now.Add(page)
@@ -284,10 +273,23 @@ func (r *requestRecovery) poll(now time.Time, bytes int64, limit, first int, spa
 		return 0
 	}
 	r.restore(t)
-	if r.attempts >= 3 || r.span == len(spans) {
+	if len(spans) == 0 {
 		return 0
 	}
 	have := advertised()
+	if r.attempts >= 3 || r.span == len(spans) {
+		// Don't continually retry an unchanged stall. Check the actual
+		// ranges, not just the count: peers can swap equally sized sets.
+		if have == r.exhausted || (have != nil && r.exhausted != nil && have.Equals(r.exhausted)) {
+			r.next = now.Add(30 * time.Second)
+			return 0
+		}
+		r.attempts, r.exhausted = 0, nil
+		r.rewind(first, spans)
+		if r.span == len(spans) {
+			return 0
+		}
+	}
 	if r.early {
 		r.early = false
 		if have == nil || have.IsEmpty() || int(have.GetCardinality()) > r.earlyMax {
@@ -296,7 +298,8 @@ func (r *requestRecovery) poll(now time.Time, bytes int64, limit, first int, spa
 		}
 	}
 	r.next = now.Add(page)
-	r.rewind(t.skipVerified(r.piece, spans[r.span].end), spans)
+	span := spans[r.span]
+	r.rewind(t.skipVerified(max(r.piece, span.begin), span.end), spans)
 	refreshed := 0
 	for examined := 0; examined < 256 && r.span < len(spans); examined++ {
 		span := spans[r.span]
@@ -344,6 +347,9 @@ func (r *requestRecovery) poll(now time.Time, bytes int64, limit, first int, spa
 		// A later bitfield/HAVE can expose a previously missing range.
 		r.rewind(first, spans)
 		r.next = now.Add(stall)
+	}
+	if r.attempts >= 3 || r.span == len(spans) {
+		r.exhausted = have
 	}
 	return refreshed
 }

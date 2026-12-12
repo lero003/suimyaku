@@ -1,0 +1,71 @@
+"""Build or test the worker with a pinned, private copy of the torrent engine."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+MODULE = "github.com/anacrolix/torrent"
+VERSION = "v1.66.0"
+
+
+def patch(path, digest, before, after):
+    if hashlib.sha256(path.read_bytes()).hexdigest() != digest or path.read_text().count(before) != 1:
+        raise SystemExit(f"Review the Suimyaku window patch for {path.name}")
+    path.write_text(path.read_text().replace(before, after))
+
+
+def main():
+    go, command, *args = sys.argv[1:]
+    if command not in ("build", "test", "vet"):
+        raise SystemExit("Expected build, test or vet")
+    if "/" in go:
+        go = str(Path(go).resolve())
+    os.environ["GOWORK"] = "off"
+    source = ROOT / "worker"
+    info = json.loads(subprocess.check_output(
+        [go, "list", "-mod=readonly", "-m", "-json", MODULE], cwd=source))
+    if info.get("Version") != VERSION or "Replace" in info:
+        raise SystemExit("Review the Suimyaku window patch before changing the torrent engine")
+    # Use Go's module checksum validation. Never edit the shared module cache.
+    mod = json.loads(subprocess.check_output(
+        [go, "mod", "download", "-json", MODULE], cwd=source))
+    if mod["Sum"] != "h1:36toDBd2Dupz41lGHz639QWWdLudF4PVUHu+CUmSenc=":
+        raise SystemExit("Unexpected torrent module checksum")
+    subprocess.run([go, "mod", "verify"], cwd=source, check=True, stdout=subprocess.DEVNULL)
+    (ROOT / ".build").mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="worker-", dir=ROOT / ".build") as tmp:
+        work = Path(tmp)
+        worker = shutil.copytree(source, work / "worker")
+        with zipfile.ZipFile(mod["Zip"]) as archive:
+            archive.extractall(work)
+        engine = work / "torrent"
+        (work / f"{MODULE}@{VERSION}").rename(engine)
+        patch(engine / "requesting.go", "37411dbbf2bbbd257b50363dd789def3d524c605d2209d32ccb95a67109fcf03",
+              "existing := t.requestingPeer(req)",
+              """existing := t.requestingPeer(req)
+        if existing == nil {
+            free := t.suimyakuFreeBlocks()
+            if free <= 0 {
+                break
+            }
+            if !t.suimyakuFits(req, free) {
+                continue
+            }
+        }""")
+        patch(engine / "peer.go", "bf5689fb2e00d1388af279c7d0ba83363d7e3dd92b0ec06c832c1bef1e7403a5",
+              "if t.haveChunk(ppReq) {",
+              "if t.haveChunk(ppReq) || (t.suimyakuFreeBlocks() <= 0 && t.requestingPeer(req) == nil) {")
+        shutil.copyfile(ROOT / "scripts/torrent-window.go", engine / "suimyaku_window.go")
+        with (worker / "go.mod").open("a") as f:
+            f.write(f"\nreplace {MODULE} {VERSION} => ../torrent\n")
+        raise SystemExit(subprocess.run([go, command, "-mod=readonly", *args], cwd=worker).returncode)
+
+
+if __name__ == "__main__":
+    main()

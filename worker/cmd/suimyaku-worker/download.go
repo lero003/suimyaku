@@ -681,7 +681,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 				first = incomplete.BeginPieceIndex()
 			}
 			recovery.earlyMax = earlyMax - stats.PiecesComplete
-			recovery.poll(time.Now(), status.Downloaded, latest.Down, first, spans, source, source.advertised)
+			recovery.poll(time.Now(), status.Downloaded, latest.Down, first, spans, source, t.SuimyakuAvailable)
 		}
 		// A final tracker error may race the last piece or the next IPC poll.
 		// Give verified selected data precedence over a switch to another client.
