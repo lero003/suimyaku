@@ -100,6 +100,12 @@ struct TransferRowView: View {
 
       VStack(alignment: .leading, spacing: 6) {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
+          if !job.published && job.queuePriority != .normal {
+            Image(systemName: job.queuePriority == .high ? "chevron.up.2" : "chevron.down.2")
+              .foregroundStyle(job.queuePriority == .high ? SuimyakuTheme.stream : Color.secondary)
+              .accessibilityLabel("開始の優先度 " + job.queuePriority.title)
+              .help("開始の優先度 " + job.queuePriority.title)
+          }
           Text(job.title)
             .uiFont(.body, weight: .semibold)
             .lineLimit(1)

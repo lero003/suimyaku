@@ -255,7 +255,18 @@ extension TransferChecks {
     try dataA.write(to: stagedFileA)
     try require(chmod(stagedFileA.path, 0o600) == 0, "staging mode")
 
+    // Use a loopback URL rejected by the production network policy and disable
+    // discovery. An announce URL is outside the hashed info dictionary.
+    let tracker = "http://127.0.0.1:1/announce"
+    let fixture = Data("d8:announce\(tracker.utf8.count):\(tracker)".utf8) + rawA.dropFirst()
+    try fixture.write(to: queue.inputURL(idA))
     try await queue.configure(idA, metadata: metaA, selection: [0], folder: output, up: 0, down: 0)
+    queue.planSeed(idA, limit: .hour)
+    try require(queue.plannedSeeds[idA] == .hour, "missing seed intent")
+    try await wait(queue, id: idA) { _ in queue.seedSessions[idA] != nil || !queue.isRunning(idA) }
+    try require(queue.seedSessions[idA]?.limit == .hour && queue.plannedSeeds.isEmpty,
+      "saved job did not start requested seed")
+    queue.pause(idA)
     try await wait(queue, id: idA) { $0.phase == .complete && !queue.isRunning(idA) }
 
     try require(queue.completedRemovableIDs.count == 1, "expected 1 removable completed job")
@@ -267,11 +278,6 @@ extension TransferChecks {
     }
     try require(receipt.summary == summary && receipt.digests.count == 1, "receipt summary mismatch")
 
-    // Use a loopback URL rejected by the production network policy and disable
-    // discovery. An announce URL is outside the hashed info dictionary.
-    let tracker = "http://127.0.0.1:1/announce"
-    let fixture = Data("d8:announce\(tracker.utf8.count):\(tracker)".utf8) + rawA.dropFirst()
-    try fixture.write(to: queue.inputURL(idA))
     settings.concurrency = 2
     settings.upKiB = 100
     settings.downKiB = 200
@@ -289,13 +295,23 @@ extension TransferChecks {
       "active seed removable or has down share")
     try require(queue.limits(for: idB) == WorkerLimits(down: 200 * 1024, up: 50 * 1024), "incorrect seed bandwidth")
     try require(!fm.fileExists(atPath: stageA.path), "seed recreated staging")
+    let now = Calendar.current.dateComponents([.hour,.minute], from: Date())
+    let minute = now.hour! * 60 + now.minute!
+    settings.daily = DailyBandwidth(start: (minute + 1380) % 1440, end: (minute + 60) % 1440,
+      downKiB: 80, upKiB: 40)
+    settings.reduceUpdates = true
+    try queue.applySettings(settings)
+    try require(queue.limits(for: idB) == WorkerLimits(down: 80 * 1024, up: 20 * 1024)
+      && queue.seedSessions[idA] != nil, "scheduled limits or live seed interrupted")
+    try await Task.sleep(for: .milliseconds(1000))
+    try require(queue.isRunning(idA), "worker failed with live limits")
     queue.checkpoint()
     let crashRoot = root.appendingPathComponent("interrupted")
     try fm.createDirectory(at: crashRoot, withIntermediateDirectories: true)
     try fm.copyItem(at: journal.appendingPathComponent("queue.json"), to: crashRoot.appendingPathComponent("queue.json"))
     let recovered = TransferQueue(root: crashRoot)
     recovered.load()
-    try require(recovered.job(idA)?.phase == .complete && !recovered.hasWorkers, "restarted a seed automatically")
+    try require(recovered.settings == settings && recovered.job(idA)?.phase == .complete && !recovered.hasWorkers, "restarted a seed automatically")
     queue.pauseAll()
     try await wait(queue, id: idA) { $0.phase == .complete && !queue.isRunning(idA) }
     let file = output.appendingPathComponent("DoneItem/done.txt")

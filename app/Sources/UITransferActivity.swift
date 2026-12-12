@@ -2,20 +2,22 @@ import Charts
 import SwiftUI
 
 struct SpeedGraph: View, Equatable {
-  nonisolated static func == (lhs: Self, rhs: Self) -> Bool { lhs.series == rhs.series }
+  nonisolated static func == (lhs: Self, rhs: Self) -> Bool { lhs.seconds == rhs.seconds && lhs.series == rhs.series }
 
   let series: SpeedSeries
+  var seconds = 60
   @Environment(\.uiFontScale) private var fontScale
 
   var body: some View {
     if let last = series.samples.last {
       let peakDown = series.samples.reduce(Int64(0)) { max($0, $1.down) }
+      let peakUp = series.samples.reduce(Int64(0)) { max($0, $1.up) }
       VStack(spacing: 8) {
         let down = TransferRate(direction: .down, bytes: last.down)
           .foregroundStyle(SuimyakuTheme.stream)
         let up = TransferRate(direction: .up, bytes: last.up)
           .foregroundStyle(.indigo)
-        let peak = MetricText(value: "最大 \(UIFormat.rate(peakDown))", sample: "最大 888.8 MB/s")
+        let peak = MetricText(value: "最大" + (peakDown >= peakUp ? "↓ " : "↑ ") + UIFormat.rate(max(peakDown, peakUp)), sample: "最大↓ 888.8 MB/s")
           .uiFont(.caption2, monospacedDigit: true)
           .foregroundStyle(.tertiary)
         ViewThatFits(in: .horizontal) {
@@ -37,6 +39,8 @@ struct SpeedGraph: View, Equatable {
         .uiFont(.caption, monospacedDigit: true)
 
         if series.samples.count >= 2 {
+          let highlightUpload = peakUp > peakDown
+          let latest = highlightUpload ? last.up : last.down
           Chart {
             AreaPlot(series.samples, x: .value("時刻", \.time), y: .value("下り", \.down),
               series: .value("方向", "下り面"))
@@ -65,20 +69,20 @@ struct SpeedGraph: View, Equatable {
 
             PointMark(
               x: .value("時刻", last.time),
-              y: .value("下り", Double(last.down))
+              y: .value("速度", Double(latest))
             )
             .symbolSize(84)
-            .foregroundStyle(SuimyakuTheme.stream.opacity(0.24))
+            .foregroundStyle((highlightUpload ? Color.indigo : SuimyakuTheme.stream).opacity(0.24))
 
             PointMark(
               x: .value("時刻", last.time),
-              y: .value("下り", Double(last.down))
+              y: .value("速度", Double(latest))
             )
             .symbolSize(26)
-            .foregroundStyle(SuimyakuTheme.streamHighlight)
+            .foregroundStyle(highlightUpload ? Color.indigo : SuimyakuTheme.streamHighlight)
           }
           .chartYScale(domain: series.rateDomain)
-          .chartXScale(domain: last.time.addingTimeInterval(-60)...last.time)
+          .chartXScale(domain: last.time.addingTimeInterval(-Double(seconds))...last.time)
           .chartXAxis(.hidden)
           .chartYAxis {
             AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) { tick in
@@ -91,8 +95,8 @@ struct SpeedGraph: View, Equatable {
             }
           }
           .frame(height: 98 * fontScale)
-          .accessibilityLabel("直近60秒の転送速度")
-          .accessibilityValue("下り \(UIFormat.rate(last.down))、上り \(UIFormat.rate(last.up))、最大下り \(UIFormat.rate(peakDown))、平均下り \(series.averageDown.map(UIFormat.rate) ?? "計測中")")
+          .accessibilityLabel("直近\(seconds)秒の転送速度")
+          .accessibilityValue("下り \(UIFormat.rate(last.down))、上り \(UIFormat.rate(last.up))、最大下り \(UIFormat.rate(peakDown))、最大上り \(UIFormat.rate(peakUp))")
         }
       }
     }
@@ -151,6 +155,7 @@ struct DownloadHistorySheet: View {
   let queue: TransferQueue
   @Environment(\.dismiss) private var dismiss
   @Environment(\.uiFontScale) private var fontScale
+  @State private var period = HistoryPeriod.all
   @State private var confirming = false
   @State private var clearFailed = false
 
@@ -161,10 +166,22 @@ struct DownloadHistorySheet: View {
         Spacer()
         Button("閉じる") { dismiss() }.keyboardShortcut(.cancelAction)
       }
-      Text("このMacに直近100件を記録します。所要時間は転送開始の指定から保存までで、待機・一時停止を含みます。")
+      SessionSummary(queue: queue)
+      let records = period.entries(queue.history)
+      let bytes = records.reduce(Int64(0)) { CapacityForecast.add($0, max(0, $1.bytes)) }
+      HStack {
+        Picker("期間", selection: $period) {
+          ForEach(HistoryPeriod.allCases, id: \.self) { item in Text(item.rawValue).tag(item) }
+        }
+        .labelsHidden().pickerStyle(.segmented).frame(maxWidth: 270 * fontScale)
+        Spacer()
+        Text("保存 \(records.count)件 · \(UIFormat.bytes(bytes))")
+          .uiFont(.callout, weight: .medium, monospacedDigit: true)
+      }
+      Text("このMacの直近100件を集計します。所要時間は待機・一時停止を含みます。")
         .uiFont(.callout).foregroundStyle(.secondary)
         .fixedSize(horizontal: false, vertical: true)
-      List(queue.history) { entry in
+      List(records) { entry in
         VStack(alignment: .leading, spacing: 4) {
           HStack {
             Text(entry.name).uiFont(.body).lineLimit(1).truncationMode(.middle)
@@ -190,7 +207,7 @@ struct DownloadHistorySheet: View {
       }
       .listStyle(.bordered)
       .overlay {
-        if queue.history.isEmpty {
+        if records.isEmpty {
           ContentUnavailableView {
             Label("履歴はありません", systemImage: "clock").uiFont(.headline)
           }
@@ -201,7 +218,7 @@ struct DownloadHistorySheet: View {
           .uiFont(.callout).foregroundStyle(.red)
           .fixedSize(horizontal: false, vertical: true)
       }
-      Button("履歴を消去…", role: .destructive) { confirming = true }
+      Button("全履歴を消去…", role: .destructive) { confirming = true }
         .disabled(queue.history.isEmpty)
         .confirmationDialog("履歴をすべて消去しますか？", isPresented: $confirming) {
           Button("履歴を消去", role: .destructive) {
@@ -213,11 +230,33 @@ struct DownloadHistorySheet: View {
             }
           }
         } message: {
-          Text("転送一覧と保存済みファイルは残ります。")
+          Text("表示期間外の履歴も消去します。転送一覧と保存済みファイルは残ります。")
         }
     }
     .padding(20)
     .uiFont(.body)
-    .frame(width: 580 + 300 * (fontScale - 1), height: 420 + 200 * (fontScale - 1))
+    .frame(width: 580 + 300 * (fontScale - 1), height: 510 + 220 * (fontScale - 1))
+  }
+}
+
+private struct SessionSummary: View {
+  let queue: TransferQueue
+
+  var body: some View {
+    let totals = queue.totals
+    VStack(alignment: .leading, spacing: 6) {
+      Text("今回の起動中の通信量").uiFont(.caption).foregroundStyle(.secondary)
+      HStack(spacing: 12) {
+        Label(UIFormat.bytes(totals.down), systemImage: "arrow.down")
+          .foregroundStyle(SuimyakuTheme.stream)
+        Label(UIFormat.bytes(totals.up), systemImage: "arrow.up")
+        Text("うちシード \(UIFormat.bytes(totals.seeded))").foregroundStyle(.secondary)
+      }
+      .uiFont(.callout, weight: .medium, monospacedDigit: true)
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(12)
+    .background(SuimyakuTheme.stream.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+    .help("ワーカーから報告された有効な受信量と送信量の合計です。通信制御分は含みません。アプリを終了するとリセットされます。")
   }
 }

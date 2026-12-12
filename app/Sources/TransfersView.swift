@@ -151,6 +151,15 @@ struct TransfersView: View {
       contentArea
 
       if let row = selectedJob {
+        if let limit = queue.plannedSeeds[row.id] {
+          HStack {
+            Label("保存後にシード · " + limit.rawValue, systemImage: "arrow.up.circle")
+            Spacer()
+            Button("予約を解除") { queue.planSeed(row.id, limit: nil) }.controlSize(.small)
+          }
+          .uiFont(.caption)
+          .padding(.horizontal, 14).padding(.vertical, 6)
+        }
         selectedBanner(for: row)
       }
 
@@ -939,6 +948,13 @@ struct TransfersView: View {
       Button("開始・再開") { queue.start(row.id) }
     }
 
+    if row.canPlanSeed {
+      if queue.plannedSeeds[row.id] != nil {
+        Button("シード予約を解除") { queue.planSeed(row.id, limit: nil) }
+      } else {
+        Button("保存後にシード…") { seedTarget = row }
+      }
+    }
     if row.bookmark != nil {
       Button("Finderで表示") { queue.revealInFinder(row.id) }
     }
@@ -951,7 +967,21 @@ struct TransfersView: View {
     Button("帯域上限…") { bandwidth = row }
       .disabled(row.published)
 
-    Button("優先する") { queue.prioritize(row.id) }
+    let targets: Set<UUID> = commands.selectedJobIDs.contains(row.id) ? commands.selectedJobIDs : [row.id]
+    if !row.published {
+      Menu(targets.count > 1 ? "未完了ジョブの優先度" : "開始の優先度") {
+        ForEach(QueuePriority.allCases, id: \.self) { value in
+          Button {
+            queue.setPriority(value, for: targets)
+          } label: {
+            if targets.count == 1 && row.queuePriority == value {
+              Label(value.title, systemImage: "checkmark")
+            } else { Text(value.title) }
+          }
+        }
+      }
+    }
+    Button("一覧の先頭に移動") { queue.prioritize(row.id) }
 
     Button("再ハッシュ") { queue.rehash(row.id) }
       .disabled(queue.isRunning(row.id) || row.bookmark == nil || row.magnet != nil || row.phase == .configure)
@@ -970,7 +1000,6 @@ struct TransfersView: View {
 
     Divider()
 
-    let targets: Set<UUID> = commands.selectedJobIDs.contains(row.id) ? commands.selectedJobIDs : [row.id]
     Button(targets.count > 1 ? "選択した\(targets.count)件を削除…" : "削除…", role: .destructive) {
       requestRemoval(targets)
     }

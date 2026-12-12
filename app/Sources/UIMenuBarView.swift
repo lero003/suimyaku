@@ -97,6 +97,14 @@ struct MenuBarPopoverView: View {
       Divider()
 
       bandwidthPresetStrip
+      if let daily = queue.settings.daily {
+        let actual = queue.settings.effectiveLimits()
+        let range = DailyBandwidth.clock(daily.start) + "〜" + DailyBandwidth.clock(daily.end)
+        let caps = "↓ " + UIFormat.bandwidth(actual.down * 1024) + " · ↑ " + UIFormat.bandwidth(actual.up * 1024)
+        Text(actual.scheduled ? "時間帯上限を適用中  \(caps)" : "時間帯上限  \(range)")
+          .uiFont(.caption2).foregroundStyle(.secondary)
+          .padding(.bottom, 6)
+      }
 
       Divider()
 
@@ -250,7 +258,7 @@ struct MenuBarPopoverView: View {
     let current = (queue.settings.downKiB, queue.settings.upKiB)
     let isCustom = !presets.contains { $0.down == current.0 && $0.up == current.1 }
     return HStack(spacing: 6) {
-      Label("帯域", systemImage: "speedometer")
+      Label(queue.settings.daily == nil ? "帯域" : "通常", systemImage: "speedometer")
         .uiFont(.caption2)
         .foregroundStyle(.secondary)
       if isCustom {
@@ -277,7 +285,8 @@ struct MenuBarPopoverView: View {
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(active ? .isSelected : [])
-        .help(preset.down == 0 ? "上下とも無制限" : "下り \(preset.down) KiB/s・上り \(preset.up) KiB/s")
+        .help((preset.down == 0 ? "通常の上限を解除" : "下り \(preset.down) KiB/s・上り \(preset.up) KiB/s")
+          + (queue.settings.daily == nil ? "" : "（時間帯上限は維持）"))
       }
     }
     .padding(.horizontal, 12)

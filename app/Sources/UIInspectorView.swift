@@ -15,6 +15,7 @@ struct TransferInspectorView: View {
     let token: UUID
     let input: String
   }
+  @AppStorage("suimyaku.graphSeconds") private var graphSeconds = 60
   @State private var verifiedRequest: ChecksumRequest?
   @State private var verification: ChecksumVerification = .invalid
   let onConfigure: (TransferJob) -> Void
@@ -133,10 +134,15 @@ struct TransferInspectorView: View {
       }
     }
 
-    if let series = queue.speeds[job.id], job.phase == .downloading {
-      InspectorCard(title: "転送速度 · 直近60秒") {
-        SpeedGraph(series: series).equatable()
-        if let mean = series.averageDown {
+    if let series = queue.speeds[job.id], job.phase == .downloading || job.phase == .seeding {
+      InspectorCard(title: "転送速度") {
+        Picker("グラフの期間", selection: $graphSeconds) {
+          Text("15秒").tag(15)
+          Text("30秒").tag(30)
+          Text("60秒").tag(60)
+        }.pickerStyle(.segmented).labelsHidden()
+        SpeedGraph(series: series.visible(seconds: graphSeconds), seconds: graphSeconds).equatable()
+        if job.phase == .downloading, let mean = series.averageDown {
           HStack {
             Text("平均下り（最大30秒）").foregroundStyle(.secondary)
             Spacer(minLength: 8)
@@ -153,7 +159,7 @@ struct TransferInspectorView: View {
         if let limits = queue.limits(for: job.id) {
           let down = UIFormat.bandwidth(limits.down)
           let up = UIFormat.bandwidth(limits.up)
-          infoRow("現在の割り当て", "↓ \(down) · ↑ \(up)")
+          infoRow("現在の割り当て", job.phase == .seeding ? "↑ \(up)" : "↓ \(down) · ↑ \(up)")
         }
       }
     }

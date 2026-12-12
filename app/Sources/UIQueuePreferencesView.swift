@@ -33,6 +33,11 @@ struct QueuePreferencesView: View {
   @State private var concurrency = 3
   @State private var down = "0"
   @State private var up = "0"
+  @State private var useSchedule = false
+  @State private var start = "09:00"
+  @State private var end = "18:00"
+  @State private var daytimeDown = "5120"
+  @State private var daytimeUp = "1024"
   @State private var fixedPort = false
   @State private var port = "51413"
   @State private var discovery = true
@@ -78,18 +83,26 @@ struct QueuePreferencesView: View {
     queue.settings.socks5Enabled != proxyEnabled || proxyEnabled && validProxyPort != queue.settings.socks5Port
   }
 
+  private var dailyDraft: DailyBandwidth? {
+    guard useSchedule, let a = DailyBandwidth.parse(start), let b = DailyBandwidth.parse(end),
+      let d = parsePrefBandwidth(daytimeDown), let u = parsePrefBandwidth(daytimeUp) else { return nil }
+    let daily = DailyBandwidth(start: a, end: b, downKiB: d, upKiB: u)
+    return daily.valid ? daily : nil
+  }
+
   private var networkDraft: QueueSettings? {
-    guard let d = parsePrefBandwidth(down), let u = parsePrefBandwidth(up), let p = validPort, let socksPort = validProxyPort
-    else { return nil }
-    return QueueSettings(
-      concurrency: queue.settings.slots,
-      basePort: p == 0 ? nil : p,
-      downKiB: d,
-      upKiB: u,
-      discovery: proxyEnabled ? queue.settings.discovery : discovery,
-      preventSleep: queue.settings.preventSleep,
-      peerEncryption: peerEncryption, socks5Enabled: proxyEnabled, socks5Port: socksPort
-    )
+    guard let d = parsePrefBandwidth(down), let u = parsePrefBandwidth(up), let p = validPort,
+      let socksPort = validProxyPort, !useSchedule || dailyDraft != nil else { return nil }
+    var draft = queue.settings
+    draft.basePort = p == 0 ? nil : p
+    draft.downKiB = d
+    draft.upKiB = u
+    draft.daily = dailyDraft
+    if !proxyEnabled { draft.discovery = discovery }
+    draft.peerEncryption = peerEncryption
+    draft.socks5Enabled = proxyEnabled
+    draft.socks5Port = socksPort
+    return draft
   }
 
   private var hasNetworkChanges: Bool {
@@ -173,6 +186,16 @@ struct QueuePreferencesView: View {
 
       Section("動作・常駐") {
         NotificationPreference()
+        Toggle("省電力表示", isOn: Binding(
+          get: { queue.settings.reduceUpdates },
+          set: { value in
+            var draft = queue.settings
+            draft.reduceUpdates = value
+            applySettings(draft)
+          }
+        ))
+        Text("表示中の速度・進捗の更新を約2秒ごとに抑えます。通信、検証、保存は通常どおり続きます。")
+          .uiFont(.caption).foregroundStyle(.secondary)
         Toggle("クリップボードのMagnetリンクを提案", isOn: $suggestClipboardMagnet)
         Text("メインウィンドウがアクティブになるとクリップボードのテキストを確認します。提案だけでは通信しません。")
           .uiFont(.caption)
@@ -247,6 +270,18 @@ struct QueuePreferencesView: View {
             presetButton("無制限", d: 0, u: 0)
             presetButton("5 MiB/s", d: 5120, u: 1024)
             presetButton("20 MiB/s", d: 20480, u: 5120)
+          }
+        }
+
+        Section("時間帯別の帯域上限") {
+          Toggle("毎日、指定した時間帯に帯域を絞る", isOn: $useSchedule)
+          if useSchedule {
+            TextField("開始（24時間制）", text: $start, prompt: Text("09:00"))
+            TextField("終了（24時間制）", text: $end, prompt: Text("18:00"))
+            TextField("時間帯の下り (KiB/s)", text: $daytimeDown)
+            TextField("時間帯の上り (KiB/s)", text: $daytimeUp)
+            Text("このMacの時刻で判定します。22:00〜07:00のように日をまたげます。0は追加制限なし。通常の上限と重なる場合は低いほうを使います。")
+              .uiFont(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
           }
         }
 
@@ -343,13 +378,16 @@ struct QueuePreferencesView: View {
           Text("開始ポートは1024〜\(maximumNetworkPort)の整数で指定してください。")
             .uiFont(.caption)
             .foregroundStyle(.red)
+        } else if useSchedule && dailyDraft == nil {
+          Text("異なる開始・終了時刻（例 09:00）と上下の整数値を入力し、片方以上を1〜1,000,000にしてください。")
+            .uiFont(.caption).foregroundStyle(.red)
         } else if networkDraft == nil {
           Text("帯域上限は0〜1,000,000 KiB/sの整数で指定してください。")
             .uiFont(.caption)
             .foregroundStyle(.red)
         } else if hasNetworkChanges && queue.hasWorkers {
           Label(networkDraft?.requiresReconnect(from: queue.settings) == true
-            ? "接続設定の変更により稼働中の転送が再接続します"
+            ? "受信は再接続し、シードと予約は停止します"
             : "帯域上限は転送を止めずに反映されます", systemImage: "info.circle")
             .uiFont(.caption)
             .foregroundStyle(.secondary)
@@ -455,6 +493,13 @@ struct QueuePreferencesView: View {
 
   private func syncNetworkFromQueue() {
     let s = queue.settings
+    useSchedule = s.daily != nil
+    if let daily = s.daily {
+      start = DailyBandwidth.clock(daily.start)
+      end = DailyBandwidth.clock(daily.end)
+      daytimeDown = String(daily.downKiB)
+      daytimeUp = String(daily.upKiB)
+    }
     down = String(s.downKiB)
     up = String(s.upKiB)
     if let p = s.basePort {

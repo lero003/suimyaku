@@ -35,6 +35,14 @@ struct SpeedSeries: Equatable {
   private var idleDuration = 0.0
   private var lastStall = 0
 
+  // Display a shorter window without shortening the ETA sampling period.
+  func visible(seconds: Int) -> Self {
+    guard let last = samples.last, seconds < 60 else { return self }
+    var window = self
+    window.samples.removeAll { last.time.timeIntervalSince($0.time) > Double(seconds) }
+    return window
+  }
+
   var rateDomain: ClosedRange<Double> {
     let peak = samples.reduce(Int64(1024)) { max($0, $1.down, $1.up) }
     return 0...Double(peak)
@@ -76,5 +84,17 @@ struct SpeedSeries: Equatable {
     idleDuration = down == 0 ? idleDuration + elapsed : 0
     if idleDuration >= 6 { lastStall = sequence }
     samples.append(Sample(id: sequence, time: now, down: down, up: up, elapsed: elapsed))
+  }
+}
+
+enum HistoryPeriod: String, CaseIterable {
+  case today = "今日", week = "直近7日", all = "全履歴"
+
+  func entries(_ history: [DownloadRecord], now: Date = .now, calendar: Calendar = .autoupdatingCurrent)
+    -> [DownloadRecord] {
+    if self == .all { return history }
+    let today = calendar.startOfDay(for: now)
+    let start = calendar.date(byAdding: .day, value: self == .week ? -6 : 0, to: today) ?? today
+    return history.filter { $0.finished >= start && $0.finished <= now }
   }
 }

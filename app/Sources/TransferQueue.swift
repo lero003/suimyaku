@@ -36,6 +36,7 @@ struct TransferJob: Identifiable, Codable, Sendable {
   var selected: Set<Int> = []
   var total: Int64 = 0
   var phase: JobPhase = .configure
+  var priority: QueuePriority?
   var published = false
   var downLimit = 0, upLimit = 0
   var completed: Int64 = 0, uploaded: Int64 = 0, downloaded: Int64 = 0
@@ -44,6 +45,10 @@ struct TransferJob: Identifiable, Codable, Sendable {
   var exportSummary: ExportSummary?
   var diagnostics: [String]?
   var message: String?
+  var canPlanSeed: Bool {
+    !published && magnet == nil && bookmark != nil && !selected.isEmpty && offlineCheck != true
+      && [.queued, .checking, .downloading, .verifying].contains(phase)
+  }
   var canSeed: Bool {
     published && phase == .complete && stagingCleared == true && bookmark != nil && magnet == nil
       && total > 0 && !selected.isEmpty
@@ -77,6 +82,8 @@ struct QueueSettings: Codable, Equatable {
   var peerEncryption: PeerEncryption = .enabled
   var socks5Enabled = false
   var socks5Port: UInt16 = 1080
+  var daily: DailyBandwidth?
+  var reduceUpdates = false
 
   var activeProxyPort: UInt16 { socks5Enabled ? socks5Port : 0 }
   var allowDiscovery: Bool { discovery && !socks5Enabled }
@@ -121,6 +128,9 @@ extension QueueSettings {
     upKiB = try values.decode(Int.self, forKey: .upKiB)
     discovery = try values.decode(Bool.self, forKey: .discovery)
     preventSleep = try values.decode(Bool.self, forKey: .preventSleep)
+    daily = try values.decodeIfPresent(DailyBandwidth.self, forKey: .daily)
+    guard daily?.valid != false else { throw TransferError("時間帯別の設定が不正です。") }
+    reduceUpdates = try values.decodeIfPresent(Bool.self, forKey: .reduceUpdates) ?? false
     if values.contains(.socks5Enabled) || values.contains(.socks5Port) {
       socks5Enabled = try values.decode(Bool.self, forKey: .socks5Enabled)
       socks5Port = try values.decode(UInt16.self, forKey: .socks5Port)
@@ -148,6 +158,7 @@ final class TransferQueue {
   private(set) var jobs: [TransferJob] = []
   var settings = QueueSettings()
   private(set) var history: [DownloadRecord] = []
+  private(set) var totals = SessionTotals()
   private(set) var speeds: [UUID: SpeedSeries] = [:]
   // Only high-frequency progress notifications are coalesced. The model,
   // journal and control plane always read the latest values.
@@ -171,19 +182,23 @@ final class TransferQueue {
     withMutation(keyPath: \.jobs) {}
     withMutation(keyPath: \.metrics) {}
     withMutation(keyPath: \.speeds) {}
+    withMutation(keyPath: \.totals) {}
   }
 
   private func publishProgress(
     now: SuspendingClock.Instant, jobsChanged: Bool = false, metricsChanged: Bool = true,
     sampled: Bool = false
   ) {
-    if windowVisible {
-      if jobsChanged { withMutation(keyPath: \.jobs) {} }
+    if windowVisible && !settings.reduceUpdates {
+      if jobsChanged {
+        withMutation(keyPath: \.jobs) {}
+        withMutation(keyPath: \.totals) {}
+      }
       if metricsChanged { withMutation(keyPath: \.metrics) {} }
       if sampled { withMutation(keyPath: \.speeds) {} }
     } else if jobsChanged || metricsChanged || sampled {
       displayPending = true
-      if lastDisplay.duration(to: now) >= .seconds(5) {
+      if lastDisplay.duration(to: now) >= .seconds(windowVisible ? 2 : 5) {
         lastDisplay = now
         flushDisplay()
       }
@@ -676,6 +691,7 @@ final class TransferQueue {
       jobs[i] = previous
       throw error
     }
+    plannedSeeds[id] = nil
     capacityRevision += 1
     schedule()
   }
@@ -709,6 +725,15 @@ final class TransferQueue {
   }
   private(set) var seedSessions: [UUID: (start: ContinuousClock.Instant, limit: SeedLimit, initial: Int64)] = [:]
 
+  // One-time consent is bound to the current selection and destination.
+  // It must not survive a pause, a new configuration, or an app restart.
+  private(set) var plannedSeeds: [UUID: SeedLimit] = [:]
+
+  func planSeed(_ id: UUID, limit: SeedLimit?) {
+    guard let item = job(id), item.canPlanSeed || limit == nil else { return }
+    plannedSeeds[id] = limit
+  }
+
   func startSeed(_ id: UUID, limit: SeedLimit) {
     guard !cleaningStaging, !terminating, !needsMigration,
       let i = index(id), jobs[i].canSeed, running[id] == nil else { return }
@@ -728,6 +753,7 @@ final class TransferQueue {
     save()
   }
   private func pauseJob(at i: Int) {
+    plannedSeeds[jobs[i].id] = nil
     if jobs[i].published {
       jobs[i].message = jobs[i].phase == .seeding ? "シードを停止しました。" : "保存済みファイルの再ハッシュを中止しました。"
       jobs[i].phase = .complete
@@ -738,6 +764,7 @@ final class TransferQueue {
     running[jobs[i].id]?.cancel()
   }
   func pauseAll() {
+    plannedSeeds.removeAll()
     guard canPauseAny else { return }
     for i in jobs.indices where jobs[i].canPause {
       pauseJob(at: i)
@@ -832,6 +859,19 @@ final class TransferQueue {
     }
   }
 
+  func setPriority(_ priority: QueuePriority, for ids: Set<UUID>) {
+    let previous = jobs
+    for i in jobs.indices where ids.contains(jobs[i].id) && !jobs[i].published {
+      jobs[i].priority = priority == .normal ? nil : priority
+    }
+    do { try persist() } catch {
+      jobs = previous
+      notice = "優先度を保存できませんでした。"
+      return
+    }
+    schedule()
+  }
+
   func prioritize(_ id: UUID) {
     guard let i = index(id) else { return }
     jobs.insert(jobs.remove(at: i), at: 0)
@@ -882,6 +922,7 @@ final class TransferQueue {
       throw error
     }
     for id in targetIDs {
+      plannedSeeds[id] = nil
       metrics.removeValue(forKey: id)
       speeds.removeValue(forKey: id)
     }
@@ -941,14 +982,16 @@ final class TransferQueue {
 
   func limits(for id: UUID) -> WorkerLimits? {
     guard let target = job(id) else { return nil }
-    if settings.downKiB == 0 && settings.upKiB == 0 {
+    let limits = settings.effectiveLimits()
+    if limits.down == 0 && limits.up == 0 {
       return WorkerLimits(down: target.phase == .seeding ? 0 : min(max(0, target.downLimit), 1_000_000) * 1024,
         up: min(max(0, target.upLimit), 1_000_000) * 1024)
     }
     let active = networkJobs.subtracting([id]).compactMap { job($0) } + [target]
     return WorkerLimits(
-      down: target.phase == .seeding ? 0 : QueueSettings.bandwidthShares(globalKiB: settings.downKiB, capsKiB: active.filter { $0.phase != .seeding }.map(\.downLimit)).last!,
-      up: QueueSettings.bandwidthShares(globalKiB: settings.upKiB, capsKiB: active.map(\.upLimit)).last!)
+      down: target.phase == .seeding ? 0 : QueueSettings.bandwidthShares(globalKiB: limits.down,
+        capsKiB: active.filter { $0.phase != .seeding }.map(\.downLimit)).last!,
+      up: QueueSettings.bandwidthShares(globalKiB: limits.up, capsKiB: active.map(\.upLimit)).last!)
   }
 
   func setLimits(_ id: UUID, down: Int, up: Int) {
@@ -960,6 +1003,7 @@ final class TransferQueue {
   func applySettings(_ value: QueueSettings) throws {
     load()
     guard loaded else { throw TransferError("キューが使用できません。") }
+    guard value.daily?.valid != false else { throw TransferError("時間帯別の設定が不正です。") }
     guard value.socks5Port != 0 else { throw TransferError("SOCKS5のポートが不正です。") }
     // Do not display a new route while old sockets (including stopped
     // announces) can still be active.
@@ -984,6 +1028,8 @@ final class TransferQueue {
       jobs = previousJobs
       throw TransferError("設定を保存できませんでした。変更は適用されていません。空き容量とアクセス権を確認してください。")
     }
+    if previous.reduceUpdates && !settings.reduceUpdates { flushDisplay() }
+    if settings.requiresReconnect(from: previous) { plannedSeeds.removeAll() }
     for (id, task) in running {
       updateAssertion(id)
       if restart.contains(id) || (settings.requiresReconnect(from: previous) && job(id)?.phase == .seeding) { task.cancel() }
@@ -1008,15 +1054,19 @@ final class TransferQueue {
       running.keys.allSatisfy({ job($0)?.phase == .seeding }), let id = running.keys.first {
       running[id]?.cancel()
     }
-    for item in jobs
-    where running.count < settings.slots && item.phase == .queued
-      && running[item.id] == nil
-    {
-      running[item.id] = Task { await execute(item) }
+    // Within each priority, preserve the user-defined order. Active jobs
+    // retain their slots and fair bandwidth allocation.
+    for priority in QueuePriority.allCases {
+      guard running.count < settings.slots else { break }
+      for item in jobs where item.phase == .queued && item.queuePriority == priority && running[item.id] == nil {
+        running[item.id] = Task { await execute(item) }
+        if running.count == settings.slots { break }
+      }
     }
   }
   private func execute(_ job: TransferJob, checkOnly: Bool = false, seedLimit: SeedLimit? = nil) async {
     var seedFolder: URL?
+    var saved = false
     defer {
       seedFolder?.stopAccessingSecurityScopedResource()
       if seedLimit != nil, let i = index(job.id) {
@@ -1036,6 +1086,12 @@ final class TransferQueue {
       if running.isEmpty { flushDisplay() }
       usageRevision += 1
       save()
+      if saved, let limit = plannedSeeds.removeValue(forKey: job.id),
+        !Task.isCancelled, !terminating {
+        startSeed(job.id, limit: limit)
+      } else if self.job(job.id)?.phase != .queued {
+        plannedSeeds[job.id] = nil
+      }
       schedule()
     }
     guard index(job.id) != nil, !Task.isCancelled else { return }
@@ -1090,6 +1146,7 @@ final class TransferQueue {
         try Task.checkCancellation()
       } else if job.published || (job.readyToExport == true && !checkOnly), let m {
         try await finish(job, metadata: m, checkOnly: checkOnly)
+        saved = !checkOnly && !job.published
         return
       }
       var port = 0
@@ -1153,6 +1210,7 @@ final class TransferQueue {
         jobs[current].readyToExport = true
         try persist()
         try await finish(job, metadata: m, checkOnly: false)
+        saved = true
       }
     } catch {
       guard let i = index(job.id) else { return }
@@ -1481,6 +1539,7 @@ final class TransferQueue {
       updated.completed = completed
       updated.downloaded = min(Int64.max / 2, updated.downloaded + down)
       updated.uploaded = min(Int64.max / 2, updated.uploaded + up)
+      _totals.add(down: down, up: up, seed: status.result == "seeding")
       _jobs[i] = updated
     }
     publishProgress(now: now, jobsChanged: jobsChanged, metricsChanged: metricsChanged, sampled: sampled)

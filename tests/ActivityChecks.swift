@@ -60,6 +60,9 @@ extension TransferChecks {
     try require(samples.rateDomain == 0...8192, "upload peak missing")
     for i in 0..<120 { samples.append(down: Int64(i), up: 0, now: now.addingTimeInterval(Double(i))) }
     try require(samples.samples.count == 61 && samples.samples.first?.down == 59, "speed window")
+    try require(samples.visible(seconds: 15).samples.count == 16 &&
+      samples.visible(seconds: 30).samples.count == 31 && samples.samples.count == 61,
+      "display range changed retained samples")
     var smooth = SpeedSeries()
     var time = Date(timeIntervalSince1970: 86_390)
     func add(_ down: Int64, _ elapsed: Double) {
@@ -105,6 +108,46 @@ extension TransferChecks {
     let record = DownloadRecord(job: job, finished: now.addingTimeInterval(4))
     try require(record.name == "renamed" && record.average == 256, "average rate")
     try require(DownloadRecord(job: job, finished: now).average == nil, "zero interval")
+    try checkDailyPolicy()
+  }
+
+  static func checkDailyPolicy() throws {
+    for value in ["24:00", "08:60", "-1:00", "1:2", "09:00:01", ""] {
+      try require(DailyBandwidth.parse(value) == nil, "invalid clock accepted")
+    }
+    for m in 0..<1440 {
+      try require(DailyBandwidth.parse(DailyBandwidth.clock(m)) == m, "local minute conversion")
+    }
+    let day = DailyBandwidth(start: 420, end: 1320, downKiB: 100, upKiB: 0)
+    let night = DailyBandwidth(start: 1320, end: 420, downKiB: 0, upKiB: 120)
+    try require(day.contains(420) && !day.contains(1320) && night.contains(0) && night.contains(1320)
+      && (0..<1440).allSatisfy { day.contains($0) != night.contains($0) }, "daily bounds")
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    let noon = Date(timeIntervalSince1970: 12 * 3600)
+    var settings = QueueSettings(downKiB: 300, upKiB: 50)
+    settings.daily = day
+    try require(settings.effectiveLimits(at: noon, calendar: calendar) == (100,50,true), "day limit")
+    calendar.timeZone = TimeZone(secondsFromGMT: -8 * 3600)!
+    try require(settings.effectiveLimits(at: noon, calendar: calendar) == (300,50,false), "zone change")
+    settings.daily = night
+    try require(settings.effectiveLimits(at: noon, calendar: calendar) == (300,50,true), "relaxed a base cap")
+    settings.upKiB = 0
+    try require(settings.effectiveLimits(at: noon, calendar: calendar) == (300,120,true), "night cap")
+    settings.daily = DailyBandwidth(start: 0, end: 0, downKiB: 0, upKiB: 1)
+    try expectError("empty time range") {
+      _ = try JSONDecoder().decode(QueueSettings.self, from: JSONEncoder().encode(settings))
+    }
+    var totals = SessionTotals()
+    totals.add(down: 100, up: 8, seed: false)
+    totals.add(down: 0, up: 12, seed: true)
+    try require(totals.down == 100 && totals.up == 20 && totals.seeded == 12, "session counters")
+    let sample = TransferJob(hash: "stats", title: "temp")
+    let records = [0,1,6,7,10].map { DownloadRecord(job: sample, finished: noon.addingTimeInterval(Double(-86400 * $0))) }
+    try require(HistoryPeriod.today.entries(records, now: noon, calendar: calendar).count == 1
+      && HistoryPeriod.week.entries(records, now: noon, calendar: calendar).count == 3
+      && HistoryPeriod.all.entries(records, now: noon, calendar: calendar).count == 5, "history range")
+    print("OK: daily limits, midnight, time zone, session counters, calendar history and chart range")
   }
 }
 

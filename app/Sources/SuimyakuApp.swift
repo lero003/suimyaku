@@ -216,7 +216,14 @@ private struct SuimyakuCommands: Commands {
           || selectedJob.map { queue.isRunning($0.id) } == true
       )
 
-      Button("優先する") {
+      Menu("開始の優先度") {
+        ForEach(QueuePriority.allCases, id: \.self) { value in
+          Button(value.title) { queue.setPriority(value, for: commands.selectedJobIDs) }
+        }
+      }
+      .disabled(!queue.jobs.contains { !$0.published && commands.selectedJobIDs.contains($0.id) })
+
+      Button("一覧の先頭に移動") {
         if let id = selectedJob?.id { queue.prioritize(id) }
       }
       .keyboardShortcut(.upArrow, modifiers: .command)

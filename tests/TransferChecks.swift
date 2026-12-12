@@ -490,6 +490,20 @@ import os
     queue.pauseAll()
     try await wait(queue, id: active) { _ in !queue.hasWorkers }
 
+    queue.setPriority(.low, for: [active])
+    queue.setPriority(.high, for: [waiting])
+    queue.resumeAll()
+    try require(queue.isRunning(waiting) && !queue.isRunning(active), "priority ignored")
+    queue.setPriority(.normal, for: [active, waiting])
+    try require(queue.isRunning(waiting) && queue.jobs.allSatisfy { $0.queuePriority == .normal },
+      "priority change interrupted worker")
+    queue.pauseAll()
+    try await wait(queue, id: waiting) { _ in !queue.hasWorkers }
+    queue.resumeAll()
+    try require(queue.isRunning(active), "same-priority order changed")
+    queue.pauseAll()
+    try await wait(queue, id: active) { _ in !queue.hasWorkers }
+    print("OK: queue priority, selection reset, stable order and non-preemption")
     try require(
       QueueSettings.maxFixedBasePort(for: 3) == 65533 && QueueSettings.maxFixedBasePort(for: 8) == 65528,
       "fixed port range must preserve three-slot settings and fit eight slots")
