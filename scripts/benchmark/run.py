@@ -22,6 +22,9 @@ LOCAL = ("127.0.0.1", 0)
 
 
 class Peer(socketserver.StreamRequestHandler):
+    def piece(self, index):
+        return PIECE
+
     def handle(self):
         self.connection.settimeout(15)
         hello = self.rfile.read(68)
@@ -47,7 +50,7 @@ class Peer(socketserver.StreamRequestHandler):
                 return
             sent += count
             time.sleep(max(0, start + sent / RATE - time.monotonic()))
-            self.wfile.write(struct.pack(">IBII", count + 9, 7, index, offset) + PIECE[offset:offset+count])
+            self.wfile.write(struct.pack(">IBII", count + 9, 7, index, offset) + self.piece(index)[offset:offset+count])
             self.server.sent = sent
         # Let the client finish hashing before it tears down the peer socket.
         try:

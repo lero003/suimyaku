@@ -17,11 +17,11 @@ def replace(path, old, new):
 
 
 def build(which):
-    if which not in ("v0.6.0", "current"):
-        raise SystemExit("Expected v0.6.0 or current")
+    if which not in ("v0.6.0", "current", "seed"):
+        raise SystemExit("Expected v0.6.0, current or seed")
     (ROOT / ".build").mkdir(exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=f"trial-{which}-", dir=ROOT / ".build"))
-    if which == "current":
+    if which in ("current", "seed"):
         for name in ("app", "assets", "scripts", "worker"):
             shutil.copytree(ROOT / name, work / name)
         shutil.copy(ROOT / "Makefile", work)
@@ -31,19 +31,23 @@ def build(which):
         subprocess.run(["tar", "-xf", "src.tar"], cwd=work, check=True)
         (work / "src.tar").unlink()
     src = work / "app/Sources"
-    shutil.copy(Path(__file__).with_name("Trial.swift"), src)
-    replace(src / "SuimyakuApp.swift", "    dockProgress.start(observing: queue)",
-            """    dockProgress.start(observing: queue)
+    if which == "seed":
+        shutil.copy(Path(__file__).with_name("SeedTrial.swift"), src / "SuimyakuApp.swift")
+    else:
+        shutil.copy(Path(__file__).with_name("Trial.swift"), src)
+        replace(src / "SuimyakuApp.swift", "    dockProgress.start(observing: queue)",
+                """    dockProgress.start(observing: queue)
     Task {
       await runTrial(queue, commands)
       NSApp.terminate(nil)
     }""")
-    replace(src / "TransferQueue.swift", '    if status.result == "ready" {',
-            '    if status.result == "ready" {\n      markTrial("ready")')
-    replace(src / "TransferQueue.swift", '      try VerifiedExport.run(',
-            '      markTrial("export")\n      defer { markTrial("published") }\n      try VerifiedExport.run(')
+        replace(src / "TransferQueue.swift", '    if status.result == "ready" {',
+                '    if status.result == "ready" {\n      markTrial("ready")')
+        replace(src / "TransferQueue.swift", '      try VerifiedExport.run(',
+                '      markTrial("export")\n      defer { markTrial("published") }\n      try VerifiedExport.run(')
     makefile = work / "Makefile"
-    makefile.write_text(makefile.read_text().replace("dev.suimyaku.review", "dev.suimyaku.localbench"))
+    bundle = "dev.suimyaku.seedbench" if which == "seed" else "dev.suimyaku.localbench"
+    makefile.write_text(makefile.read_text().replace("dev.suimyaku.review", bundle))
     go = work / "worker/cmd/suimyaku-worker"
     test = (go / "download_test.go").read_text()
     fixture = test[test.index("type fixtureNetwork struct"):test.index("func TestPrivateTrackerTransfer")]
