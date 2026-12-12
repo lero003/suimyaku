@@ -443,7 +443,7 @@ struct SecurityPipelineView: View {
     case .cleanup: return 3
     case .verifying:
       switch exportStage {
-      case .writing, .synchronizing, .readingBack, .publishing: return 2
+      case .cloning, .writing, .synchronizing, .readingBack, .publishing: return 2
       case .snapshot, .verifying, nil: return 1
       }
     case .seeding: return 2

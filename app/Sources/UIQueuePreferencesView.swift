@@ -6,6 +6,24 @@ private func parsePrefBandwidth(_ text: String) -> Int? {
   return n
 }
 
+extension PeerEncryption {
+  var title: String {
+    switch self {
+    case .enabled: "有効"
+    case .required: "必須"
+    case .disabled: "無効"
+    }
+  }
+
+  var explanation: String {
+    switch self {
+    case .enabled: "MSE/PEを優先し、相手に応じて平文通信も許可します。"
+    case .required: "ピアとの接続とデータ転送にMSE/PEを必須とします。接続できる相手が減る場合があります。"
+    case .disabled: "ピアとの通信には平文だけを使います。"
+    }
+  }
+}
+
 struct QueuePreferencesView: View {
   let queue: TransferQueue
 
@@ -17,8 +35,13 @@ struct QueuePreferencesView: View {
   @State private var fixedPort = false
   @State private var port = "51413"
   @State private var discovery = true
+  @State private var proxyEnabled = false
+  @State private var proxyPort = "1080"
+  @State private var saveError: String?
+  @State private var peerEncryption: PeerEncryption = .enabled
 
   private var validPort: Int? {
+    if proxyEnabled { return queue.settings.basePort ?? 0 }
     if !fixedPort { return 0 }
     let trimmed = port.trimmingCharacters(in: .whitespacesAndNewlines)
     guard let n = Int(trimmed), (1024...maximumNetworkPort).contains(n) else {
@@ -35,16 +58,27 @@ struct QueuePreferencesView: View {
     (queue.settings.basePort ?? 0) <= QueueSettings.maxFixedBasePort(for: concurrency)
   }
 
+  private var validProxyPort: UInt16? {
+    guard proxyEnabled else { return queue.settings.socks5Port }
+    guard let port = UInt16(proxyPort.trimmingCharacters(in: .whitespacesAndNewlines)), port > 0 else { return nil }
+    return port
+  }
+
+  private var changingRoute: Bool {
+    queue.settings.socks5Enabled != proxyEnabled || proxyEnabled && validProxyPort != queue.settings.socks5Port
+  }
+
   private var networkDraft: QueueSettings? {
-    guard let d = parsePrefBandwidth(down), let u = parsePrefBandwidth(up), let p = validPort
+    guard let d = parsePrefBandwidth(down), let u = parsePrefBandwidth(up), let p = validPort, let socksPort = validProxyPort
     else { return nil }
     return QueueSettings(
       concurrency: queue.settings.slots,
       basePort: p == 0 ? nil : p,
       downKiB: d,
       upKiB: u,
-      discovery: discovery,
-      preventSleep: queue.settings.preventSleep
+      discovery: proxyEnabled ? queue.settings.discovery : discovery,
+      preventSleep: queue.settings.preventSleep,
+      peerEncryption: peerEncryption, socks5Enabled: proxyEnabled, socks5Port: socksPort
     )
   }
 
@@ -77,6 +111,13 @@ struct QueuePreferencesView: View {
     )
     .uiFont(.callout)
     .onAppear { syncFromQueue() }
+    .alert("設定を変更できません", isPresented: Binding(
+      get: { saveError != nil }, set: { if !$0 { saveError = nil } }
+    )) {
+      Button("閉じる") {}
+    } message: {
+      Text(saveError ?? "")
+    }
   }
 
   private var generalTab: some View {
@@ -129,7 +170,7 @@ struct QueuePreferencesView: View {
               guard newValue != queue.settings.preventSleep else { return }
               var updated = queue.settings
               updated.preventSleep = newValue
-              queue.applySettings(updated)
+              applySettings(updated)
             }
           )
         )
@@ -157,7 +198,7 @@ struct QueuePreferencesView: View {
             Button("同時転送数を適用") {
               var settings = queue.settings
               settings.concurrency = concurrency
-              queue.applySettings(settings)
+              applySettings(settings)
             }
               .buttonStyle(.borderedProminent)
               .tint(SuimyakuTheme.stream)
@@ -186,14 +227,48 @@ struct QueuePreferencesView: View {
           }
         }
 
-        Section("ピア接続と待受ポート") {
-          Toggle("Public TorrentのDHT・PEXを有効にする", isOn: $discovery)
-          Toggle("待受ポートを固定する", isOn: $fixedPort)
-          if fixedPort {
-            TextField("開始ポート (1024〜\(maximumNetworkPort))", text: $port)
-            Text("現在の同時転送数では開始番号から連番で\(queue.settings.slots)ポートを使用します。")
-              .uiFont(.caption)
-              .foregroundStyle(.secondary)
+        Section("SOCKS5（実験機能）") {
+          Toggle("転送にローカルプロキシを使う", isOn: $proxyEnabled)
+          if proxyEnabled {
+            TextField("127.0.0.1 のポート", text: $proxyPort)
+            Text("認証不要のSOCKS5サーバーが必要です。トラッカーの名前はプロキシ経由でCloudflareのDNS over HTTPSに問い合わせます。")
+              .uiFont(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Text("HTTP(S)トラッカーと発信TCPのみ。UDP・DHT・PEX・着信は停止します。失敗時は直接接続に戻りません。匿名性は保証されません。")
+              .uiFont(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+          } else if queue.settings.socks5Enabled {
+            Text("オフにすると次回の転送は直接接続になり、相手にIPアドレスが伝わります。")
+              .uiFont(.caption).foregroundStyle(.orange)
+          }
+        }
+
+        Section("ピア通信の暗号化（MSE/PE）") {
+          Picker("暗号化", selection: $peerEncryption) {
+            ForEach(PeerEncryption.allCases, id: \.self) { mode in
+              Text(mode.title).tag(mode)
+            }
+          }
+          .pickerStyle(.segmented)
+          .labelsHidden()
+          .accessibilityLabel("ピア通信の暗号化")
+          Text(peerEncryption.explanation)
+            .uiFont(.callout)
+            .fixedSize(horizontal: false, vertical: true)
+          Text("MSE/PEはIPアドレスを隠しません。トラッカーやDHTの通信は対象外です。")
+            .uiFont(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+
+        if !proxyEnabled {
+          Section("ピア接続と待受ポート") {
+            Toggle("Public TorrentのDHT・PEXを有効にする", isOn: $discovery)
+            Toggle("待受ポートを固定する", isOn: $fixedPort)
+            if fixedPort {
+              TextField("開始ポート (1024〜\(maximumNetworkPort))", text: $port)
+              Text("現在の同時転送数では開始番号から連番で\(queue.settings.slots)ポートを使用します。")
+                .uiFont(.caption)
+                .foregroundStyle(.secondary)
+            }
           }
         }
       }
@@ -201,7 +276,13 @@ struct QueuePreferencesView: View {
 
       Divider()
       HStack {
-        if validPort == nil {
+        if validProxyPort == nil {
+          Text("SOCKS5のポートは1〜65535の整数で指定してください。")
+            .uiFont(.caption).foregroundStyle(.red)
+        } else if changingRoute && queue.hasWorkers {
+          Text("SOCKS5を変更するには全ジョブの停止を待ってください。")
+            .uiFont(.caption).foregroundStyle(.orange)
+        } else if validPort == nil {
           Text("開始ポートは1024〜\(maximumNetworkPort)の整数で指定してください。")
             .uiFont(.caption)
             .foregroundStyle(.red)
@@ -216,17 +297,20 @@ struct QueuePreferencesView: View {
             .uiFont(.caption)
             .foregroundStyle(.secondary)
         } else {
-          Text("通常接続では接続先に自分のIPアドレスが公開されます。")
+          Text("暗号化・ピア探索・ポートの変更時は再接続します。")
             .uiFont(.caption)
             .foregroundStyle(.secondary)
         }
         Spacer()
         Button("適用") {
-          if let networkDraft { queue.applySettings(networkDraft) }
+          if let networkDraft {
+            applySettings(networkDraft)
+            syncNetworkFromQueue()
+          }
         }
           .buttonStyle(.borderedProminent)
           .tint(SuimyakuTheme.stream)
-          .disabled(!hasNetworkChanges)
+          .disabled(!hasNetworkChanges || (changingRoute && queue.hasWorkers))
       }
       .padding(.horizontal, 16)
       .padding(.vertical, 10)
@@ -248,78 +332,23 @@ struct QueuePreferencesView: View {
   }
 
   private var updatesTab: some View {
-    let info = Bundle.main.infoDictionary
-    let appVersion = (info?["CFBundleShortVersionString"] as? String) ?? "開発版"
-    let goVersion = (info?["SuimyakuGoVersion"] as? String) ?? "不明"
-    let rawDeps = (info?["SuimyakuGoDependencies"] as? [String]) ?? []
-    let deps: [(name: String, version: String)] = rawDeps.compactMap { entry in
-      let parts = entry.split(separator: " ", maxSplits: 1)
-      guard parts.count == 2 else { return nil }
-      return (String(parts[0]), String(parts[1]))
-    }
-
-    return Form {
+    Form {
       Section("アプリの更新") {
-        LabeledContent("起動中のバージョン", value: "v\(appVersion)")
-        Link("GitHub Releases で新しいバージョンを確認", destination: URL(string: "https://github.com/lero003/suimyaku/releases")!)
-      }
-
-      Section("現在の構成（ビルド時埋め込み）") {
-        LabeledContent("Go ツールチェイン", value: goVersion)
-        if deps.isEmpty {
-          let torrentVersion = (info?["SuimyakuTorrentVersion"] as? String) ?? "不明"
-          LabeledContent("github.com/anacrolix/torrent", value: torrentVersion)
-        } else {
-          ForEach(deps, id: \.name) { dep in
-            HStack {
-              Text(dep.name)
-                .uiFont(.monoSmall)
-                .lineLimit(1)
-                .truncationMode(.middle)
-              Spacer(minLength: 8)
-              Text(dep.version)
-                .uiFont(.monoSmall)
-                .foregroundStyle(.secondary)
-            }
-          }
-        }
-      }
-
-      Section("開発者向け · Go 依存モジュールの更新") {
-        Text("ソースコードのルートディレクトリで実行します。")
+        LabeledContent("起動中のバージョン", value: AppBuildInfo.version)
+        Link("最新バージョンを確認", destination: AppBuildInfo.releases.appending(path: "latest"))
+        Link("すべてのリリースを見る", destination: AppBuildInfo.releases)
+        Text("ブラウザでGitHub Releasesを開きます。自動でダウンロードやインストールは行いません。")
           .uiFont(.caption)
           .foregroundStyle(.secondary)
-        commandRow(
-          title: "更新候補を確認（変更なし）",
-          command: "make check-deps"
-        )
-        commandRow(
-          title: "依存を更新して自動検証",
-          command: "make update-deps"
-        )
-        Text("依存に変更がある場合、既定では `make build check` を実行します。更新や検証に失敗すると go.mod と go.sum を元に戻します。")
-          .uiFont(.caption)
-          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+
+      Section("更新方法") {
+        Text("新しいバージョンのDMGをダウンロードします。転送と保存が終わったらSuimyakuを終了し、DMGを開いて「アプリケーション」内のSuimyakuを置き換えてください。")
+          .fixedSize(horizontal: false, vertical: true)
       }
     }
     .formStyle(.grouped)
-  }
-
-  private func commandRow(title: String, command: String) -> some View {
-    VStack(alignment: .leading, spacing: 5) {
-      Text(title)
-        .uiFont(.caption, weight: .medium)
-      HStack(spacing: 8) {
-        Text(command)
-          .uiFont(.monoSmall)
-          .padding(.horizontal, 8)
-          .padding(.vertical, 4)
-          .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
-        Spacer()
-        CopyFeedbackButton(title: "コピー", value: command, compact: true)
-      }
-    }
-    .padding(.vertical, 2)
   }
 
   private func guardRow(_ title: String, detail: String) -> some View {
@@ -352,10 +381,23 @@ struct QueuePreferencesView: View {
     .controlSize(.mini)
   }
 
+  private func applySettings(_ settings: QueueSettings) {
+    do {
+      try queue.applySettings(settings)
+    } catch {
+      syncFromQueue()
+      saveError = error.localizedDescription
+    }
+  }
+
   private func syncFromQueue() {
     queue.load()
+    concurrency = queue.settings.slots
+    syncNetworkFromQueue()
+  }
+
+  private func syncNetworkFromQueue() {
     let s = queue.settings
-    concurrency = s.slots
     down = String(s.downKiB)
     up = String(s.upKiB)
     if let p = s.basePort {
@@ -365,7 +407,10 @@ struct QueuePreferencesView: View {
       fixedPort = false
       port = "51413"
     }
+    proxyEnabled = s.socks5Enabled
+    proxyPort = String(s.socks5Port)
     discovery = s.discovery
+    peerEncryption = s.peerEncryption
   }
 
 }

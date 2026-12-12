@@ -44,8 +44,9 @@ func (p *privatePeers) Dial(ctx context.Context, addr string) (net.Conn, error) 
 	if !allowed || !p.policy.allowed(target.Addr()) {
 		return nil, deniedAddress
 	}
-	dialer := net.Dialer{Timeout: 5 * time.Second}
-	return dialer.DialContext(ctx, "tcp", target.String())
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return p.policy.dial(ctx, "tcp", target.String())
 }
 func (p *privatePeers) admit(peers []tracker.Peer) []torrent.PeerInfo {
 	p.mu.Lock()
@@ -97,6 +98,9 @@ func privateTrackerRedirect(req *http.Request, via []*http.Request) error {
 }
 
 func newPrivateTracker(raw string, policy transferNetwork) (tracker.Client, error) {
+	if policy.proxyOnly() && !httpTracker(raw) {
+		return nil, deniedAddress
+	}
 	return tracker.NewClient(raw, tracker.NewClientOpts{
 		Http:         trackerHTTP.NewClientOpts{DialContext: policy.dial, CheckRedirect: privateTrackerRedirect},
 		ListenPacket: policy.listen,

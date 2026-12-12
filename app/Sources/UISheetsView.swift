@@ -123,7 +123,7 @@ struct FileSelectionSheet: View {
   private var readyToStart: Bool {
     guard !saving, TorrentMetadata.isValidComponent(outputName), !selection.isEmpty, folder != nil,
       parseBandwidth(down) != nil, parseBandwidth(up) != nil,
-      forecastFor == forecastRequest, let forecast else { return false }
+      forecastError == nil, forecastFor == forecastRequest, let forecast else { return false }
     return forecast.volumes.allSatisfy { $0.shortfall == 0 }
   }
 
@@ -341,6 +341,10 @@ struct FileSelectionSheet: View {
         .uiFont(.caption, monospacedDigit: true)
         .foregroundStyle(volume.shortfall > 0 ? Color.red : Color.secondary)
       }
+      if forecast.extraForCopy > 0 {
+        Text("同一APFSの複製を見込んだ概算です。通常コピーに切り替わると最大で追加 \(UIFormat.bytes(forecast.extraForCopy)) が必要です。")
+          .uiFont(.caption2).foregroundStyle(.secondary)
+      }
       Text(forecastFor == forecastRequest ? "停止中を含む他ジョブの予約分、境界pieceと2 GiBの確保分を含みます。" : "必要容量を再計算中…")
         .uiFont(.caption2).foregroundStyle(.secondary)
     } else if let forecastError {
@@ -409,12 +413,12 @@ struct MagnetSheet: View {
   }
 
   private var needsTracker: Bool {
-    guard !hasMetadata, preview != nil, !(publicDiscovery && queue.settings.discovery) else { return false }
+    guard !hasMetadata, preview != nil, !(publicDiscovery && queue.settings.allowDiscovery) else { return false }
     let link = magnet.trimmingCharacters(in: .whitespacesAndNewlines)
     let items = URLComponents(string: link)?.queryItems ?? []
     return !items.contains { item in
       guard item.name == "tr", let value = item.value, let url = URL(string: value),
-        let scheme = url.scheme?.lowercased(), ["https", "http", "udp"].contains(scheme),
+        let scheme = url.scheme?.lowercased(), (queue.settings.socks5Enabled ? ["https", "http"] : ["https", "http", "udp"]).contains(scheme),
         let host = url.host, !host.isEmpty, host.utf8.count <= 253 else { return false }
       return true
     }
@@ -499,7 +503,7 @@ struct MagnetSheet: View {
       defer { submitting = false }
       do {
         try await onSubmit(magnet.trimmingCharacters(in: .whitespacesAndNewlines),
-          publicDiscovery && queue.settings.discovery, folder, identity)
+          publicDiscovery && queue.settings.allowDiscovery, folder, identity)
         dismiss()
       } catch { self.error = error.localizedDescription }
     }
@@ -510,16 +514,20 @@ struct MagnetSheet: View {
   private var discoveryOptions: some View {
     VStack(alignment: .leading, spacing: 4) {
       Toggle("Public TorrentとしてDHT・PEXで検索する", isOn: Binding(
-        get: { publicDiscovery && queue.settings.discovery }, set: { publicDiscovery = $0 }
+        get: { publicDiscovery && queue.settings.allowDiscovery }, set: { publicDiscovery = $0 }
       ))
         .uiFont(.callout)
-        .disabled(!queue.settings.discovery)
-      Text(queue.settings.discovery
+        .disabled(!queue.settings.allowDiscovery)
+      Text(queue.settings.socks5Enabled
+        ? "SOCKS5ではHTTP(S)トラッカーを使います。DHT・PEXとUDPは無効です。"
+        : queue.settings.allowDiscovery
         ? "Private Torrentや出所が不明な場合は指定トラッカーのみを使ってください。"
         : "設定の「ネットワーク」で公開ピア探索がオフになっています。指定トラッカーのみを使います。")
         .uiFont(.caption).foregroundStyle(.secondary)
       if needsTracker {
-        Text(queue.settings.discovery
+        Text(queue.settings.socks5Enabled
+          ? "HTTPまたはHTTPSトラッカー付きのリンクを選択してください。"
+          : queue.settings.allowDiscovery
           ? "使用できるトラッカーがありません。トラッカー付きのリンクを使うか、公開Torrentなら上の検索を有効にしてください。"
           : "使用できるトラッカーがありません。トラッカー付きのリンクを使うか、公開Torrentなら設定の公開ピア探索を有効にしてください。")
           .uiFont(.caption).foregroundStyle(.orange)

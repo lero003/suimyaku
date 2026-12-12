@@ -1,4 +1,4 @@
-"""Record the versions displayed in Settings from the actual embedded worker."""
+"""Record the versions displayed in About Suimyaku from the actual embedded worker."""
 
 import json
 import plistlib

@@ -18,7 +18,7 @@ import (
 
 const fixtureName = "suimyaku.txt"
 
-func client(dir string, seed bool) (*torrent.Client, error) {
+func fixtureConfig(dir string, seed bool) *torrent.ClientConfig {
 	cfg := torrent.NewDefaultClientConfig()
 	cfg.DataDir = dir
 	cfg.DefaultStorage = storage.NewFileWithCompletion(dir, storage.NewMapPieceCompletion())
@@ -32,7 +32,11 @@ func client(dir string, seed bool) (*torrent.Client, error) {
 	cfg.DisableWebtorrent = true
 	cfg.DisableWebseeds = true
 	cfg.Seed = seed
-	return torrent.NewClient(cfg)
+	return cfg
+}
+
+func client(dir string, seed bool) (*torrent.Client, error) {
+	return torrent.NewClient(fixtureConfig(dir, seed))
 }
 
 // Two BitTorrent clients have separate storage. Only the seeder starts with data.

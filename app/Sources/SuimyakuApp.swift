@@ -97,6 +97,15 @@ private struct SuimyakuApp: App {
       SuimyakuCommands(queue: delegate.queue, commands: delegate.commands, fontScale: $fontScale)
     }
 
+    Window("Suimyakuについて", id: "about") {
+      AboutView()
+        .environment(\.uiFontScale, clampedFontScale)
+    }
+    .windowResizability(.contentSize)
+    .restorationBehavior(.disabled)
+    .defaultLaunchBehavior(.suppressed)
+    .commandsRemoved()
+
     Settings {
       QueuePreferencesView(queue: delegate.queue)
         .environment(\.uiFontScale, clampedFontScale)
@@ -124,12 +133,17 @@ private struct SuimyakuCommands: Commands {
   let queue: TransferQueue
   let commands: AppCommandsState
   @Binding var fontScale: Double
+  @Environment(\.openWindow) private var openWindow
 
   private var selectedJob: TransferJob? {
     queue.job(commands.selectedJobID)
   }
 
   var body: some Commands {
+    CommandGroup(replacing: .appInfo) {
+      Button("Suimyakuについて") { openWindow(id: "about") }
+    }
+
     CommandGroup(replacing: .newItem) {
       Button("Torrentファイルを開く…") {
         commands.openTorrentPicker()

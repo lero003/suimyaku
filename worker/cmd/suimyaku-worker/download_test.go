@@ -29,6 +29,7 @@ import (
 // Only the fixture transport admits loopback. No plan or user preference can select it.
 type fixtureNetwork struct{}
 
+func (fixtureNetwork) proxyOnly() bool           { return false }
 func (fixtureNetwork) allowed(a netip.Addr) bool { return a.IsLoopback() }
 func (fixtureNetwork) NumRanges() int            { return 1 }
 func (p fixtureNetwork) Lookup(ip net.IP) (iplist.Range, bool) {
@@ -45,10 +46,10 @@ func (fixtureNetwork) dial(ctx context.Context, network, addr string) (net.Conn,
 func (fixtureNetwork) listen(network, addr string) (net.PacketConn, error) { return nil, deniedAddress }
 
 func TestPrivateTrackerTransferAndMagnet(t *testing.T) {
-	t.Run("v1", func(t *testing.T) { checkPrivateSwarm(t, false) })
-	t.Run("hybrid", func(t *testing.T) { checkPrivateSwarm(t, true) })
+	t.Run("v1", func(t *testing.T) { checkSwarm(t, false, false, false) })
+	t.Run("hybrid", func(t *testing.T) { checkSwarm(t, true, false, false) })
 }
-func checkPrivateSwarm(t *testing.T, hybrid bool) {
+func checkSwarm(t *testing.T, hybrid, proxied, public bool) {
 	payload := bytes.Repeat([]byte("private fixture\n"), 2048)
 	seedRoot := t.TempDir()
 	info := metainfo.Info{PieceLength: 16384}
@@ -88,7 +89,7 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 		requestedPath = "set/middle"
 		expectedPeerBytes = 3 * info.PieceLength
 	}
-	private := true
+	private := !public
 	info.Private = &private
 	raw, err := bencode.Marshal(&info)
 	if err != nil {
@@ -149,7 +150,20 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 	}))
 	defer second.Close()
 	privateURL := second.URL + "/announce?passkey=suimyaku-test-secret"
-	mi.AnnounceList = [][]string{{first.URL, privateURL}}
+	firstURL := first.URL
+	var policy transferNetwork = fixtureNetwork{}
+	var relay *testRelay
+	if proxied {
+		relay = newTestRelay(t)
+		policy = relay.network(t)
+		firstURL = strings.Replace(firstURL, "127.0.0.1", "tracker.example.net", 1)
+		privateURL = strings.Replace(privateURL, "127.0.0.1", "tracker.example.net", 1)
+		relay.expectRoutes(t, first.URL, second.URL, int(binary.BigEndian.Uint16(peer[4:])))
+	}
+	mi.AnnounceList = [][]string{{firstURL, privateURL}}
+	if proxied {
+		mi.AnnounceList = append([][]string{{"udp://unused.test:80"}}, mi.AnnounceList...)
+	}
 	for _, magnet := range []bool{false, true} {
 		name := "torrent"
 		if magnet {
@@ -162,10 +176,14 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 			if err := mi.Write(&encoded); err != nil {
 				t.Fatal(err)
 			}
-			plan := downloadPlan{Hash: mi.HashInfoBytes().HexString(), Discovery: true, Resume: true, Selected: []string{keyedPath(requestedPath)}}
+			plan := downloadPlan{Socks5Port: new(uint16), PeerEncryption: encryptionRequired, Hash: mi.HashInfoBytes().HexString(), Discovery: true, Resume: true, Selected: []string{keyedPath(requestedPath)}}
 			if magnet {
-				plan.Magnet = "magnet:?xt=urn:btih:" + plan.Hash + "&tr=" + url.QueryEscape(first.URL) + "&tr=" + url.QueryEscape(privateURL)
+				plan.Magnet = "magnet:?xt=urn:btih:" + plan.Hash + "&tr=" + url.QueryEscape(firstURL) + "&tr=" + url.QueryEscape(privateURL)
 				encoded.Reset()
+			}
+			if proxied && magnet {
+				plan.PublicMagnet = true
+				plan.Magnet += "&tr=" + url.QueryEscape("udp://unused.test:80")
 			}
 			planBytes, err := json.Marshal(plan)
 			if err != nil {
@@ -195,7 +213,7 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 			exited := make(chan error, 1)
 			go func() {
 				defer server.Close()
-				exited <- runTransfer(ctx, "job", job, ops, server, false, fixtureNetwork{}, input)
+				exited <- runTransfer(ctx, "job", job, ops, server, false, policy, input)
 			}()
 			defer func() {
 				cancel()
@@ -319,13 +337,18 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 					_, _ = w.Write(body)
 				}))
 				defer tracker.Close()
+				if relay != nil {
+					relay.mu.Lock()
+					relay.routes[tracker.Listener.Addr().String()] = 0
+					relay.mu.Unlock()
+				}
 				withTracker := mi
 				withTracker.AnnounceList = [][]string{{tracker.URL}}
 				var encoded bytes.Buffer
 				if err := withTracker.Write(&encoded); err != nil {
 					t.Fatal(err)
 				}
-				plan, err := json.Marshal(downloadPlan{Hash: mi.HashInfoBytes().HexString(), Selected: []string{name}})
+				plan, err := json.Marshal(downloadPlan{Socks5Port: new(uint16), PeerEncryption: encryptionEnabled, Hash: mi.HashInfoBytes().HexString(), Selected: []string{name}})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -335,7 +358,7 @@ func checkPrivateSwarm(t *testing.T, hybrid bool) {
 				exited := make(chan error, 1)
 				go func() {
 					defer server.Close()
-					exited <- runTransfer(ctx, "job", job, ops, server, false, fixtureNetwork{}, transferInput{plan: plan, torrent: encoded.Bytes(), broker: broker})
+					exited <- runTransfer(ctx, "job", job, ops, server, false, policy, transferInput{plan: plan, torrent: encoded.Bytes(), broker: broker})
 				}()
 				defer func() { cancel(); controller.Close(); <-exited }()
 				_ = controller.SetReadDeadline(time.Now().Add(10 * time.Second))

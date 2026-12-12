@@ -52,7 +52,7 @@ worker="$helper/Contents/Helpers/suimyaku-worker"
 for binary in "$app/Contents/MacOS/Suimyaku" "$helper/Contents/MacOS/WorkerLauncher" "$worker"; do
     [[ $(lipo -archs "$binary") == arm64 ]] || fail "Unexpected architecture in $binary."
 done
-python3 scripts/release-notices.py --go "$go" --output "$app/Contents/Resources/ThirdPartyNotices.txt"
+[[ -s "$app/Contents/Resources/ThirdPartyNotices.txt" ]] || fail "Missing third-party notices."
 codesign --force --sign "$identity" --timestamp --options runtime --entitlements app/Config/Inherit.entitlements "$worker"
 # Derive the macOS group from the actual Developer ID signature.
 team=$(codesign -dv "$worker" 2>&1 | sed -n 's/^TeamIdentifier=//p')

@@ -2,6 +2,62 @@ import Darwin
 import Foundation
 
 extension TransferChecks {
+  // Paired with scripts/check-socks5.py. Keep the worker alive during OS sampling.
+  static func checkProxySockets(_ port: UInt16) async throws {
+    let id = UUID()
+    let stage = try TransferSession.shared.appendingPathComponent(id.uuidString.lowercased())
+    defer { try? FileManager.default.removeItem(at: stage) }
+    let hash = String(repeating: "a", count: 40)
+    let magnet = "magnet:?xt=urn:btih:" + hash + "&tr=https%3A%2F%2Ftracker.example.net%2Fannounce"
+    let plan = WorkerPlan(hash: hash, magnet: magnet, selected: [], downBPS: 0, upBPS: 0,
+      listenPort: 0, discovery: true, publicMagnet: true, peerEncryption: .enabled, socks5Port: port)
+    let deadline = ContinuousClock.now + .seconds(5)
+    try await TransferSession.receive(id: id, input: nil, metadata: nil, selection: [], plan: plan) { status in
+      try require(status.result == "metadata" || status.result == "retryTracker", "unexpected proxy status")
+      return ContinuousClock.now < deadline
+    }
+  }
+
+  static func checkPeerSettings() throws {
+    let decoder = JSONDecoder()
+    var legacy: [String: Any] = [
+      "concurrency": 2, "downKiB": 40, "upKiB": 7, "discovery": false,
+      "preventSleep": false, "basePort": 51000,
+    ]
+    let old = try decoder.decode(QueueSettings.self, from: JSONSerialization.data(withJSONObject: legacy))
+    try require(old == QueueSettings(concurrency: 2, basePort: 51000, downKiB: 40, upKiB: 7,
+      discovery: false, preventSleep: false, peerEncryption: .enabled), "v0.4 settings migration")
+    var proxy = old
+    proxy.socks5Port = 1081
+    proxy.socks5Enabled = true
+    proxy.discovery = true
+    let restoredProxy = try decoder.decode(QueueSettings.self, from: JSONEncoder().encode(proxy))
+    try require(restoredProxy == proxy && !restoredProxy.allowDiscovery && restoredProxy.activeProxyPort == 1081
+      && old.activeProxyPort == 0, "SOCKS5 policy lost on restore")
+    for bad in [NSNull(), "1080", -1, 0, 65536] as [Any] {
+      var invalid = legacy
+      invalid["socks5Enabled"] = true
+      invalid["socks5Port"] = bad
+      try expectError("bad SOCKS5 port accepted") {
+        _ = try decoder.decode(QueueSettings.self, from: JSONSerialization.data(withJSONObject: invalid))
+      }
+    }
+    for mode in PeerEncryption.allCases {
+      var settings = old
+      settings.peerEncryption = mode
+      let restored = try decoder.decode(QueueSettings.self, from: JSONEncoder().encode(settings))
+      try require(restored == settings && settings.requiresReconnect(from: old) == (mode != .enabled),
+        "peer encryption round trip or reconnect")
+    }
+    for bad in [NSNull(), "unexpected", 42] as [Any] {
+      legacy["peerEncryption"] = bad
+      let data = try JSONSerialization.data(withJSONObject: legacy)
+      try expectError("invalid encryption mode accepted") {
+        _ = try decoder.decode(QueueSettings.self, from: data)
+      }
+    }
+  }
+
   static func checkResolvedFrames() async throws {
     let id = UUID().uuidString.lowercased()
     let content = Data(repeating: 10, count: 1800)

@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 
@@ -26,6 +27,8 @@ import (
 )
 
 type downloadPlan struct {
+	Socks5Port     *uint16
+	PeerEncryption peerEncryption
 	Hash           string
 	Magnet         string
 	Selected       []string
@@ -48,6 +51,11 @@ type jobStatus struct {
 }
 
 func keyedPath(s string) string { sum := sha256.Sum256([]byte(s)); return hex.EncodeToString(sum[:]) }
+func httpTracker(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != ""
+}
+
 func safeTrackers(tiers [][]string) [][]string {
 	var good [][]string
 	for _, tier := range tiers {
@@ -173,8 +181,16 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	}
 	failed := func(reason string) error { status.Result = reason; return send() }
 	var plan downloadPlan
-	if json.Unmarshal(input.plan, &plan) != nil || (plan.Magnet == "") != (len(input.torrent) > 0) || len(plan.Selected) > 50_000 || len(plan.Hash) != 40 || len(plan.Magnet) > 16384 {
+	if json.Unmarshal(input.plan, &plan) != nil || plan.Socks5Port == nil || (plan.Magnet == "") != (len(input.torrent) > 0) || len(plan.Selected) > 50_000 || len(plan.Hash) != 40 || len(plan.Magnet) > 16384 {
 		return failed("invalid")
+	}
+	if port := *plan.Socks5Port; port != 0 && !checkOnly {
+		endpoint := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port)
+		proxy, err := newSocksNetwork(policy, endpoint, netip.MustParseAddr("1.1.1.1"))
+		if err != nil {
+			return failed("proxyFailed")
+		}
+		policy = proxy
 	}
 	limits := bandwidth{plan.DownBPS, plan.UpBPS}
 	if !limits.valid() {
@@ -217,13 +233,19 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	}
 	allTrackers := spec.Trackers
 	// Before a magnet's privacy flag is known, prefer its designated tracker.
-	restricted := !checkOnly && (private || (metadataOnly && !(plan.PublicMagnet && plan.Discovery)))
+	restricted := !checkOnly && (policy.proxyOnly() || private || (metadataOnly && !(plan.PublicMagnet && plan.Discovery)))
 	var trackerURL string
 	var candidates []string
-	if restricted && len(spec.Trackers) > 0 {
-
+	if restricted {
 		for _, tier := range spec.Trackers {
-			candidates = append(candidates, tier...)
+			for _, raw := range tier {
+				if !policy.proxyOnly() || httpTracker(raw) {
+					candidates = append(candidates, raw)
+				}
+			}
+		}
+		if len(candidates) == 0 {
+			return failed("noTracker")
 		}
 		if attempt >= len(candidates) {
 			return failed("trackerFailed")
@@ -232,10 +254,10 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		u, _ := url.Parse(trackerURL)
 		status.TrackerHost = u.Hostname()
 	}
-	if restricted && len(spec.Trackers) == 0 {
-		return failed("noTracker")
-	}
 	cfg := torrent.NewDefaultClientConfig()
+	if !plan.PeerEncryption.configure(cfg) {
+		return failed("invalid")
+	}
 	var spaceTick <-chan time.Time
 	var stopForSpace func()
 	waitStatus := func() error {
@@ -283,7 +305,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	cfg.DisableWebtorrent = true
 	cfg.NoDHT = restricted || !plan.Discovery
 	cfg.DisablePEX = cfg.NoDHT
-	cfg.AcceptPeerConnections = !restricted
+	cfg.AcceptPeerConnections = !restricted && !checkOnly
 	if restricted {
 		cfg.DisableTrackers = true
 		cfg.DisableTCP = true
@@ -300,6 +322,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		cfg.DisableTrackers = true
 		cfg.DisableTCP = true
 		cfg.DisableUTP = true
+		cfg.DialForPeerConns = false
 		spec.DisallowDataDownload = true
 		spec.DisallowDataUpload = true
 	}
@@ -333,6 +356,9 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	defer cl.Close()
 	peers = &privatePeers{policy: policy}
 	if restricted {
+		if len(cl.ListenAddrs()) != 0 {
+			return failed("network")
+		}
 		cl.AddDialer(peers)
 	}
 	t, _, err := cl.AddTorrentSpec(&spec)

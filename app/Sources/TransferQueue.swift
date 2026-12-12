@@ -31,6 +31,7 @@ struct TransferJob: Identifiable, Codable, Sendable {
   var destinationMount: String?
   var waitingForVolume: Bool?
   var stagingSize: Int64?
+  var outputReservation: Int64?
   var startedAt: Date?
   var selected: Set<Int> = []
   var total: Int64 = 0
@@ -54,6 +55,10 @@ struct TransferJob: Identifiable, Codable, Sendable {
   }
 }
 
+enum PeerEncryption: String, Codable, CaseIterable, Sendable {
+  case enabled, required, disabled
+}
+
 struct QueueSettings: Codable, Equatable {
   static let maxConcurrency = 8
   static func maxFixedBasePort(for concurrency: Int) -> Int {
@@ -64,9 +69,16 @@ struct QueueSettings: Codable, Equatable {
   var basePort: Int?
   var downKiB = 0, upKiB = 0
   var discovery = true, preventSleep = true
+  var peerEncryption: PeerEncryption = .enabled
+  var socks5Enabled = false
+  var socks5Port: UInt16 = 1080
+
+  var activeProxyPort: UInt16 { socks5Enabled ? socks5Port : 0 }
+  var allowDiscovery: Bool { discovery && !socks5Enabled }
 
   func requiresReconnect(from old: Self) -> Bool {
     slots != old.slots || basePort != old.basePort || discovery != old.discovery
+      || peerEncryption != old.peerEncryption || activeProxyPort != old.activeProxyPort
   }
 
   var slots: Int { max(1, min(Self.maxConcurrency, concurrency)) }
@@ -77,6 +89,29 @@ struct QueueSettings: Codable, Equatable {
     return local == 0 ? share : (share == 0 ? local : min(share, local))
   }
 }
+
+// Only pre-v0.5 journals omit the policy. Never turn an unrecognized value
+// (including null) into permission to fall back to plaintext.
+extension QueueSettings {
+  init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    concurrency = try values.decode(Int.self, forKey: .concurrency)
+    basePort = try values.decodeIfPresent(Int.self, forKey: .basePort)
+    downKiB = try values.decode(Int.self, forKey: .downKiB)
+    upKiB = try values.decode(Int.self, forKey: .upKiB)
+    discovery = try values.decode(Bool.self, forKey: .discovery)
+    preventSleep = try values.decode(Bool.self, forKey: .preventSleep)
+    if values.contains(.socks5Enabled) || values.contains(.socks5Port) {
+      socks5Enabled = try values.decode(Bool.self, forKey: .socks5Enabled)
+      socks5Port = try values.decode(UInt16.self, forKey: .socks5Port)
+      guard socks5Port > 0 else { throw TransferError("SOCKS5のポートが不正です。") }
+    }
+    if values.contains(.peerEncryption) {
+      peerEncryption = try values.decode(PeerEncryption.self, forKey: .peerEncryption)
+    }
+  }
+}
+
 struct TransferMetrics {
   var down: Int64 = 0, up: Int64 = 0
   var peers = 0
@@ -417,7 +452,7 @@ final class TransferQueue {
     return try await BlockingIO.run { check in
       let access = folder.startAccessingSecurityScopedResource()
       defer { if access { folder.stopAccessingSecurityScopedResource() } }
-      try Self.validateDestination(folder)
+      try Self.validateDestination(folder, forPublication: !item.published)
       let target = try DestinationVolume.identity(folder)
       let stage = try TransferSession.shared
       try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: true,
@@ -454,7 +489,7 @@ final class TransferQueue {
           volume = try? DestinationVolume.identity(url)
         }
         if let volume, volume.sameVolume(as: stageVolume) {
-          stageReserved = CapacityForecast.add(stageReserved, other.total)
+          stageReserved = CapacityForecast.add(stageReserved, max(0, other.outputReservation ?? other.total))
         } else if let volume, volume.sameVolume(as: target) {
           destReserved = CapacityForecast.add(destReserved, other.total)
         }
@@ -463,7 +498,8 @@ final class TransferQueue {
       let forecast = try CapacityForecast.estimate(
         stagingFree: VerifiedExport.available(stage), outputFree: VerifiedExport.available(folder),
         sameVolume: sameVolume, receiving: item.selected == selected && item.readyToExport == true ? 0 : size.staging - already,
-        writing: size.output, stagingReservations: stageReserved, outputReservations: destReserved)
+        writing: size.output, stagingReservations: stageReserved, outputReservations: destReserved,
+        cloneEstimate: sameVolume && CloneExport.supports(folder) ? size.cloneEstimate : nil)
       let mount = try folder.resourceValues(forKeys: [.volumeURLKey]).volume?.standardizedFileURL.path
       return CapacityPlan(forecast: forecast, size: size, destination: target, mount: mount)
     }
@@ -522,6 +558,7 @@ final class TransferQueue {
     jobs[i].selected = selection
     if jobs[i].startedAt == nil { jobs[i].startedAt = Date() }
     jobs[i].total = plan.size.output
+    jobs[i].outputReservation = plan.size.output - plan.forecast.extraForCopy
     jobs[i].stagingSize = plan.size.staging
     jobs[i].upLimit = up
     jobs[i].downLimit = down
@@ -746,24 +783,40 @@ final class TransferQueue {
     jobs[i].upLimit = min(1_000_000, max(0, up))
     save()
   }
-  func applySettings(_ value: QueueSettings) {
+  func applySettings(_ value: QueueSettings) throws {
     load()
-    guard loaded else { return }
-    let reconnect = value.requiresReconnect(from: settings)
+    guard loaded else { throw TransferError("キューが使用できません。") }
+    guard value.socks5Port != 0 else { throw TransferError("SOCKS5のポートが不正です。") }
+    // Do not display a new route while old sockets (including stopped
+    // announces) can still be active.
+    if settings.activeProxyPort != value.activeProxyPort && hasWorkers {
+      throw TransferError("すべての転送を一時停止し、終了処理が済んでからSOCKS5を変更してください。")
+    }
+    let previous = settings
+    let previousJobs = jobs
     settings = value
     settings.concurrency = value.slots
-    for (id, task) in running {
-      updateAssertion(id)
-      if reconnect, let i = index(id), jobs[i].offlineCheck != true, !jobs[i].published,
-        [.queued, .metadata, .downloading, .checking].contains(jobs[i].phase)
-      {
+    var restart = Set<UUID>()
+    if settings.requiresReconnect(from: previous) {
+      for i in jobs.indices where running[jobs[i].id] != nil && jobs[i].offlineCheck != true
+        && !jobs[i].published && [.queued, .metadata, .downloading, .checking].contains(jobs[i].phase) {
+        restart.insert(jobs[i].id)
         jobs[i].phase = .queued
-        task.cancel()
       }
     }
-    save()
+    // Commit the policy and the affected jobs together before touching live connections.
+    do { try persist() } catch {
+      settings = previous
+      jobs = previousJobs
+      throw TransferError("設定を保存できませんでした。変更は適用されていません。空き容量とアクセス権を確認してください。")
+    }
+    for (id, task) in running {
+      updateAssertion(id)
+      if restart.contains(id) { task.cancel() }
+    }
     schedule()
   }
+
   private func updateAssertion(_ id: UUID) {
     if settings.preventSleep {
       if assertions[id] == nil {
@@ -823,6 +876,7 @@ final class TransferQueue {
           let (folder, _) = try DestinationVolume.resolve(bookmark, expected: job.destinationIdentity)
           guard folder.startAccessingSecurityScopedResource() else { throw DestinationUnavailable() }
           defer { folder.stopAccessingSecurityScopedResource() }
+          if !checkOnly && !job.published { try Self.validateDestination(folder) }
           return try (DestinationVolume.identity(folder), folder.resourceValues(forKeys: [.volumeURLKey]).volume?.standardizedFileURL.path)
         }
         try Task.checkCancellation()
@@ -835,7 +889,7 @@ final class TransferQueue {
         return
       }
       var port = 0
-      if !checkOnly, let first = settings.basePort {
+      if !checkOnly, !settings.socks5Enabled, let first = settings.basePort {
         guard (1024...QueueSettings.maxFixedBasePort(for: settings.slots)).contains(first) else {
           throw TransferError("同時転送数に合わせて待受開始ポートを設定し直してください。")
         }
@@ -850,7 +904,9 @@ final class TransferQueue {
       let plan = WorkerPlan(
         hash: job.hash, magnet: job.magnet ?? "", selected: names,
         downBPS: rates.down, upBPS: rates.up,
-        listenPort: port, discovery: settings.discovery, publicMagnet: job.publicMagnet ?? false)
+        listenPort: port, discovery: settings.allowDiscovery,
+        publicMagnet: settings.allowDiscovery && job.publicMagnet == true,
+        peerEncryption: settings.peerEncryption, socks5Port: settings.activeProxyPort)
       guard let i = index(job.id) else { return }
       jobs[i].phase = checkOnly ? .checking : (m == nil ? .metadata : .downloading)
       save()
@@ -928,7 +984,7 @@ final class TransferQueue {
     {}
   }
 
-  nonisolated static func validateDestination(_ folder: URL) throws {
+  nonisolated static func validateDestination(_ folder: URL, forPublication: Bool = true) throws {
     let shared = try TransferSession.shared.resolvingSymlinksInPath().standardizedFileURL.path + "/"
     let path = folder.resolvingSymlinksInPath().standardizedFileURL.path + "/"
     let old = try TransferSession.legacy.resolvingSymlinksInPath().standardizedFileURL.path + "/"
@@ -936,7 +992,8 @@ final class TransferQueue {
     guard !path.hasPrefix(shared), !path.hasPrefix(old), !path.hasPrefix(group) else { throw TransferError("保存先にはStagingの外のフォルダを選んでください。") }
     let directory = open(folder.path, O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)
     guard directory >= 0 else { throw OperationFailure("destination.open") }
-    close(directory)
+    defer { close(directory) }
+    if forPublication { try DestinationVolume.requireExclusiveRename(directory) }
   }
 
   private func finish(_ job: TransferJob, metadata: TorrentMetadata, checkOnly: Bool) async throws {
@@ -948,7 +1005,7 @@ final class TransferQueue {
       let (url, stale) = try DestinationVolume.resolve(bookmark, expected: expectedDestination)
       guard url.startAccessingSecurityScopedResource() else { throw DestinationUnavailable() }
       defer { url.stopAccessingSecurityScopedResource() }
-      try Self.validateDestination(url)
+      try Self.validateDestination(url, forPublication: false)
       let data = stale ? try url.bookmarkData(
         options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil) : nil
       return (url, data)
@@ -981,11 +1038,14 @@ final class TransferQueue {
     }
     jobs[i].phase = .verifying
     save()
+    let forecast = try await capacityForecast(
+      id: job.id, metadata: metadata, selection: job.selected, folder: dest)
+    let reserved = forecast.destinationReserved
     try await withVerificationProgress(for: job.id, phase: .verifying) { check, progress in
       try VerifiedExport.run(
         metadata: metadata, selected: job.selected, staging: stage, privateRoot: root,
         destination: dest, id: job.id, legacyPublished: job.published, outputName: job.outputName,
-        expectedDestination: expectedDestination, check: check,
+        expectedDestination: expectedDestination, reserved: reserved, check: check,
         progress: progress)
     }
     // Once rename has committed, finish this transaction even if pause races it.

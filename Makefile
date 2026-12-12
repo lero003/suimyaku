@@ -28,13 +28,16 @@ export CGO_ENABLED := 0
 .PHONY: build test smoke check run check-deps update-deps
 build: $(BUILD_DIR)/signed
 
-$(BUILD_DIR)/signed: Makefile scripts/embed-build-info.py $(MAIN) $(WORKER) $(LAUNCHER) $(ICON) app/Config/Inherit.entitlements app/Config/DebugMain.entitlements app/Config/DebugWorker.entitlements app/Config/WorkerInfo.plist app/Info.plist
+$(BUILD_DIR)/signed: Makefile scripts/embed-build-info.py scripts/release-notices.py $(MAIN) $(WORKER) $(LAUNCHER) $(ICON) app/Config/Inherit.entitlements app/Config/DebugMain.entitlements app/Config/DebugWorker.entitlements app/Config/WorkerInfo.plist app/Info.plist
 	rm -f "$(CONTENTS)/Helpers/suimyaku-worker" "$(HELPER)/Contents/MacOS/suimyaku-worker"
 	mkdir -p "$(CONTENTS)/Resources"
 	cp "$(ICON)" "$(CONTENTS)/Resources/Suimyaku.icns"
 	cp app/Config/WorkerInfo.plist "$(HELPER)/Contents/Info.plist"
 	cp app/Info.plist "$(CONTENTS)/Info.plist"
 	python3 scripts/embed-build-info.py "$(GO)" "$(WORKER)" "$(CONTENTS)/Info.plist"
+ifneq ($(PROFILE),probe)
+	python3 scripts/release-notices.py --go "$(GO)" --output "$(CONTENTS)/Resources/ThirdPartyNotices.txt"
+endif
 ifeq ($(PROFILE),review)
 	plutil -replace CFBundleIdentifier -string dev.suimyaku.review "$(CONTENTS)/Info.plist"
 	plutil -replace CFBundleIdentifier -string dev.suimyaku.review.worker "$(HELPER)/Contents/Info.plist"

@@ -14,15 +14,24 @@ enum VerifiedExport {
       || (error as? OperationFailure)?.step.hasPrefix("snapshot.") == true
   }
   static let reserve: Int64 = 2 << 30
-  static func requireSpace(_ available: Int64, bytes: Int64, volume: String = "保存先") throws {
-    guard available - reserve >= bytes else {
-      throw TransferError(volume + "容量不足（空き \(available) B、書込予定 \(bytes) B、確保分 2 GiB（\(reserve) B））。")
+  static func requireSpace(_ available: Int64, bytes: Int64, reserved: Int64 = 0, copy: Bool = false) throws {
+    let required = CapacityForecast.add(bytes, reserved)
+    guard available - reserve >= required else {
+      let shortfall = CapacityForecast.add(required, reserve) - available
+      throw TransferError(
+        "保存先容量不足（空き \(available) B、書込予定 \(bytes) B、他ジョブ予約分（停止中を含む） \(reserved) B、"
+        + "確保分 2 GiB（\(reserve) B））。\(copy ? "通常コピーには" : "")あと \(shortfall) B 必要です。"
+        + "空きを増やして再試行するか、保存先を変更してください。")
     }
   }
 
   static func available(_ url: URL) throws -> Int64 {
     var fs = statfs()
     guard statfs(url.path, &fs) == 0 else { throw OperationFailure("export.statfs") }
+    return freeSpace(fs)
+  }
+
+  private static func freeSpace(_ fs: statfs) -> Int64 {
     let (bytes, overflow) = UInt64(fs.f_bavail).multipliedReportingOverflow(by: UInt64(fs.f_bsize))
     return overflow ? Int64.max : Int64(clamping: bytes)
   }
@@ -31,7 +40,7 @@ enum VerifiedExport {
     metadata m: TorrentMetadata, selected: Set<Int>, staging: URL,
     privateRoot: URL, destination: URL, id: UUID = UUID(), legacyPublished: Bool = false,
     outputName: String? = nil, expectedDestination: FileIdentity? = nil,
-    check: BlockingIO.Check = { try Task.checkCancellation() }, progress: @Sendable (ExportProgress) -> Void
+    reserved: Int64 = 0, check: BlockingIO.Check = { try Task.checkCancellation() }, progress: @Sendable (ExportProgress) -> Void
   ) throws {
     let name = outputName ?? m.name
     guard TorrentMetadata.isValidComponent(name) else { throw TransferError("保存名に使用できない文字があります。") }
@@ -85,7 +94,13 @@ enum VerifiedExport {
         legacyReceipt = previous
       }
     }
+    func free() throws -> Int64 {
+      var fs = statfs()
+      guard fstatfs(dest, &fs) == 0 else { throw OperationFailure("export.statfs") }
+      return freeSpace(fs)
+    }
     if !legacyPublished {
+      try DestinationVolume.requireExclusiveRename(dest)
       // Preserve the previous receipt on a collision, including a dangling link.
       // RENAME_EXCL also enforces this if a name appears during the copy.
       var item = stat()
@@ -93,7 +108,6 @@ enum VerifiedExport {
         throw nameConflict(at: "export.check-name")
       }
       guard errno == ENOENT else { throw OperationFailure("export.check-name") }
-      if verifiedTemporary == nil { try requireSpace(available(destination), bytes: needed) }
     }
     var receipt = ExportReceipt(
       token: UUID(), hash: m.hash, selected: selected, destination: identity, outputName: outputName)
@@ -119,6 +133,13 @@ enum VerifiedExport {
     guard snapshots >= 0 else { throw OperationFailure("snapshot.open-snapshots") }
     defer { close(snapshots) }
 
+    var cloning = CloneExport.supports(source: snapshots, destination: dest)
+    var remaining = cloning ? files.reduce(Int64(0)) { $0 + CloneExport.estimate($1.length) } : needed
+    if !legacyPublished && verifiedTemporary == nil {
+      try requireSpace(free(), bytes: remaining, reserved: reserved)
+    }
+
+    var copyFiles = Set<Int>()
     var nextSnapshotUpdate = ContinuousClock.now + .milliseconds(200)
     for (position, f) in m.files.enumerated() where !f.padding && f.length > 0 {
       let range = Int(f.offset / m.pieceLength)...Int((f.offset + f.length - 1) / m.pieceLength)
@@ -133,6 +154,10 @@ enum VerifiedExport {
         st.st_size <= f.length,
         !selected.contains(f.id) || st.st_size == f.length
       else { throw missing }
+      if cloning && selected.contains(f.id) && !CloneExport.eligible(fd) {
+        copyFiles.insert(f.id)
+        remaining = CapacityForecast.add(remaining, f.length - CloneExport.estimate(f.length))
+      }
       guard fclonefileat(fd, snapshots, String(f.id), 0) == 0 else {
         throw OperationFailure("snapshot.clone")
       }
@@ -246,8 +271,10 @@ enum VerifiedExport {
     if let verifiedTemporary {
       try check()
       try verifiedTemporary.cleanTemporary(parent: dest)
-      try requireSpace(available(destination), bytes: needed)
     }
+    // Account for all per-file exceptions before writing any destination data.
+    try requireSpace(free(), bytes: remaining, reserved: reserved, copy: !copyFiles.isEmpty)
+    var fullRemaining = needed
     let temp = receipt.tempName
     guard mkdirat(dest, temp, 0o700) == 0 else { throw OperationFailure("export.mkdir-temp") }
     defer {
@@ -270,7 +297,7 @@ enum VerifiedExport {
     var wroteBytes = false
     func report(_ stage: ExportStage) {
       let now = ContinuousClock.now
-      let firstWrite = stage == .writing && ioUnits > 0 && !wroteBytes
+      let firstWrite = (stage == .writing || stage == .cloning) && ioUnits > 0 && !wroteBytes
       if firstWrite { wroteBytes = true }
       guard reported.insert(stage).inserted || firstWrite || now >= nextReport else { return }
       nextReport = now + .milliseconds(150)
@@ -291,34 +318,70 @@ enum VerifiedExport {
         if created { try autoreleasepool { try quarantine(child) } }
       }
       let leaf = f.components.last!
-      let output = openat(parent, leaf, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-      guard output >= 0 else { throw OperationFailure("export.create-file") }
-      let writer = FileHandle(fileDescriptor: output, closeOnDealloc: true)
-      var sourceHash = SHA256()
-      report(.writing)
+      let reader: FileHandle?
       if f.length > 0 {
-        let reader = try OperationFailure.performing("snapshot.open-file") {
-          try FileHandle(forReadingFrom: snapshot.appendingPathComponent(String(f.id)))
+        let fd = openat(snapshots, String(f.id), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw OperationFailure("snapshot.open-file") }
+        reader = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+      } else { reader = nil }
+      defer { try? reader?.close() }
+      let candidate = cloning && !copyFiles.contains(f.id) && f.length > 0
+      let result: CloneExport.Result
+      if candidate, let reader {
+        result = try CloneExport.create(source: reader.fileDescriptor, parent: parent, leaf: leaf, length: f.length)
+      } else { result = .copyFile }
+      let writer: FileHandle
+      let cloned: Bool
+      switch result {
+      case .cloned(let handle):
+        cloned = true
+        writer = handle
+      case .copyRemaining, .copyFile:
+        cloned = false
+        if case .copyRemaining = result {
+          cloning = false
+          remaining = fullRemaining
+        } else if candidate {
+          remaining = CapacityForecast.add(remaining, f.length - CloneExport.estimate(f.length))
         }
-        defer { try? reader.close() }
+        if candidate {
+          try requireSpace(free(), bytes: remaining, reserved: reserved, copy: true)
+        }
+        let fd = openat(parent, leaf, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw OperationFailure("export.create-file") }
+        writer = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+      }
+      remaining -= cloned ? CloneExport.estimate(f.length) : f.length
+      fullRemaining -= f.length
+      let output = writer.fileDescriptor
+      var sourceHash = SHA256()
+      let stage: ExportStage = !cloned ? .writing : .cloning
+      report(stage)
+      if let reader {
         while let bytes = try reader.verificationChunk(upToCount: 1 << 20, step: "snapshot.read"), !bytes.isEmpty
         {
           try check()
-          if untilSpaceCheck < bytes.count {
-            let free = try available(destination)
-            try requireSpace(free, bytes: Int64(bytes.count))
-            untilSpaceCheck = min(16 << 20, free - reserve)
+          if !cloned && untilSpaceCheck < bytes.count {
+            let free = try free()
+            try requireSpace(free, bytes: Int64(bytes.count), reserved: reserved)
+            untilSpaceCheck = min(16 << 20, free - reserve - reserved)
           }
-          untilSpaceCheck -= Int64(bytes.count)
           sourceHash.update(data: bytes)
-          try OperationFailure.performing("export.write") { try writer.write(contentsOf: bytes) }
+          if !cloned {
+            untilSpaceCheck -= Int64(bytes.count)
+            try OperationFailure.performing("export.write") { try writer.write(contentsOf: bytes) }
+          }
           ioUnits += Double(bytes.count)
-          report(.writing)
+          report(stage)
         }
       }
       try check()
       report(.synchronizing)
       try autoreleasepool { try quarantine(output) }
+      if cloned {
+        try requireSpace(free(), bytes: 0, reserved: reserved)
+        untilSpaceCheck = 0
+      }
       try DurableFile.flush(output)
       try OperationFailure.performing("export.seek") { try writer.seek(toOffset: 0) }
       var destHash = SHA256()
@@ -332,6 +395,11 @@ enum VerifiedExport {
       }
       let digest = sourceHash.finalize()
       guard digest == destHash.finalize() else { throw TransferError("書き出し後のSHA-256が一致しません。") }
+      var saved = stat(), current = stat()
+      guard fstat(output, &saved) == 0, fstatat(parent, leaf, &current, AT_SYMLINK_NOFOLLOW) == 0,
+        saved.st_dev == current.st_dev, saved.st_ino == current.st_ino, saved.st_nlink == 1,
+        saved.st_size == f.length, !cloned || CloneExport.eligible(output, output: true)
+      else { throw TransferError("照合中に保存先のファイルまたは属性が変更されました。") }
       receipt.digests[f.id] = hex(digest)
       try DurableFile.syncDirectory(parent)
       try OperationFailure.performing("export.close") { try writer.close() }
@@ -344,8 +412,10 @@ enum VerifiedExport {
     receipt.final = final
     try OperationFailure.performing("export.save-receipt") { try receipt.save(receiptURL) }
     try check()
+    try requireSpace(free(), bytes: 0, reserved: reserved)
     guard renameatx_np(base, m.name, dest, name, UInt32(RENAME_EXCL)) == 0 else {
       if errno == EEXIST { throw nameConflict(at: "export.publish") }
+      if errno == ENOTSUP || errno == EOPNOTSUPP { throw DestinationVolume.exclusiveRenameError }
       throw OperationFailure("export.publish")
     }
     try DurableFile.syncDirectory(dest)
@@ -359,16 +429,11 @@ enum VerifiedExport {
 
   static func quarantine(_ fd: Int32) throws {
     func present() -> Bool {
-      var bytes = [UInt8](repeating: 0, count: 4096)
-      let count = bytes.withUnsafeMutableBytes {
-        fgetxattr(fd, "com.apple.quarantine", $0.baseAddress, $0.count, 0, 0)
-      }
-      guard count > 0, let separator = bytes.prefix(count).firstIndex(of: 59),
-        let flags = UInt16(String(decoding: bytes[..<separator], as: UTF8.self), radix: 16)
-      else { return false }
-      return flags & 1 != 0
+      Quarantine.flags(fd: fd).map(Quarantine.protected) == true
     }
-    // Sandbox can impose a stronger quarantine than the requested fallback.
+    if let flags = Quarantine.flags(fd: fd), flags & 0x0040 != 0 {
+      throw TransferError("検疫属性が承認済みのため保存を中止しました。")
+    }
     if present() { return }
     var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
     var original = stat()

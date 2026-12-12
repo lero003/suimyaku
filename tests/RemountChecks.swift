@@ -61,6 +61,22 @@ struct RemountChecks {
       }
       throw TransferError("missed pre-rename checkpoint")
 
+    case "--reject-substitute":
+      for (id, folder) in [(committed, completeFolder), (pending, pendingFolder)] {
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        let receipt = ExportReceipt.location(state, id)
+        let before = try Data(contentsOf: receipt)
+        do {
+          try export(id, folder, source: staging)
+          throw TransferError("published to a substitute at the original mount point")
+        } catch is DestinationUnavailable {}
+        try TransferChecks.require(try fm.contentsOfDirectory(atPath: folder.path).isEmpty
+          && Data(contentsOf: receipt) == before, "substitute changed output or receipt")
+      }
+      let staged = payload.appendingPathComponent(metadata.files[0].storageName)
+      try TransferChecks.require(try Data(contentsOf: staged) == bytes, "substitute changed staging")
+      print("OK: same mount path and name, substitute APFS volume rejected; receipts and staging preserved")
+
     case "--recover-remount":
       let oldDevice = try String(contentsOf: deviceRecord, encoding: .utf8)
       try TransferChecks.require(

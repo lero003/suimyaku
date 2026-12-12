@@ -18,11 +18,18 @@ cleanup() {
 trap cleanup EXIT
 mkdir "$dest" "$spare" "$state"
 hdiutil create -quiet -size 4g -type SPARSE -fs APFS -volname SuimyakuFixture "$images/export.sparseimage"
-hdiutil create -quiet -size 512m -type SPARSE -fs APFS -volname SuimyakuSpare "$images/spare.sparseimage"
+hdiutil create -quiet -size 512m -type SPARSE -fs APFS -volname SuimyakuFixture "$images/spare.sparseimage"
 hdiutil attach -quiet -nobrowse -mountpoint "$dest" "$images/export.sparseimage"
 dest_mounted=1
 SUIMYAKU_TEST_VOLUME="$dest" "$binary"
 "$binary" --prepare-remount "$state" "$dest"
+hdiutil detach -quiet "$dest"
+dest_mounted=0
+# A different volume can occupy exactly the same path during a disconnect.
+mkdir -p "$dest"
+hdiutil attach -quiet -nobrowse -mountpoint "$dest" "$images/spare.sparseimage"
+dest_mounted=1
+"$binary" --reject-substitute "$state" "$dest"
 hdiutil detach -quiet "$dest"
 dest_mounted=0
 hdiutil attach -quiet -nobrowse -mountpoint "$spare" "$images/spare.sparseimage"
@@ -32,3 +39,25 @@ mkdir -p "$dest"
 hdiutil attach -quiet -nobrowse -mountpoint "$dest" "$images/export.sparseimage"
 dest_mounted=1
 "$binary" --recover-remount "$state" "$dest"
+
+hdiutil detach -quiet "$dest"
+dest_mounted=0
+mkdir -p "$dest"
+hdiutil create -quiet -size 2560m -type SPARSE -fs APFS -volname SuimyakuTight "$images/tight.sparseimage"
+hdiutil attach -quiet -nobrowse -mountpoint "$dest" "$images/tight.sparseimage"
+dest_mounted=1
+"$binary" --tight-volume "$dest"
+hdiutil detach -quiet "$dest"
+dest_mounted=0
+mkdir -p "$dest"
+hdiutil create -quiet -size 4g -type SPARSE -fs HFS+ -volname SuimyakuCopy "$images/copy.sparseimage"
+hdiutil attach -quiet -nobrowse -mountpoint "$dest" "$images/copy.sparseimage"
+dest_mounted=1
+SUIMYAKU_TEST_VOLUME="$dest" "$binary"
+hdiutil detach -quiet "$dest"
+dest_mounted=0
+mkdir -p "$dest"
+hdiutil create -quiet -size 512m -type SPARSE -fs ExFAT -volname SMExclusive "$images/exfat.sparseimage"
+hdiutil attach -quiet -nobrowse -mountpoint "$dest" "$images/exfat.sparseimage"
+dest_mounted=1
+"$binary" --check-exclusive-rename "$dest"

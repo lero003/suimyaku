@@ -59,6 +59,7 @@ import Foundation
     let root = fm.temporaryDirectory.appendingPathComponent("transfer-test-" + UUID().uuidString)
     try fm.createDirectory(at: root, withIntermediateDirectories: false)
     defer { try? fm.removeItem(at: root) }
+    try checkClonePolicy(root)
     try checkReceipt(root)
     try await checkMagnetDestination(root)
     let members = [
@@ -98,7 +99,8 @@ import Foundation
     var settings = QueueSettings()
     settings.concurrency = 1
     settings.discovery = false
-    queue.applySettings(settings)
+    settings.peerEncryption = .required
+    try queue.applySettings(settings)
     let id = try await queue.importTorrent(input)
     try require(try await queue.importTorrent(input) == id, "duplicate import")
     let staging = try TransferSession.shared.appendingPathComponent(id.uuidString.lowercased())
@@ -106,7 +108,9 @@ import Foundation
     let payload = staging.appendingPathComponent("payload")
     try fm.createDirectory(at: payload, withIntermediateDirectories: true)
     for (f, (_, data)) in zip(m.files, members) {
-      try data.write(to: payload.appendingPathComponent(f.storageName))
+      let path = payload.appendingPathComponent(f.storageName)
+      try data.write(to: path)
+      try require(chmod(path.path, 0o600) == 0, "staging mode")
     }
     // If the journal cannot commit a removal, the job and its payload must survive.
     let queueFile = journal.appendingPathComponent("queue.json")
@@ -212,6 +216,7 @@ import Foundation
     try require(
       queue.job(id)?.phase == .paused && !fm.fileExists(atPath: orphan.path),
       "pause or private snapshot recovery")
+    try require(queue.settings == settings, "lost encryption preference on restart")
     queue.rehash(id)
     try await wait(queue, id: id) { $0.phase == .paused && !queue.isRunning(id) }
     try require(queue.job(id)?.completed == 4, "rehash after verification settled: \(queue.job(id)?.completed ?? -1)/4")
@@ -255,25 +260,49 @@ import Foundation
     // verify the remaining pieces before restoring the fixture's missing bytes.
     queue.start(id)
     try await wait(queue, id: id) { $0.phase == .downloading && queue.metrics[id] != nil }
+    var proxy = settings
+    proxy.socks5Enabled = true
+    try expectError("proxy enabled during transfer") { try queue.applySettings(proxy) }
+    try require(!queue.settings.socks5Enabled, "proxy state changed under active worker")
+    try fm.moveItem(at: queueFile, to: validJournal)
+    try fm.createDirectory(at: queueFile, withIntermediateDirectories: false)
+    var uncommitted = settings
+    uncommitted.peerEncryption = .disabled
+    try expectError("accepted unsaved policy") { try queue.applySettings(uncommitted) }
+    try require(queue.settings.peerEncryption == .required && queue.job(id)?.phase == .downloading,
+      "failed settings change weakened policy or restarted transfer")
+    try fm.removeItem(at: queueFile)
+    try fm.moveItem(at: validJournal, to: queueFile)
+    for mode in [PeerEncryption.disabled, .enabled, .required] {
+      settings.peerEncryption = mode
+      try queue.applySettings(settings)
+      try require(queue.job(id)?.phase == .queued && queue.activeWorkerCount == 1,
+        "encryption change did not wait for previous worker teardown")
+      try await wait(queue, id: id) { $0.phase == .downloading && queue.metrics[id] != nil }
+      try require(queue.settings.peerEncryption == mode && queue.activeWorkerCount == 1,
+        "incorrect reconnect after encryption change")
+    }
+    print("OK: encryption policy restored, reconnected once per setting change")
     let beforeLimit = queue.speeds[id]?.samples.last?.id ?? 0
     queue.setLimits(id, down: 3, up: 0)
     var live = settings
     live.downKiB = 9
     live.upKiB = 2
-    queue.applySettings(live)
+    try queue.applySettings(live)
     try require(queue.job(id)?.phase == .downloading && queue.limits(for: id) == WorkerLimits(down: 3072, up: 2048),
       "rate change requeued worker")
     // A poll may already be in flight. Wait for a second response after each change.
     try await wait(queue, id: id) { _ in (queue.speeds[id]?.samples.last?.id ?? 0) >= beforeLimit + 2 }
     let beforeReset = queue.speeds[id]?.samples.last?.id ?? 0
     queue.setLimits(id, down: 0, up: 0)
-    queue.applySettings(settings)
+    try queue.applySettings(settings)
     try require(queue.limits(for: id) == WorkerLimits(down: 0, up: 0), "unlimited reset")
     try await wait(queue, id: id) { _ in (queue.speeds[id]?.samples.last?.id ?? 0) >= beforeReset + 2 }
     queue.pause(id)
     try await wait(queue, id: id) { _ in !queue.isRunning(id) }
     try require(queue.speeds[id] == nil, "stale speed series")
     try members[1].1.write(to: selectedSource)
+    try require(chmod(selectedSource.path, 0o600) == 0, "staging mode")
     try require(try Data(contentsOf: selectedSource) == members[1].1, "fixture restoration failed")
     let receiptURL = ExportReceipt.location(journal, id)
     try Data("{broken".utf8).write(to: receiptURL)
@@ -389,7 +418,7 @@ import Foundation
     var settings = QueueSettings()
     settings.concurrency = 1
     settings.discovery = false
-    queue.applySettings(settings)
+    try queue.applySettings(settings)
 
     let active = try await queue.importMagnet("magnet:?xt=urn:btih:" + String(repeating: "a", count: 40))
     let waiting = try await queue.importMagnet("magnet:?xt=urn:btih:" + String(repeating: "b", count: 40))
@@ -474,8 +503,37 @@ import Foundation
     umask(0o077)
     do {
       let args = CommandLine.arguments
+      if args.count == 3, args[1] == "--socks5-trial", let port = UInt16(args[2]), port != 0 {
+        try await checkProxySockets(port)
+        return
+      }
+      if args.count == 2, args[1] == "--external-clone" {
+        runExternalClone()
+        return
+      }
       if args.count == 2, args[1] == "--journal-trial" {
         try await journalTrial()
+        return
+      }
+      if args.count == 3, args[1] == "--check-exclusive-rename" {
+        let folder = URL(fileURLWithPath: args[2])
+        do {
+          try TransferQueue.validateDestination(folder)
+          let fd = open(folder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+          guard fd >= 0 else { throw OperationFailure("test.open") }
+          defer { close(fd) }
+          let source = UUID().uuidString, target = UUID().uuidString
+          guard mkdirat(fd, source, 0o700) == 0 else { throw OperationFailure("test.create") }
+          guard renameatx_np(fd, source, fd, target, UInt32(RENAME_EXCL)) == 0
+          else { throw OperationFailure("test.unsupported-rename-not-detected") }
+          print("OK: volume supports exclusive rename")
+        } catch let failure as TransferError where failure.message == DestinationVolume.exclusiveRenameError.message {
+          print("OK: unsupported exclusive rename rejected before transfer")
+        }
+        return
+      }
+      if args.count == 3, args[1] == "--tight-volume" {
+        try checkTightVolume(URL(fileURLWithPath: args[2]))
         return
       }
       if args.count == 3, args[1] == "--clone-trial", let mib = Int(args[2]), (1...1024).contains(mib) {
@@ -484,6 +542,10 @@ import Foundation
       }
       if args.count == 2, args[1] == "--fd-probe" {
         try await checkFileDescriptors()
+        return
+      }
+      if args.count == 4, args[1] == "--soak", let seconds = Int(args[2]), let idle = Int(args[3]) {
+        try await soak(seconds: seconds, idle: idle)
         return
       }
       if args.count == 4, args[1] == "--stress", let jobs = Int(args[2]), let count = Int(args[3]) {
@@ -497,6 +559,7 @@ import Foundation
         return
       }
       try require(args.count == 1, "unexpected test arguments")
+      try checkPeerSettings()
       try checkActivity()
       try await checkJournalOrdering()
       try MetadataChecks.run()

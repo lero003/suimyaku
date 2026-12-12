@@ -61,6 +61,8 @@ extension TransferChecks {
     raw += Data("ee".utf8)
     let metadata = try TorrentMetadata(raw)
     try bytes.write(to: payload.appendingPathComponent(metadata.files[0].storageName))
+    let original = payload.appendingPathComponent(metadata.files[0].storageName)
+    try require(chmod(original.path, 0o600) == 0, "staging permissions")
     let checks = OSAllocatedUnfairLock(initialState: 0)
     let wide = encoded("many", (0..<1_024).map { (String($0), Data([1])) })
     do {
@@ -92,7 +94,7 @@ extension TransferChecks {
         check: {
           if cancel.withLock({ $0 }) { throw CancellationError() }
         }) { update in
-          if update.stage == .writing && update.fraction > 0.32 { cancel.withLock { $0 = true } }
+          if update.stage == .cloning && update.fraction > 0.32 { cancel.withLock { $0 = true } }
         }
       throw TransferError("export ignored cancellation during writing")
     } catch is CancellationError {}
@@ -104,6 +106,31 @@ extension TransferChecks {
     try require(try Data(contentsOf: destination.appendingPathComponent("interrupted.bin")) == bytes,
       "explicit export retry failed")
 
+    try require(setxattr(original.path, "org.suimyaku.test", "x", 1, 0, 0) == 0, "set fixture xattr")
+    cancel.withLock { $0 = false }
+    do {
+      try VerifiedExport.run(metadata: metadata, selected: [0], staging: staging, privateRoot: folder,
+        destination: destination, outputName: "cancel-copy.bin", check: {
+          if cancel.withLock({ $0 }) { throw CancellationError() }
+        }) { update in
+          if update.stage == .writing && update.fraction > 0.32 { cancel.withLock { $0 = true } }
+        }
+      throw TransferError("ignored cancellation during fallback copy")
+    } catch is CancellationError {}
+    try require(!fm.fileExists(atPath: destination.appendingPathComponent("cancel-copy.bin").path),
+      "cancelled copy published")
+    let copyProgress = OSAllocatedUnfairLock(initialState: Set<ExportStage>())
+    try VerifiedExport.run(metadata: metadata, selected: [0], staging: staging, privateRoot: folder,
+      destination: destination, outputName: "copy.bin") { update in
+      copyProgress.withLock { _ = $0.insert(update.stage) }
+    }
+    let copy = destination.appendingPathComponent("copy.bin")
+    try require(try copyProgress.withLock { $0.contains(.writing) && !$0.contains(.cloning) }
+      && Data(contentsOf: copy) == bytes
+      && getxattr(copy.path, "org.suimyaku.test", nil, 0, 0, 0) < 0 && errno == ENOATTR,
+      "unexpected attribute propagated")
+    try require(removexattr(original.path, "org.suimyaku.test", 0) == 0, "remove fixture xattr")
+    try fm.removeItem(at: copy)
     let alternate = "renamed.bin"
     let aliasID = UUID()
     let progress = OSAllocatedUnfairLock(initialState: [ExportProgress]())
@@ -114,7 +141,7 @@ extension TransferChecks {
     let updates = progress.withLock { $0 }
     try require(updates.map(\.fraction) == updates.map(\.fraction).sorted()
       && updates.last?.fraction == 1 && updates.dropLast().allSatisfy { $0.fraction < 1 }
-      && Set(updates.map(\.stage)) == [.snapshot, .verifying, .writing, .synchronizing, .readingBack, .publishing],
+      && Set(updates.map(\.stage)) == [.snapshot, .verifying, .cloning, .synchronizing, .readingBack, .publishing],
       "export stages or premature completion")
     guard let alias = try ExportReceipt.read(ExportReceipt.location(folder, aliasID)) else {
       throw TransferError("missing alternate-name receipt")

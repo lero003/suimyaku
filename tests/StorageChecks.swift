@@ -58,7 +58,8 @@ extension TransferChecks {
     let raw = encoded("bench", (0..<count).map { ("f" + String($0), data) })
     let m = try TorrentMetadata(raw)
     let plan = WorkerPlan(hash: m.hash, magnet: "", selected: m.files.map(\.storageName),
-      downBPS: 0, upBPS: 0, listenPort: 0, discovery: false, publicMagnet: false)
+      downBPS: 0, upBPS: 0, listenPort: 0, discovery: false, publicMagnet: false,
+      peerEncryption: .required)
     let ids = (0..<jobs).map { _ in UUID() }
     let root = try TransferSession.shared
     let dirs = ids.map { root.appendingPathComponent($0.uuidString.lowercased()) }

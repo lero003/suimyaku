@@ -564,10 +564,10 @@ struct TransfersView: View {
         Label("Sandbox隔離 · UPnPオフ", systemImage: "shield.lefthalf.filled")
           .foregroundStyle(SuimyakuTheme.stream)
         Text("·").foregroundStyle(.tertiary)
-        Label("通常接続（IP公開）", systemImage: "network")
+        Label(queue.settings.socks5Enabled ? "SOCKS5（実験）" : "通常接続（IP公開）", systemImage: "network")
           .foregroundStyle(.secondary)
       }
-      .help("通信ワーカーには担当ジョブで許可した受信ファイルだけを渡します。UPnP・LPD・Webseedは無効です。通常接続のため接続先には自分のIPアドレスが公開されます。")
+      .help(queue.settings.socks5Enabled ? "SOCKS5経由の発信TCPのみ。プロキシ障害時は直接接続しません。匿名性は保証されません。" : "通信ワーカーには担当ジョブで許可した受信ファイルだけを渡します。UPnP・LPD・Webseedは無効です。通常接続のため接続先には自分のIPアドレスが公開されます。")
 
       Spacer()
 

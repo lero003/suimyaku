@@ -278,7 +278,10 @@ struct TransferInspectorView: View {
   private func networkTab(for job: TransferJob) -> some View {
     let m = queue.metrics[job.id]
     InspectorCard(title: "通信保護ポリシー") {
-      policyChip("通常接続（外向きIP公開）", symbol: "network")
+      policyChip(queue.settings.socks5Enabled
+        ? "SOCKS5（実験）127.0.0.1:\(queue.settings.socks5Port) · 発信TCPのみ"
+        : "通常接続（外向きIP公開）", symbol: "network")
+      policyChip("MSE/PE 設定　\(queue.settings.peerEncryption.title)", symbol: "slider.horizontal.3")
       policyChip("UPnP / NAT-PMP / LPD 無効", symbol: "shield.lefthalf.filled")
       policyChip("Webseed / WebTorrent 無効 · SSRF遮断", symbol: "lock.shield")
       if let meta = metadata, meta.hash == job.hash, meta.isPrivate {

@@ -13,6 +13,8 @@ struct WorkerPlan: Codable, Sendable {
   let listenPort: Int
   let discovery: Bool
   let publicMagnet: Bool
+  let peerEncryption: PeerEncryption
+  var socks5Port: UInt16 = 0
   var resume = false
 }
 
@@ -130,7 +132,11 @@ enum TransferSession {
         case "resolved", "ready", "receiving", "metadata", "checking", "checked", "retryTracker":
           if try await !update(reply) { return }
         case "space": throw TransferError("Stagingの空き容量が2 GiB未満です。")
+        case "proxyFailed" where plan.socks5Port != 0, "trackerFailed" where plan.socks5Port != 0:
+          throw TransferError("SOCKS5経由で接続できません。ローカルプロキシ、ポート、トラッカーを確認してください。")
         case "trackerFailed": throw TransferError("指定トラッカーに接続できません。時間をおいて再開してください。")
+        case "noTracker" where plan.socks5Port != 0:
+          throw TransferError("SOCKS5ではHTTPまたはHTTPSトラッカーが必要です。UDPやDHTには接続しません。")
         case "noTracker":
           throw TransferError("使用できるトラッカーがありません。トラッカー付きのリンクか同じTorrentファイルを追加してください。")
         case "invalid": throw TransferError("ワーカーがメタデータを受理できませんでした。")
