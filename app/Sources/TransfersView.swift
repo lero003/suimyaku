@@ -155,9 +155,11 @@ struct TransfersView: View {
     .toolbar { toolbarContent }
     .onAppear {
       mainViewVisible = true
+      queue.foregroundCharts = windowState == .key
       if windowState == .key { refreshClipboardMagnet() }
     }
     .onChange(of: windowState) { _, state in
+      queue.foregroundCharts = mainViewVisible && state == .key
       if mainViewVisible && state == .key { refreshClipboardMagnet() }
     }
     .onChange(of: suggestClipboardMagnet) {
@@ -171,6 +173,7 @@ struct TransfersView: View {
     }
     .onDisappear {
       mainViewVisible = false
+      queue.foregroundCharts = false
       clipboardMagnet = nil
       pendingMagnetSetup = nil
       commands.selectedJobID = nil

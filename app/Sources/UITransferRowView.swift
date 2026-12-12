@@ -74,10 +74,8 @@ struct TransferRowView: View {
     case .downloading, .queued, .paused, .seeding:
       let base =
         "\(UIFormat.bytes(job.completed)) / \(UIFormat.bytes(job.total)) (\(UIFormat.percent(progressFraction)))"
-      if job.phase == .downloading, let down = metrics?.down,
-        let eta = UIFormat.eta(remaining: max(0, job.total - job.completed), downRate: down)
-      {
-        return "\(base) · \(eta)"
+      if let eta = UIFormat.receptionEstimate(job, series: speedSeries) {
+        return "\(base) · 受信完了まで\(eta)"
       }
       if let dest = job.destinationName { return "\(base) · \(dest)" }
       return base
@@ -114,41 +112,53 @@ struct TransferRowView: View {
           indeterminate: isIndeterminate
         )
 
-        HStack(spacing: 8) {
-          Text(leftSummary)
-            .uiFont(.caption, monospacedDigit: true)
-            .foregroundStyle(job.phase == .failed ? Color.red : Color.secondary)
-            .lineLimit(1)
-            .truncationMode(.tail)
-            .contentTransition(.numericText())
-
-          Spacer(minLength: 8)
-
-          if showsRates, let m = metrics {
+        let summary = leftSummary
+        let detail = Text(summary)
+          .help(summary)
+          .uiFont(.caption, monospacedDigit: true)
+          .foregroundStyle(job.phase == .failed ? Color.red : Color.secondary)
+        if showsRates, let m = metrics {
+          let rates = HStack(spacing: 8) {
+            Label(UIFormat.rate(m.down), systemImage: "arrow.down")
+              .foregroundStyle(m.down > 0 ? SuimyakuTheme.stream : .secondary)
+            Label(UIFormat.rate(m.up), systemImage: "arrow.up")
+              .foregroundStyle(m.up > 0 ? Color.primary : Color.secondary)
+            if m.peers > 0 {
+              Text("\(m.peers)ピア").foregroundStyle(.secondary)
+            }
+          }
+          .labelStyle(.titleAndIcon)
+          .uiFont(.caption, monospacedDigit: true)
+          .lineLimit(1)
+          ViewThatFits(in: .horizontal) {
             HStack(spacing: 8) {
+              detail
+              Spacer(minLength: 0)
               if let speedSeries, speedSeries.samples.count >= 2, job.phase == .downloading {
                 MiniSparkline(samples: speedSeries.samples)
               }
-              Label(UIFormat.rate(m.down), systemImage: "arrow.down")
-                .foregroundStyle(m.down > 0 ? SuimyakuTheme.stream : .secondary)
-                .contentTransition(.numericText())
-              Label(UIFormat.rate(m.up), systemImage: "arrow.up")
-                .foregroundStyle(m.up > 0 ? Color.primary : Color.secondary)
-                .contentTransition(.numericText())
-              if m.peers > 0 {
-                Text("\(m.peers)ピア")
-                  .foregroundStyle(.secondary)
-                  .contentTransition(.numericText())
-              }
+              rates
             }
-            .labelStyle(.titleAndIcon)
-            .uiFont(.caption, monospacedDigit: true)
-            .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: m.down)
-          } else if job.phase == .complete, let msg = job.message, !msg.isEmpty {
-            Text(msg)
-              .uiFont(.caption)
-              .foregroundStyle(.green)
-              .lineLimit(1)
+            HStack(spacing: 8) {
+              detail
+              Spacer(minLength: 0)
+              rates
+            }
+            VStack(alignment: .leading, spacing: 3) {
+              detail.lineLimit(2)
+              rates.minimumScaleFactor(0.85)
+            }
+          }
+        } else {
+          HStack(spacing: 8) {
+            detail.lineLimit(1)
+            Spacer(minLength: 8)
+            if job.phase == .complete, let msg = job.message, !msg.isEmpty {
+              Text(msg)
+                .uiFont(.caption)
+                .foregroundStyle(.green)
+                .lineLimit(1)
+            }
           }
         }
       }
@@ -166,11 +176,7 @@ struct TransferRowView: View {
     let icon = Image(systemName: SuimyakuTheme.symbol(for: job.phase))
       .uiFont(size: 15, weight: .semibold)
       .foregroundStyle(accentColor)
-    if [.downloading, .metadata, .seeding].contains(job.phase) {
-      icon.symbolEffect(.pulse.byLayer, options: .repeating, isActive: isRunning && !reduceMotion)
-    } else if [.verifying, .checking, .cleanup].contains(job.phase) {
-      icon.symbolEffect(.breathe, options: .repeating, isActive: isRunning && !reduceMotion)
-    } else if job.phase == .complete {
+    if job.phase == .complete {
       icon.symbolEffect(.bounce, value: job.phase == .complete && !reduceMotion)
     } else {
       icon

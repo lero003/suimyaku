@@ -283,6 +283,9 @@ import Foundation
         "incorrect reconnect after encryption change")
     }
     print("OK: encryption policy restored, reconnected once per setting change")
+    settings.concurrency = 3
+    try queue.applySettings(settings)
+    try await wait(queue, id: id) { $0.phase == .downloading && queue.speeds[id]?.samples.last != nil }
     let beforeLimit = queue.speeds[id]?.samples.last?.id ?? 0
     queue.setLimits(id, down: 3, up: 0)
     var live = settings
@@ -293,6 +296,29 @@ import Foundation
       "rate change requeued worker")
     // A poll may already be in flight. Wait for a second response after each change.
     try await wait(queue, id: id) { _ in (queue.speeds[id]?.samples.last?.id ?? 0) >= beforeLimit + 2 }
+    let competingInput = root.appendingPathComponent("competing.torrent")
+    let competingRaw = encoded("second", [("fixture", Data("unused".utf8))])
+    try competingRaw.write(to: competingInput)
+    let competitor = try await queue.importTorrent(competingInput)
+    let secondStage = try TransferSession.shared.appendingPathComponent(competitor.uuidString.lowercased())
+    defer { try? fm.removeItem(at: secondStage) }
+    try await queue.configure(competitor, metadata: TorrentMetadata(competingRaw), selection: [0],
+      folder: output, up: 0, down: 0)
+    try await wait(queue, id: competitor) { $0.phase == .downloading && queue.metrics[competitor] != nil }
+    try require(queue.limits(for: id) == WorkerLimits(down: 3072, up: 1024)
+      && queue.limits(for: competitor) == WorkerLimits(down: 6144, up: 1024), "two live workers did not share")
+    queue.foregroundCharts = false
+    let firstSample = queue.speeds[id]?.samples.last?.id ?? 0
+    try await wait(queue, id: id) { _ in (queue.speeds[id]?.samples.last?.id ?? 0) > firstSample }
+    let recorded = queue.speeds[id]?.samples.last?.id ?? 0
+    try require(recorded >= firstSample + 2, "inactive chart did not batch samples")
+    queue.foregroundCharts = true
+    queue.pause(competitor)
+    try await wait(queue, id: competitor) { _ in !queue.isRunning(competitor) }
+    try require(queue.limits(for: id) == WorkerLimits(down: 3072, up: 2048),
+      "paused worker kept part of the budget")
+    try await queue.remove(competitor, staging: true)
+    print("OK: dynamic bandwidth with two live workers, inactive graph sampling and pause")
     let beforeReset = queue.speeds[id]?.samples.last?.id ?? 0
     queue.setLimits(id, down: 0, up: 0)
     try queue.applySettings(settings)
@@ -312,12 +338,14 @@ import Foundation
       queue.job(id)?.stagingCleared == true && !fm.fileExists(atPath: staging.path),
       "staging survived successful export")
     try require(queue.job(id)?.diagnostics?.count == 2, "retry erased history")
-    var policy = settings
-    policy.concurrency = 3
-    try require(
-      policy.bytesPerSecond(jobKiB: 0, globalKiB: 1) == 341
-        && policy.bytesPerSecond(jobKiB: 1, globalKiB: 9) == 1024
-        && policy.bytesPerSecond(jobKiB: 0, globalKiB: 0) == 0, "aggregate bandwidth")
+    let shares = QueueSettings.bandwidthShares(globalKiB:capsKiB:)
+    try require(shares(1, [0, 0, 0]) == [341, 341, 341], "aggregate bandwidth")
+    try require(shares(9, [1, 0, 0]) == [1024, 4096, 4096], "redistribute capped share")
+    try require(shares(12, [0, 5, 1]) == [6144, 5120, 1024], "successive capped shares")
+    try require(shares(9, [2, 1]) == [2048, 1024], "all capped")
+    try require(shares(0, [0, 1]) == [0, 1024] && shares(9, [0]) == [9216], "single or unlimited")
+    try require(shares(1, Array(repeating: 0, count: 8)) == Array(repeating: 128, count: 8),
+      "minimum bandwidth with eight jobs")
     try require(
       try fm.contentsOfDirectory(atPath: published.path) == ["middle.txt"], "incorrect selection")
     let file = published.appendingPathComponent("middle.txt")

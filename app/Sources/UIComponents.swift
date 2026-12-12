@@ -128,20 +128,18 @@ enum UIFormat {
     return String(format: "%.1f%%", clamped * 100)
   }
 
-  static func eta(remaining: Int64, downRate: Int64) -> String? {
-    guard remaining > 0, downRate > 0 else { return nil }
-    let seconds = Double(remaining) / Double(downRate)
-    guard seconds.isFinite, seconds < 7 * 86400 else { return nil }
-    let rounded = Int(seconds.rounded(.up))
-    if rounded < 60 { return "残り \(rounded)秒" }
-    let minutes = rounded / 60
-    if minutes < 60 {
-      let sec = rounded % 60
-      return sec == 0 ? "残り \(minutes)分" : "残り \(minutes)分\(sec)秒"
-    }
+  static func receptionEstimate(_ job: TransferJob, series: SpeedSeries?) -> String? {
+    guard job.phase == .downloading, let series, let sample = series.samples.last,
+      let end = series.receptionEnd(remaining: job.total - job.completed) else { return nil }
+    let seconds = Int(end.timeIntervalSince(sample.time).rounded(.up))
+    if seconds < 60 { return "あと\(max(1, seconds))秒" }
+    let minutes = Int((Double(seconds) / 60).rounded())
     let hours = minutes / 60
-    let min = minutes % 60
-    return min == 0 ? "残り \(hours)時間" : "残り \(hours)時間\(min)分"
+    let duration = hours == 0 ? "\(minutes)分"
+      : "\(hours)時間" + (minutes % 60 == 0 ? "" : "\(minutes % 60)分")
+    let today = Calendar.current.isDate(sample.time, inSameDayAs: end)
+    let clock = end.formatted(date: today ? .omitted : .numeric, time: .shortened)
+    return "あと約\(duration)（\(clock)頃）"
   }
 
   static func fileSymbol(for path: String) -> String {
@@ -409,7 +407,6 @@ struct SlimProgressBar: View {
   let color: Color
   var gradient: LinearGradient? = nil
   var indeterminate: Bool = false
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
     if indeterminate {
@@ -432,7 +429,6 @@ struct SlimProgressBar: View {
               color: clamped > 0 && clamped < 1 ? color.opacity(0.28) : .clear,
               radius: 3, x: 0, y: 0
             )
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: clamped)
         }
       }
       .frame(height: 5)
@@ -471,7 +467,6 @@ struct SecurityPipelineView: View {
   let job: TransferJob
   let exportStage: ExportStage?
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var haloExpanded = false
 
   private struct Stage: Identifiable {
     let id: Int
@@ -523,11 +518,10 @@ struct SecurityPipelineView: View {
 
           VStack(spacing: 4) {
             ZStack {
-              if current && !failedHere && isLive && !reduceMotion {
+              if current && !failedHere && isLive {
                 Circle()
-                  .stroke(color.opacity(haloExpanded ? 0 : 0.45), lineWidth: 1.5)
+                  .stroke(color.opacity(0.45), lineWidth: 1.5)
                   .frame(width: 24, height: 24)
-                  .scaleEffect(haloExpanded ? 1.48 : 1.0)
               }
               Circle()
                 .fill(color.opacity(done || current ? 0.16 : 0.08))
@@ -568,22 +562,6 @@ struct SecurityPipelineView: View {
     }
     .padding(.vertical, 4)
     .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: activeIndex)
-    .onAppear {
-      guard isLive && !reduceMotion else { return }
-      withAnimation(.easeOut(duration: 1.6).repeatForever(autoreverses: false)) {
-        haloExpanded = true
-      }
-    }
-    .onChange(of: isLive) { _, live in
-      if live && !reduceMotion {
-        haloExpanded = false
-        withAnimation(.easeOut(duration: 1.6).repeatForever(autoreverses: false)) {
-          haloExpanded = true
-        }
-      } else {
-        haloExpanded = false
-      }
-    }
   }
 }
 

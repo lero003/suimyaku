@@ -63,6 +63,21 @@ extension TransferChecks {
     try bytes.write(to: payload.appendingPathComponent(metadata.files[0].storageName))
     let original = payload.appendingPathComponent(metadata.files[0].storageName)
     try require(chmod(original.path, 0o600) == 0, "staging permissions")
+    let group = [("first", Data([1, 2])), ("empty", Data()), ("last", Data([3, 4, 5, 6, 7]))]
+    let grouped = try TorrentMetadata(encoded("spanning", group))
+    for f in grouped.files where f.length > 0 {
+      try group[f.id].1.write(to: payload.appendingPathComponent(f.storageName))
+    }
+    let groupID = UUID()
+    try VerifiedExport.run(metadata: grouped, selected: [0, 1, 2], staging: staging, privateRoot: folder,
+      destination: destination, id: groupID) { _ in }
+    let groupReceipt = try ExportReceipt.read(ExportReceipt.location(folder, groupID))
+    for f in grouped.files {
+      let expected = SHA256.hash(data: group[f.id].1).map { String(format: "%02x", $0) }.joined()
+      try require(groupReceipt?.digests[f.id] == expected, "digest crossed a file boundary")
+    }
+    try fm.removeItem(at: destination.appendingPathComponent("spanning"))
+    try fm.removeItem(at: ExportReceipt.location(folder, groupID))
     let checks = OSAllocatedUnfairLock(initialState: 0)
     let wide = encoded("many", (0..<1_024).map { (String($0), Data([1])) })
     do {
@@ -85,6 +100,27 @@ extension TransferChecks {
       outputFree: VerifiedExport.reserve + 7, sameVolume: false, receiving: 8, writing: 4,
       stagingReservations: 6, outputReservations: 5)
     try require(separate.volumes.map(\.shortfall) == [0, 2], "per-volume shortfalls")
+
+    // A same-size change between piece verification and export must never
+    // become the reference digest, even if the destination matches it exactly.
+    let changed = OSAllocatedUnfairLock(initialState: false)
+    try expectError("published bytes changed after piece verification") {
+      try VerifiedExport.run(metadata: metadata, selected: [0], staging: staging, privateRoot: folder,
+        destination: destination, outputName: "changed.bin") { update in
+          guard update.stage == .verifying, update.fraction >= 0.32,
+            let entries = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil),
+            let snapshot = entries.first(where: { $0.lastPathComponent.hasPrefix("verify-") })
+          else { return }
+          do {
+            let writer = try FileHandle(forWritingTo: snapshot.appendingPathComponent("0"))
+            try writer.write(contentsOf: Data([0]))
+            try writer.close()
+            changed.withLock { $0 = true }
+          } catch { return }
+        }
+    }
+    try require(changed.withLock { $0 } && !fm.fileExists(atPath: destination.appendingPathComponent("changed.bin").path)
+      && (try Data(contentsOf: original)) == bytes, "snapshot mutation fixture or cleanup failed")
 
     let cancelID = UUID()
     let cancel = OSAllocatedUnfairLock(initialState: false)

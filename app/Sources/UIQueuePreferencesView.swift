@@ -234,6 +234,9 @@ struct QueuePreferencesView: View {
     VStack(spacing: 0) {
       Form {
         Section("全体の帯域上限（0は無制限）") {
+          Text("通信中のジョブで分け合い、個別上限で余った分はほかのジョブに割り当てます。")
+            .uiFont(.caption)
+            .foregroundStyle(.secondary)
           TextField("下り上限 (KiB/s)", text: $down)
           TextField("上り上限 (KiB/s)", text: $up)
           HStack(spacing: 6) {

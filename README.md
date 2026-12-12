@@ -4,6 +4,8 @@ Suimyaku（水脈）は、macOS向けのネイティブBitTorrentクライアン
 
 [v0.6.0 をダウンロード](https://github.com/lero003/suimyaku/releases/tag/v0.6.0) ・ [インストール手順](#macにインストールする) ・ [最初の転送](#最初の転送) ・ [基本仕様書 v1.3](macos_bittorrent_v1_3.md)
 
+公開版はv0.6.0です。開発中のv0.7.0と今後の検証計画は[開発ロードマップ](docs/roadmap.md)にまとめています。
+
 ## 動作環境と保存先
 
 **Apple Silicon搭載のMac、macOS 26以降**に対応しています。外付けHDDやSSDを保存先に選んでも、受信中のデータはMac側の作業領域に置きます。

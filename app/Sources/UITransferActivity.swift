@@ -1,10 +1,11 @@
 import Charts
 import SwiftUI
 
-struct SpeedGraph: View {
+struct SpeedGraph: View, Equatable {
+  nonisolated static func == (lhs: Self, rhs: Self) -> Bool { lhs.series == rhs.series }
+
   let series: SpeedSeries
   @Environment(\.uiFontScale) private var fontScale
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
     if let last = series.samples.last {
@@ -13,7 +14,6 @@ struct SpeedGraph: View {
         HStack(spacing: 8) {
           Label(UIFormat.rate(last.down), systemImage: "arrow.down")
             .foregroundStyle(SuimyakuTheme.stream)
-            .contentTransition(.numericText())
           if peakDown > 0 {
             Text("最大 \(UIFormat.rate(peakDown))")
               .uiFont(.caption2, monospacedDigit: true)
@@ -22,20 +22,13 @@ struct SpeedGraph: View {
           Spacer()
           Label(UIFormat.rate(last.up), systemImage: "arrow.up")
             .foregroundStyle(.indigo)
-            .contentTransition(.numericText())
         }
         .uiFont(.caption, monospacedDigit: true)
-        .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: last.id)
 
         if series.samples.count >= 2 {
           Chart {
-            ForEach(series.samples) { sample in
-              AreaMark(
-                x: .value("時刻", sample.time),
-                yStart: .value("基準", 0.0),
-                yEnd: .value("下り", Double(sample.down)),
-                series: .value("方向", "下り面")
-              )
+            AreaPlot(series.samples, x: .value("時刻", \.time), y: .value("下り", \.down),
+              series: .value("方向", "下り面"))
               .interpolationMethod(.catmullRom)
               .foregroundStyle(
                 LinearGradient(
@@ -43,12 +36,8 @@ struct SpeedGraph: View {
                   startPoint: .top, endPoint: .bottom
                 )
               )
-
-              LineMark(
-                x: .value("時刻", sample.time),
-                y: .value("下り", Double(sample.down)),
-                series: .value("方向", "下り")
-              )
+            LinePlot(series.samples, x: .value("時刻", \.time), y: .value("下り", \.down),
+              series: .value("方向", "下り"))
               .interpolationMethod(.catmullRom)
               .foregroundStyle(
                 LinearGradient(
@@ -57,18 +46,11 @@ struct SpeedGraph: View {
                 )
               )
               .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round))
-              .accessibilityValue("下り \(UIFormat.rate(sample.down))")
-
-              LineMark(
-                x: .value("時刻", sample.time),
-                y: .value("上り", Double(sample.up)),
-                series: .value("方向", "上り")
-              )
+            LinePlot(series.samples, x: .value("時刻", \.time), y: .value("上り", \.up),
+              series: .value("方向", "上り"))
               .interpolationMethod(.catmullRom)
               .foregroundStyle(.indigo.opacity(0.85))
               .lineStyle(StrokeStyle(lineWidth: 1.75, lineCap: .round, dash: [4, 3]))
-              .accessibilityValue("上り \(UIFormat.rate(sample.up))")
-            }
 
             PointMark(
               x: .value("時刻", last.time),

@@ -135,7 +135,21 @@ struct TransferInspectorView: View {
 
     if let series = queue.speeds[job.id], job.phase == .downloading {
       InspectorCard(title: "転送速度 · 直近60秒") {
-        SpeedGraph(series: series)
+        SpeedGraph(series: series).equatable()
+        if let mean = series.averageDown {
+          infoRow("平均下り（最大30秒）", UIFormat.rate(mean))
+        }
+        if let estimate = UIFormat.receptionEstimate(job, series: series) {
+          Text("受信完了まで\(estimate)")
+            .uiFont(.caption, monospacedDigit: true)
+            .fixedSize(horizontal: false, vertical: true)
+            .help("直近の平均速度から推定します。受信後の検証と保存は含みません。")
+        }
+        if let limits = queue.limits(for: job.id) {
+          let down = limits.down == 0 ? "無制限" : UIFormat.rate(Int64(limits.down))
+          let up = limits.up == 0 ? "無制限" : UIFormat.rate(Int64(limits.up))
+          infoRow("現在の割り当て", "↓ \(down) · ↑ \(up)")
+        }
       }
     }
 

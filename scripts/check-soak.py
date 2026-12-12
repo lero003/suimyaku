@@ -68,6 +68,12 @@ def run(csv_file, seconds, idle):
                 rows = list(processes())
                 if rows:
                     counts = descriptors([row[0] for row in rows])
+                    assertion = sleep_assertion(str(proc.pid))
+                    # ps, lsof and pmset are separate snapshots. If the worker
+                    # changed phase while sampling, keep the raw counters but
+                    # do not attribute them to a stable receive or idle phase.
+                    pending.extend(proc.stdout.read(4096) or b"")
+                    observed = "transition" if pending else phase
                     for pid, rss, cpu, cmd in rows:
                         if pid == str(proc.pid):
                             role = "main"
@@ -77,13 +83,13 @@ def run(csv_file, seconds, idle):
                             raise RuntimeError("TransferChecks sessions overlapped")
                         if pid not in counts:
                             continue
-                        assertion = sleep_assertion(pid) if role == "main" else ""
-                        if phase == "idle" and role == "main":
+                        if observed == "idle" and role == "main":
                             idle_samples[cycle] = (int(rss), float(cpu), counts[pid])
                             if assertion:
                                 idle_assertions.add(cycle)
-                        writer.writerow([elapsed, cycle, phase, role, rss, cpu, counts[pid], assertion])
-                        sampled.add((phase, role))
+                        writer.writerow([elapsed, cycle, observed, role, rss, cpu, counts[pid],
+                                         assertion if role == "main" else ""])
+                        sampled.add((observed, role))
                     csv_file.flush()
                 time.sleep(1)
             if proc.returncode:

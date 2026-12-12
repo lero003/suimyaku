@@ -84,10 +84,25 @@ struct QueueSettings: Codable, Equatable {
 
   var slots: Int { max(1, min(Self.maxConcurrency, concurrency)) }
 
-  func bytesPerSecond(jobKiB: Int, globalKiB: Int) -> Int {
-    let local = min(max(0, jobKiB), 1_000_000) * 1024
-    let share = min(max(0, globalKiB), 1_000_000) * 1024 / slots
-    return local == 0 ? share : (share == 0 ? local : min(share, local))
+  // Rate 0 means unlimited. At most eight jobs share a minimum nonzero budget of 1024 B/s.
+  static func bandwidthShares(globalKiB: Int, capsKiB: [Int]) -> [Int] {
+    func bytes(_ value: Int) -> Int { min(max(0, value), 1_000_000) * 1024 }
+    var budget = bytes(globalKiB)
+    var shares = capsKiB.map(bytes)
+    guard budget > 0 else { return shares }
+    // Satisfy small individual limits first, then split the remaining budget evenly.
+    var count = shares.count
+    for cap in shares.filter({ $0 > 0 }).sorted() {
+      guard cap < budget / count else { break }
+      budget -= cap
+      count -= 1
+    }
+    guard count > 0 else { return shares }
+    let fair = budget / count
+    for index in shares.indices where shares[index] == 0 || shares[index] > fair {
+      shares[index] = fair
+    }
+    return shares
   }
 }
 
@@ -113,7 +128,7 @@ extension QueueSettings {
   }
 }
 
-struct TransferMetrics {
+struct TransferMetrics: Equatable {
   var down: Int64 = 0, up: Int64 = 0
   var peers = 0
   var verification = 0.0
@@ -129,6 +144,13 @@ final class TransferQueue {
   var settings = QueueSettings()
   private(set) var history: [DownloadRecord] = []
   private(set) var speeds: [UUID: SpeedSeries] = [:]
+  // Keep polling and recording every sample, even when the window is inactive.
+  @ObservationIgnored private var liveSpeeds: [UUID: SpeedSeries] = [:]
+  @ObservationIgnored var foregroundCharts = true {
+    didSet {
+      if foregroundCharts && !oldValue { speeds = liveSpeeds }
+    }
+  }
   var metrics: [UUID: TransferMetrics] = [:]
   var notice: String?
   private(set) var usageRevision = 0
@@ -144,6 +166,7 @@ final class TransferQueue {
     }.map(\.id))
   }
   private var running: [UUID: Task<Void, Never>] = [:]
+  @ObservationIgnored private var networkJobs = Set<UUID>()
   @ObservationIgnored private var ports: [UUID: Int] = [:]
   @ObservationIgnored private var assertions: [UUID: NSObjectProtocol] = [:]
   @ObservationIgnored private var lastTick:
@@ -777,6 +800,7 @@ final class TransferQueue {
     for id in targetIDs {
       metrics.removeValue(forKey: id)
       speeds.removeValue(forKey: id)
+      liveSpeeds.removeValue(forKey: id)
     }
     usageRevision += 1
     let base = root
@@ -829,10 +853,11 @@ final class TransferQueue {
   }
 
   func limits(for id: UUID) -> WorkerLimits? {
-    guard let job = job(id) else { return nil }
+    guard let target = job(id) else { return nil }
+    let active = networkJobs.subtracting([id]).compactMap { job($0) } + [target]
     return WorkerLimits(
-      down: settings.bytesPerSecond(jobKiB: job.downLimit, globalKiB: settings.downKiB),
-      up: settings.bytesPerSecond(jobKiB: job.upLimit, globalKiB: settings.upKiB))
+      down: QueueSettings.bandwidthShares(globalKiB: settings.downKiB, capsKiB: active.map(\.downLimit)).last!,
+      up: QueueSettings.bandwidthShares(globalKiB: settings.upKiB, capsKiB: active.map(\.upLimit)).last!)
   }
 
   func setLimits(_ id: UUID, down: Int, up: Int) {
@@ -901,6 +926,7 @@ final class TransferQueue {
       }
       ports.removeValue(forKey: job.id)
       speeds.removeValue(forKey: job.id)
+      liveSpeeds.removeValue(forKey: job.id)
       lastTick.removeValue(forKey: job.id)
       metrics.removeValue(forKey: job.id)
       if let i = index(job.id) { jobs[i].offlineCheck = nil }
@@ -958,22 +984,26 @@ final class TransferQueue {
         port = free
         ports[job.id] = free
       }
-      guard let rates = limits(for: job.id) else { return }
-      let plan = WorkerPlan(
-        hash: job.hash, magnet: job.magnet ?? "", selected: names,
-        downBPS: rates.down, upBPS: rates.up,
-        listenPort: port, discovery: settings.allowDiscovery,
-        publicMagnet: settings.allowDiscovery && job.publicMagnet == true,
-        peerEncryption: settings.peerEncryption, socks5Port: settings.activeProxyPort)
-      guard let i = index(job.id) else { return }
-      jobs[i].phase = checkOnly ? .checking : (m == nil ? .metadata : .downloading)
-      save()
-      try await TransferSession.receive(
-        id: job.id, input: raw, metadata: m, selection: job.selected, plan: plan, rehash: checkOnly,
-        limits: { [self] in await limits(for: job.id) }
-      ) {
-        [self] status in
-        try await consume(status, job: job, metadata: m)
+      do {
+        if !checkOnly { networkJobs.insert(job.id) }
+        defer { networkJobs.remove(job.id) }
+        guard let rates = limits(for: job.id) else { return }
+        let plan = WorkerPlan(
+          hash: job.hash, magnet: job.magnet ?? "", selected: names,
+          downBPS: rates.down, upBPS: rates.up,
+          listenPort: port, discovery: settings.allowDiscovery,
+          publicMagnet: settings.allowDiscovery && job.publicMagnet == true,
+          peerEncryption: settings.peerEncryption, socks5Port: settings.activeProxyPort)
+        guard let i = index(job.id) else { return }
+        jobs[i].phase = checkOnly ? .checking : (m == nil ? .metadata : .downloading)
+        save()
+        try await TransferSession.receive(
+          id: job.id, input: raw, metadata: m, selection: job.selected, plan: plan, rehash: checkOnly,
+          limits: { [self] in await limits(for: job.id) }
+        ) {
+          [self] status in
+          try await consume(status, job: job, metadata: m)
+        }
       }
       try Task.checkCancellation()
       if let current = index(job.id), jobs[current].phase == .verifying, let m {
@@ -1210,11 +1240,12 @@ final class TransferQueue {
     if status.result == "retryTracker" {
       jobs[i].message = "次の指定トラッカーに接続します。"
       speeds.removeValue(forKey: job.id)
+      liveSpeeds.removeValue(forKey: job.id)
       lastTick.removeValue(forKey: job.id)
       metrics[job.id] = TransferMetrics(trackerState: "retrying")
       return true
     }
-    jobs[i].message = nil
+    if jobs[i].message != nil { jobs[i].message = nil }
     let oldPhase = jobs[i].phase
     guard status.Completed >= 0, status.Completed <= job.total,
       (0...(Int64.max / 4)).contains(status.Downloaded),
@@ -1229,8 +1260,8 @@ final class TransferQueue {
         "再ハッシュ済み " + ByteCountFormatter.string(fromByteCount: status.Completed, countStyle: .file)
       return false
     }
-    if status.result == "checking" { jobs[i].phase = .checking }
-    if status.result == "receiving" { jobs[i].phase = .downloading }
+    if status.result == "checking", oldPhase != .checking { jobs[i].phase = .checking }
+    if status.result == "receiving", oldPhase != .downloading { jobs[i].phase = .downloading }
     let now = SuspendingClock.now
     let previous = lastTick[job.id]
     let interval = previous?.time.duration(to: now).components
@@ -1240,18 +1271,29 @@ final class TransferQueue {
     func rate(_ delta: Int64) -> Int64 {
       elapsed < 0.25 ? 0 : Int64(min(Double(Int64.max / 2), Double(delta) / elapsed))
     }
+    let downRate = rate(down)
+    let upRate = rate(up)
     if status.result == "receiving", elapsed >= 0.25 {
-      speeds[job.id, default: SpeedSeries()].append(down: rate(down), up: rate(up))
+      let date = Date()
+      liveSpeeds[job.id, default: SpeedSeries()].append(down: downRate, up: upRate, elapsed: elapsed, now: date)
+      let age = speeds[job.id]?.samples.last.map { date.timeIntervalSince($0.time) }
+      if foregroundCharts || age == nil || !(0..<4).contains(age ?? 0) {
+        speeds[job.id] = liveSpeeds[job.id]
+      }
     }
-    let idleSince = metrics[job.id]?.idleSince
-    metrics[job.id] = TransferMetrics(
-      down: rate(down), up: rate(up), peers: status.Peers,
+    var next = TransferMetrics(
+      down: downRate, up: upRate, peers: status.Peers,
       peerAddresses: status.PeerAddresses ?? [], trackerHost: status.TrackerHost, trackerState: status.TrackerState)
-    if status.result == "receiving" && down == 0 { metrics[job.id]?.idleSince = idleSince ?? now }
+    if status.result == "receiving" && down == 0 { next.idleSince = metrics[job.id]?.idleSince ?? now }
+    if next != metrics[job.id] { metrics[job.id] = next }
     lastTick[job.id] = (now, status.Downloaded, status.Uploaded)
-    jobs[i].completed = status.Completed
-    jobs[i].downloaded = min(Int64.max / 2, jobs[i].downloaded + down)
-    jobs[i].uploaded = min(Int64.max / 2, jobs[i].uploaded + up)
+    if jobs[i].completed != status.Completed || down != 0 || up != 0 {
+      var updated = jobs[i]
+      updated.completed = status.Completed
+      updated.downloaded = min(Int64.max / 2, updated.downloaded + down)
+      updated.uploaded = min(Int64.max / 2, updated.uploaded + up)
+      jobs[i] = updated
+    }
     if status.result == "ready" {
       guard metadata != nil, status.Completed == job.total else { throw ProbeError.reply }
       metrics.removeValue(forKey: job.id)

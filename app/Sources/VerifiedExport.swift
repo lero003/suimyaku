@@ -173,6 +173,12 @@ enum VerifiedExport {
     var cached: FileHandle?
     var cachedID: Int?
     var cursor: Int64 = 0
+    // Bind each output digest to exactly the bytes checked against the torrent.
+    // Unselected neighbors and padding belong only to the piece hash.
+    var sourceHash = SHA256()
+    var expected = [Int: SHA256.Digest]()
+    let emptyDigest = SHA256.hash(data: Data())
+    for file in files where file.length == 0 { expected[file.id] = emptyDigest }
     defer { try? cached?.close() }
     var index = 0
     var verified = 0
@@ -189,7 +195,9 @@ enum VerifiedExport {
           guard index < m.files.count else { throw missing }
           let f = m.files[index]
           var count = min(remaining, f.offset + f.length - pos)
+          let selectedFile = selected.contains(f.id)
           if cachedID != f.id {
+            if selectedFile { sourceHash = SHA256() }
             try OperationFailure.performing("snapshot.close") { try cached?.close() }
             cached =
               f.padding
@@ -201,6 +209,7 @@ enum VerifiedExport {
             cursor = 0
           }
           if cursor != pos - f.offset {
+            guard !selectedFile else { throw missing }
             try OperationFailure.performing("snapshot.seek") {
               try cached?.seek(toOffset: UInt64(pos - f.offset))
             }
@@ -214,10 +223,14 @@ enum VerifiedExport {
               ?? (f.padding ? Data(count: n) : Data())
             guard bytes.count == n else { throw missing }
             digest.update(data: bytes)
+            if selectedFile { sourceHash.update(data: bytes) }
             count -= Int64(n)
             cursor += Int64(n)
             pos += Int64(n)
             remaining -= Int64(n)
+          }
+          if selectedFile && cursor == f.length {
+            expected[f.id] = sourceHash.finalize()
           }
         }
         let offset = piece * 20
@@ -233,19 +246,9 @@ enum VerifiedExport {
       }
     }
 
+    guard expected.count == files.count else { throw missing }
     if legacyPublished {
-      for file in files {
-        if file.length == 0 {
-          receipt.digests[file.id] = hex(SHA256.hash(data: Data()))
-          continue
-        }
-        let handle = try OperationFailure.performing("snapshot.open-file") {
-          try FileHandle(forReadingFrom: snapshot.appendingPathComponent(String(file.id)))
-        }
-        defer { try? handle.close() }
-        receipt.digests[file.id] = try ExportReceipt.digest(
-          handle, step: "snapshot.read", check: check)
-      }
+      receipt.digests = expected.mapValues { hex($0) }
       guard let final = try FileIdentity.at(dest, name) else {
         throw OperationFailure("verify.lookup-final", ENOENT)
       }
@@ -357,26 +360,30 @@ enum VerifiedExport {
       remaining -= cloned ? CloneExport.estimate(f.length) : f.length
       fullRemaining -= f.length
       let output = writer.fileDescriptor
-      var sourceHash = SHA256()
-      let stage: ExportStage = !cloned ? .writing : .cloning
+      guard let digest = expected[f.id] else { throw missing }
+      let stage: ExportStage = cloned ? .cloning : .writing
       report(stage)
-      if let reader {
-        while let bytes = try reader.verificationChunk(upToCount: 1 << 20, step: "snapshot.read"), !bytes.isEmpty
-        {
+      try check()
+      if cloned {
+        ioUnits += Double(f.length)
+        report(stage)
+      } else if let reader {
+        var copied: Int64 = 0
+        while let bytes = try reader.verificationChunk(upToCount: 1 << 20, step: "snapshot.read"), !bytes.isEmpty {
           try check()
-          if !cloned && untilSpaceCheck < bytes.count {
+          guard Int64(bytes.count) <= f.length - copied else { throw missing }
+          if untilSpaceCheck < bytes.count {
             let free = try free()
             try requireSpace(free, bytes: Int64(bytes.count), reserved: reserved)
             untilSpaceCheck = min(16 << 20, free - reserve - reserved)
           }
-          sourceHash.update(data: bytes)
-          if !cloned {
-            untilSpaceCheck -= Int64(bytes.count)
-            try OperationFailure.performing("export.write") { try writer.write(contentsOf: bytes) }
-          }
+          untilSpaceCheck -= Int64(bytes.count)
+          try OperationFailure.performing("export.write") { try writer.write(contentsOf: bytes) }
+          copied += Int64(bytes.count)
           ioUnits += Double(bytes.count)
           report(stage)
         }
+        guard copied == f.length else { throw missing }
       }
       try check()
       report(.synchronizing)
@@ -400,7 +407,6 @@ enum VerifiedExport {
         ioUnits += Double(bytes.count)
         report(.readingBack)
       }
-      let digest = sourceHash.finalize()
       guard digest == destHash.finalize() else { throw TransferError("書き出し後のSHA-256が一致しません。") }
       var saved = stat(), current = stat()
       guard fstat(output, &saved) == 0, fstatat(parent, leaf, &current, AT_SYMLINK_NOFOLLOW) == 0,

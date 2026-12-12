@@ -44,6 +44,39 @@ extension TransferChecks {
     try require(samples.rateDomain == 0...8192, "upload peak missing")
     for i in 0..<120 { samples.append(down: Int64(i), up: 0, now: now.addingTimeInterval(Double(i))) }
     try require(samples.samples.count == 61 && samples.samples.first?.down == 59, "speed window")
+    var smooth = SpeedSeries()
+    var time = Date(timeIntervalSince1970: 86_390)
+    func add(_ down: Int64, _ elapsed: Double) {
+      time.addTimeInterval(elapsed)
+      smooth.append(down: down, up: 0, elapsed: elapsed, now: time)
+    }
+    add(600, 1)
+    try require(smooth.averageDown == nil, "predicted during warmup")
+    add(300, 2)
+    try require(smooth.averageDown == 400 && smooth.receptionEnd(remaining: 8000) == time.addingTimeInterval(20),
+      "duration-weighted estimate across midnight")
+    try require(smooth.receptionEnd(remaining: 0) == nil && smooth.receptionEnd(remaining: Int64.max) == nil,
+      "unbounded estimate")
+    for _ in 0..<7 { add(300, 4) }
+    add(900, 1)
+    try require(smooth.averageDown == 320, "trim oldest interval to 30 seconds")
+    add(0, 2)
+    try require(smooth.averageDown != nil, "lost estimate on a brief pause")
+    add(0, 4)
+    try require(smooth.averageDown == nil, "stale estimate during a stall")
+    add(1000, 1)
+    try require(smooth.averageDown == nil, "reused pre-stall rate")
+    add(1000, 2)
+    try require(smooth.averageDown == 1000, "did not recover from stall")
+    time.addTimeInterval(120)
+    add(500, 1)
+    try require(smooth.averageDown == nil && smooth.samples.count == 1, "wake retained stale rates")
+    add(500, 3)
+    time.addTimeInterval(-120)
+    add(500, 1)
+    try require(smooth.averageDown == nil && smooth.samples.count == 1, "clock rewind retained rates")
+    add(500, 12)
+    try require(smooth.samples.isEmpty, "accepted delayed sample")
     var job = TransferJob(hash: "unused", title: "title")
     job.startedAt = now
     job.total = 1024
