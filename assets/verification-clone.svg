@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="284" viewBox="0 0 920 284" role="img" aria-labelledby="title desc">
+  <title id="title">APFSクローンの作成後に原本の一部を変更した例</title>
+  <desc id="desc">受信原本のブロックAがA′に変わっても検証用クローンには元のAが残る。変更のないB、C、Dは同じ領域を参照し続ける。</desc>
+  <g font-family="Hiragino Sans, Noto Sans CJK JP, Yu Gothic, sans-serif">
+  <rect width="920" height="284" rx="18" fill="#f8fafc"/>
+  <text x="405" y="41" fill="#8b4b06" text-anchor="middle" font-size="18px" font-weight="700">変更した部分</text>
+  <text x="700" y="41" fill="#465e7a" text-anchor="middle" font-size="18px" font-weight="700">変更のない部分は領域を共有</text>
+  <path d="M326 55h158M514 55h372" stroke="#beccd9" stroke-width="1.5"/>
+  <text x="34" y="109" fill="#203248" text-anchor="start" font-size="20px" font-weight="700">受信原本</text>
+  <text x="34" y="135" fill="#955005" text-anchor="start" font-size="18px">A を A′ に書き換えた場合</text>
+  <text x="34" y="213" fill="#203248" text-anchor="start" font-size="20px" font-weight="700">検証用クローン</text>
+  <text x="34" y="239" fill="#006749" text-anchor="start" font-size="18px">元の A を読み出せる</text>
+  <path d="M277 110h36m-6-6 6 6-6 6m-30 98h36m-6-6 6 6-6 6" stroke="#738497" stroke-linejoin="round" stroke-width="2" fill="none"/>
+  <rect x="326" y="72" width="158" height="76" rx="10" fill="#fff1dc" stroke="#d58b37"/>
+  <rect x="326" y="176" width="158" height="76" rx="10" fill="#dcf7e9" stroke="#4d9e80"/>
+  <text x="405" y="120" fill="#904500" text-anchor="middle" font-size="28px" font-weight="bold">A′</text>
+  <text x="405" y="224" fill="#006749" text-anchor="middle" font-size="28px" font-weight="bold">A</text>
+  <g fill="#e7eef7" stroke="#a0b5cc">
+    <rect x="514" y="72" width="116" height="180" rx="10"/>
+    <rect x="642" y="72" width="116" height="180" rx="10"/>
+    <rect x="770" y="72" width="116" height="180" rx="10"/>
+  </g>
+  <text x="572" y="172" fill="#203248" text-anchor="middle" font-size="28px" font-weight="bold">B</text><text x="700" y="172" fill="#203248" text-anchor="middle" font-size="28px" font-weight="bold">C</text><text x="828" y="172" fill="#203248" text-anchor="middle" font-size="28px" font-weight="bold">D</text>
+  </g>
+</svg>

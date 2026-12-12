@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="516" viewBox="0 0 920 516" role="img" aria-labelledby="title desc">
+  <title id="title">受信したデータを、誰が保存するか</title>
+  <desc id="desc">左は受信と保存を同じプロセスが担う例。右の水脈では通信ワーカーは許可された受信ファイルだけを操作し、メインアプリが検証して保存を確定する。</desc>
+  <g font-family="Hiragino Sans, Noto Sans CJK JP, Yu Gothic, sans-serif">
+  <rect width="920" height="516" rx="18" fill="#f8fafc"/>
+  <path d="M365 25V491" stroke="#ced9e4"/>
+  <text x="182" y="43" text-anchor="middle" fill="#203248" font-size="23px" font-weight="700">一時保存の例</text>
+  <text x="182" y="71" text-anchor="middle" fill="#506279" font-size="16px">同じプロセスが受信と保存を担当</text>
+  <text x="642" y="43" text-anchor="middle" fill="#203248" font-size="23px" font-weight="700">水脈の Staging</text>
+  <text x="642" y="71" text-anchor="middle" fill="#506279" font-size="16px">通信と保存を別のプロセスに分ける</text>
+  <g fill="white" stroke="#bdcad7" stroke-width="1.5">
+    <rect x="68" y="93" width="228" height="42" rx="21"/>
+    <rect x="528" y="93" width="228" height="42" rx="21"/>
+  </g>
+  <text x="182" y="121" text-anchor="middle" fill="#203248" font-size="18px">インターネット</text>
+  <text x="642" y="121" text-anchor="middle" fill="#203248" font-size="18px">インターネット</text>
+  <path d="M182 136v24m-6-6 6 6 6-6M642 136v24m-6-6 6 6 6-6" fill="none" stroke="#738497" stroke-width="2" stroke-linejoin="round"/>
+  <rect x="26" y="165" width="312" height="250" rx="14" fill="#edf2f7" stroke="#8191a4" stroke-width="1.5" stroke-dasharray="6 5"/>
+  <rect x="46" y="187" width="272" height="71" rx="9" fill="#fff" stroke="#bccad9"/>
+  <text x="182" y="216" text-anchor="middle" fill="#203248" font-size="18px" font-weight="700">通信エンジン</text>
+  <text x="182" y="241" text-anchor="middle" fill="#506279" font-size="16px">保存先にも書き込める</text>
+  <path d="M182 259v39m-6-6 6 6 6-6" fill="none" stroke="#738497" stroke-width="2" stroke-linejoin="round"/>
+  <rect x="46" y="304" width="272" height="65" rx="9" fill="#fff" stroke="#bccad9"/>
+  <text x="182" y="344" text-anchor="middle" fill="#203248" font-size="18px" font-weight="700">一時保存フォルダ</text>
+  <path d="M182 370v70m-6-6 6 6 6-6" fill="none" stroke="#738497" stroke-width="2" stroke-linejoin="round"/>
+  <text x="256" y="402" text-anchor="middle" fill="#506279" font-size="16px">完了後に移動</text>
+  <rect x="46" y="446" width="272" height="48" rx="10" fill="#e4ebf3" stroke="#9aabba"/>
+  <text x="182" y="477" text-anchor="middle" fill="#203248" font-size="18px" font-weight="700">指定した保存先</text>
+  <rect x="394" y="165" width="496" height="90" rx="14" fill="#fff6e7" stroke="#c06b12" stroke-width="1.6" stroke-dasharray="6 5"/>
+  <text x="642" y="193" text-anchor="middle" fill="#904500" font-size="18px" font-weight="700">通信ワーカーの Sandbox</text>
+  <g fill="#fff" stroke="#e3ac70">
+    <rect x="414" y="205" width="144" height="36" rx="7"/>
+    <rect x="570" y="205" width="144" height="36" rx="7"/>
+    <rect x="726" y="205" width="144" height="36" rx="7"/>
+  </g>
+  <text x="486" y="229" text-anchor="middle" fill="#203248" font-size="18px">ジョブ 1</text><text x="642" y="229" text-anchor="middle" fill="#203248" font-size="18px">ジョブ 2</text><text x="798" y="229" text-anchor="middle" fill="#203248" font-size="18px">ジョブ 3</text>
+  <path d="M486 255v12h312v-12M642 255v41m-5-5 5 5 5-5" fill="none" stroke="#738497" stroke-width="2" stroke-linejoin="round"/>
+  <text x="758" y="290" text-anchor="middle" fill="#506279" font-size="16px">承認済みの FD のみ</text>
+  <rect x="394" y="301" width="496" height="114" rx="14" fill="#ebf4fb" stroke="#46749b" stroke-width="1.6" stroke-dasharray="6 5"/>
+  <text x="642" y="329" text-anchor="middle" fill="#203248" font-size="18px" font-weight="700">メインアプリの Sandbox</text>
+  <rect x="414" y="344" width="196" height="54" rx="8" fill="#fff" stroke="#8faec7"/>
+  <text x="512" y="378" text-anchor="middle" fill="#203248" font-size="18px" font-weight="700">Staging に保管</text>
+  <path d="M617 371h34m-6-6 6 6-6 6" fill="none" stroke="#738497" stroke-width="2" stroke-linejoin="round"/>
+  <rect x="658" y="344" width="212" height="54" rx="8" fill="#dcf7e9" stroke="#4d9e80"/>
+  <text x="764" y="378" text-anchor="middle" fill="#006749" font-size="18px" font-weight="700">クローンを独立検証</text>
+  <path d="M764 399v41m-6-6 6 6 6-6" fill="none" stroke="#13825c" stroke-width="2" stroke-linejoin="round"/>
+  <rect x="394" y="446" width="496" height="48" rx="10" fill="#dcf7e9" stroke="#4d9e80"/>
+  <text x="642" y="477" text-anchor="middle" fill="#006749" font-size="18px" font-weight="700">指定した保存先で読み戻し、照合後に確定</text>
+  </g>
+</svg>
