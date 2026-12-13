@@ -126,6 +126,63 @@ import SwiftUI
       tick()
 
     }
+    func searchField(_ v: NSView) -> NSTextField? {
+      if let field = v as? NSTextField, field.placeholderString?.contains("検索") == true { return field }
+      for child in v.subviews { if let match = searchField(child) { return match } }
+      return nil
+    }
+    #if SUIMYAKU_SELECTION_STRESS
+      // Do not display confirmation dialogs or mutate the queue. Capture
+      // candidates at the last guard before a confirmation would be shown.
+      func pump(_ interval: TimeInterval) {
+        let end = Date().addingTimeInterval(interval)
+        while Date() < end, let event = NSApp.nextEvent(
+          matching: .any, until: end, inMode: .default, dequeue: true
+        ) { NSApp.sendEvent(event) }
+      }
+      func search(_ text: String) {
+        guard let field = searchField(view), window.makeFirstResponder(field),
+          let editor = field.currentEditor() else { exit(51) }
+        editor.selectAll(nil)
+        if text.isEmpty { editor.deleteBackward(nil) } else { editor.insertText(text) }
+      }
+      var lost = 0, wrong = 0, unsafe = 0
+      let selected = Set([rows[1].id, rows[3].id])
+      for round in 0..<120 {
+        commands.selectedJobIDs = selected
+        pump(0.055)
+        guard table.numberOfRows == 5, commands.selectedJobIDs == selected else { exit(52) }
+        let target = [1, 3, 4][round % 3]
+        let expected = selected.intersection([rows[target].id])
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(round % 25)) {
+          queue.metrics[rows[0].id] = TransferMetrics(down: Int64(round + 1), peers: 1)
+        }
+        search("Sample \(target)")
+        pump(0.065)
+        window.makeFirstResponder(table)
+        pump(0.06)
+        guard table.numberOfRows == 1 else { exit(53) }
+        let filtered = commands.selectedJobIDs
+        if filtered != expected {
+          print("round", round, "filtered", table.selectedRowIndexes, "expected", expected.count)
+          if filtered.isEmpty { lost += 1 } else { wrong += 1 }
+        }
+        commands.removalCandidates = nil
+        commands.requestDeleteSelected()
+        pump(0.045)
+        let candidates = commands.removalCandidates ?? []
+        if candidates != filtered || !candidates.isSubset(of: expected) { unsafe += 1 }
+        search("")
+        pump(0.085)
+        guard table.numberOfRows == 5 else { exit(54) }
+        if commands.selectedJobIDs != filtered {
+          print("round", round, "cleared", table.selectedRowIndexes)
+          if commands.selectedJobIDs.isEmpty { lost += 1 } else { wrong += 1 }
+        }
+      }
+      print("Selection rounds 120, lost \(lost), unexpected \(wrong), incorrect removal targets \(unsafe)")
+      guard lost == 0, wrong == 0, unsafe == 0 else { exit(55) }
+    #else
     click(0, [])  // prime the synthetic window
     click(1, [])
     click(3, .shift)
@@ -161,11 +218,6 @@ import SwiftUI
     click(0, [])
     click(1, .shift)
     guard commands.selectedJobIDs == [rows[0].id, rows[4].id] else { exit(5) }
-    func searchField(_ v: NSView) -> NSTextField? {
-      if let field = v as? NSTextField, field.placeholderString?.contains("検索") == true { return field }
-      for child in v.subviews { if let match = searchField(child) { return match } }
-      return nil
-    }
     guard let field = searchField(view), window.makeFirstResponder(field),
       let editor = field.currentEditor() else { print("missing search field"); exit(6) }
     editor.insertText("Sample 4")
@@ -229,6 +281,7 @@ import SwiftUI
     changed.selected = [1]
     guard SeedSheet(queue: restored, job: changed).block == .changed else { exit(43) }
     print("OK: legacy partial seed sheet, disabled start and selection change")
+    #endif
   }
 
   @MainActor static func checkRatePlots() throws {

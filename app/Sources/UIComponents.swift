@@ -385,6 +385,9 @@ extension View {
 
 @Observable @MainActor
 final class AppCommandsState {
+  #if SUIMYAKU_SELECTION_STRESS
+    @ObservationIgnored var removalCandidates: Set<UUID>?
+  #endif
   var selectedJobIDs = Set<UUID>()
   var selectedJobID: UUID? {
     get { selectedJobIDs.count == 1 ? selectedJobIDs.first : nil }

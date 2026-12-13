@@ -1,0 +1,116 @@
+"""Re-download a Suimyaku release and verify it against the local release and tag."""
+import argparse
+import filecmp
+import hashlib
+import os
+from pathlib import Path
+import plistlib
+import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run(*args):
+    subprocess.run(args, check=True)
+
+
+def read(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+
+def verify_bundle(app, source, commit, team, go):
+    helper = app / "Contents/Helpers/SuimyakuWorker.app"
+    worker = helper / "Contents/Helpers/suimyaku-worker"
+    binaries = [app / "Contents/MacOS/Suimyaku", helper / "Contents/MacOS/WorkerLauncher", worker]
+    for binary in binaries:
+        require(read("lipo", "-archs", binary) == "arm64", "Unexpected architecture")
+    for target, role in [(app, "Main"), (helper, "Worker"), (worker, "Inherit")]:
+        verify_signature(target, team)
+        ent = subprocess.check_output(["codesign", "-d", "--entitlements", "-", "--xml", target],
+                                      stderr=subprocess.DEVNULL)
+        expected = (source / "app/Config" / (role + ".entitlements")).read_bytes()
+        require(plistlib.loads(ent) == plistlib.loads(expected.replace(b"TEAM_ID", team.encode())),
+                f"{role} entitlements differ")
+    for target, original in [(app, "app/Info.plist"), (helper, "app/Config/WorkerInfo.plist")]:
+        expected = plistlib.loads((source / original).read_bytes())
+        info = plistlib.loads((target / "Contents/Info.plist").read_bytes())
+        for key in ["CFBundleIdentifier", "CFBundleVersion", "CFBundleShortVersionString",
+                    "LSMinimumSystemVersion"]:
+            require(info[key] == expected[key], f"{key} differs")
+        require(info["SuimyakuGroup"] == team + ".suimyaku", "Unexpected app group")
+        print(info["CFBundleIdentifier"], info["CFBundleShortVersionString"], info["CFBundleVersion"])
+    run("xcrun", "stapler", "validate", app)
+    run("spctl", "--assess", "--type", "execute", "--verbose=2", app)
+    metadata = read(go, "version", "-m", worker)
+    for setting in ["vcs.revision=" + commit, "vcs.modified=false"]:
+        require(setting in metadata, "Worker provenance differs from tag")
+    resources = app / "Contents/Resources"
+    require("Suimyaku modifies anacrolix/torrent" in (resources / "ThirdPartyNotices.txt").read_text(),
+            "Missing engine notices")
+    expected_zip = source / "expected.zip"
+    run(sys.executable, source / "scripts/worker-go.py", go, "source", expected_zip)
+    require(filecmp.cmp(expected_zip, resources / "TorrentSource.zip", shallow=False),
+            "Bundled engine differs from tagged source")
+
+
+def verify_signature(path, team):
+    requirement = ("anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists "
+                   f'and certificate leaf[subject.OU] = "{team}"')
+    run("codesign", "--verify", "--strict", "--deep", "-R=" + requirement, path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("tag", help="Trusted local tag, for example v0.9.8")
+    args = parser.parse_args()
+    require(re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", args.tag), "Expected vX.Y.Z")
+    os.chdir(ROOT)
+    go = os.environ.get("GO", "go")
+    commit = read("git", "rev-parse", "--verify", f"refs/tags/{args.tag}^{{commit}}")
+    version = args.tag[1:]
+    name = f"Suimyaku-{version}-macOS-arm64.dmg"
+    local = ROOT / ".build/releases" / version
+    # The developer's pre-publication copy is the trust anchor. Do not mount
+    # anything unless both remote assets match the local ones byte for byte.
+    identity = subprocess.check_output(["codesign", "-dv", "--verbose=2", local / name],
+                                       stderr=subprocess.STDOUT, text=True)
+    team = re.search(r"^TeamIdentifier=([A-Z0-9]{10})$", identity, re.M)
+    require(team, "No local signing team")
+    with TemporaryDirectory(dir=ROOT / ".build") as tmp:
+        root = Path(tmp)
+        source, mount = root / "source", root / "mount"
+        source.mkdir()
+        mount.mkdir()
+        run("git", "archive", "--output", root / "tag.tar", commit, "app", "scripts", "worker")
+        run("tar", "-xf", root / "tag.tar", "-C", source)
+        run("gh", "release", "download", args.tag, "--repo", "lero003/suimyaku",
+            "--pattern", name, "--pattern", "SHA256SUMS", "--dir", root)
+        for asset in [name, "SHA256SUMS"]:
+            require(filecmp.cmp(local / asset, root / asset, shallow=False), f"{asset} differs")
+        dmg = root / name
+        digest = hashlib.sha256(dmg.read_bytes()).hexdigest()
+        require((root / "SHA256SUMS").read_text().split() == [digest, name], "SHA-256 differs")
+        run("hdiutil", "verify", dmg)
+        verify_signature(dmg, team[1])
+        run("xcrun", "stapler", "validate", dmg)
+        run("spctl", "--assess", "--type", "open", "--context", "context:primary-signature",
+            "--verbose=2", dmg)
+        run("hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount, dmg)
+        try:
+            require(os.readlink(mount / "Applications") == "/Applications", "Unexpected install link")
+            verify_bundle(mount / "Suimyaku.app", source, commit, team[1], go)
+        finally:
+            run("hdiutil", "detach", mount)
+        print("Verified", args.tag, commit, digest)
+
+
+if __name__ == "__main__":
+    main()

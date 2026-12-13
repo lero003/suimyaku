@@ -1179,8 +1179,12 @@ struct TransfersView: View {
   private func requestRemoval(_ ids: Set<UUID>) {
     // Refuse stale commands even before SwiftUI delivers the selection change.
     guard ids.isSubset(of: filteredJobs.map(\.id)), queue.canRemove(ids) else { return }
-    if ids.count > 1 { batchRemoval = ids }
-    else { deletionTarget = queue.job(ids.first) }
+    #if SUIMYAKU_SELECTION_STRESS
+      commands.removalCandidates = ids
+    #else
+      if ids.count > 1 { batchRemoval = ids }
+      else { deletionTarget = queue.job(ids.first) }
+    #endif
   }
 
   private func remove(_ id: UUID, staging: Bool) {

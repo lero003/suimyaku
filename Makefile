@@ -172,6 +172,14 @@ fd-checks:
 	codesign --verify --deep --strict "$(FD_APP)"
 	"$(FD_APP)/Contents/MacOS/TransferChecks" --fd-probe
 
+.PHONY: selection-stress
+selection-stress:
+	mkdir -p .build/ui-tests
+	xcrun swiftc -O -D SUIMYAKU_SELECTION_STRESS -swift-version 6 -import-objc-header "$(SWIFT_HEADER)" -target $$(uname -m)-apple-macos26.0 -parse-as-library $(filter-out app/Sources/SuimyakuApp.swift,$(SWIFT)) tests/ui/Selection.swift -o .build/ui-tests/selection-stress
+	@log=.build/ui-tests/selection-stress.log; result=0; \
+	.build/ui-tests/selection-stress > "$$log" 2>&1 || result=$$?; \
+	cat "$$log"; echo "NSTableView warning lines: $$(grep -ic 'NSTableView' "$$log" || true)"; exit $$result
+
 .PHONY: selection-checks
 selection-checks:
 	mkdir -p .build/ui-tests
