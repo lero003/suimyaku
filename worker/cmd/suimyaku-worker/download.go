@@ -45,6 +45,7 @@ type jobStatus struct {
 	JobID                           string       `json:"jobID"`
 	Result                          string       `json:"result"`
 	Completed, Uploaded, Downloaded int64
+	SampleNS                        int64 `json:"SampleNS,omitempty"`
 	Peers                           int
 	PeerAddresses                   []string
 	TrackerHost                     string
@@ -301,6 +302,9 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	if !metadataOnly && !input.seed && !checkOnly && plan.ConnectionLoad != "low" {
 		idle.enable(cfg)
 	}
+	// Timestamp the counter snapshot before collecting peer details,
+	// file progress or running recovery. The origin resets on rotation.
+	origin := time.Now()
 	includePeers := false
 	waitStatus := func() error {
 		for {
@@ -454,6 +458,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	}
 	var diag *diagnostics
 	updatePeers := func(stats torrent.TorrentStats) {
+		status.SampleNS = time.Since(origin).Nanoseconds()
 		status.Peers = stats.ActivePeers
 		status.PeerAddresses = nil
 		status.Performance = nil

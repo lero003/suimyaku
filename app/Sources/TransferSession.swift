@@ -39,11 +39,13 @@ struct WorkerStatus: Decodable, Sendable {
   let TrackerHost, TrackerState: String?
   let torrentBytes: Int?
   var Performance: WorkerPerformance?
+  var SampleNS: Int64?
+  var exchange: ClosedRange<SuspendingClock.Instant>?
   var resolved: Data?
 
   enum CodingKeys: String, CodingKey {
     case version, jobID, result, Completed, Uploaded, Downloaded, Peers
-    case PeerAddresses, TrackerHost, TrackerState, torrentBytes, Performance
+    case PeerAddresses, TrackerHost, TrackerState, torrentBytes, Performance, SampleNS
   }
 
   func expectedBytes(job: String, magnet: Bool) throws -> Int {
@@ -144,12 +146,14 @@ enum TransferSession {
           torrentBytes: initial ? (input?.count ?? 0) : 0,
           limits: limits == lastLimits ? nil : limits, includePeers: details ? true : nil)
         if let limits { lastLimits = limits }
+        let requested = SuspendingClock.now
         let (status, body) = try await socket.exchange(
           command, sending: initial ? [encoded, input ?? Data()] : []
         ) { (response: WorkerStatus) in
           try response.expectedBytes(job: key, magnet: magnet)
         }
         var reply = status
+        reply.exchange = requested...SuspendingClock.now
         if !body.isEmpty { reply.resolved = body }
         if magnet {
           try checkMetadataWait(started.duration(to: .now), status: reply.result)

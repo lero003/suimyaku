@@ -11,9 +11,15 @@ import (
 // Called under the client lock for single-torrent request scans. A seed
 // can join or leave without updating every stored order key. Count live
 // advertisements (even from choked peers), and keep all dirty pieces charged.
-func (r requestStrategyInputSingleTorrent) SuimyakuUnavailable(i int) bool {
+func (r requestStrategyInputSingleTorrent) SuimyakuUnavailable(i int) (int64, bool) {
 	p := r.t.piece(i)
-	return len(r.t.webSeeds) == 0 && p.availability() == 0 && !p.hasDirtyChunks()
+	if len(r.t.webSeeds) != 0 || p.availability() != 0 {
+		return 0, false
+	}
+	// No peer can supply the holes. Charge the retained blocks, without
+	// reserving the rest of this piece in the candidate scan. Admission
+	// still counts all dirty and in-flight blocks across the torrent.
+	return int64(p.numDirtyChunks()) * int64(r.t.chunkSize), true
 }
 
 // Start replenishing a busy connection before the last blocks arrive.
@@ -86,6 +92,20 @@ func (sources SuimyakuSources) HasNew(previous SuimyakuSources) bool {
 	return false
 }
 
+// Probe permissions during a long backoff without cloning or unioning
+// bitfields. Only the worker retains this small set of weak references.
+func (t *Torrent) SuimyakuReadySources() SuimyakuSources {
+	t.rLockDomain()
+	defer t.rUnlockDomain()
+	sources := make(SuimyakuSources)
+	for c := range t.conns {
+		if c.wireState != nil && !c.wireState.PeerChoking() && c.peerHasWantedPieces() {
+			sources[weak.Make(c)] = struct{}{}
+		}
+	}
+	return sources
+}
+
 // Only used on stalled scans. Prefer peers currently permitting requests.
 // If all are choking, retain advertised pieces to allow expressing interest.
 func (t *Torrent) SuimyakuAvailable() (*roaring.Bitmap, SuimyakuSources) {
@@ -128,8 +148,13 @@ func (c *PeerConn) suimyakuIdle() bool {
 // Never wait for the worker or issue requests on the verifier's stack.
 func (t *Torrent) suimyakuNotifyIdle() {
 	ch := t.cl.config.SuimyakuIdle
-	if ch == nil || len(ch) != 0 || len(t.conns) < 2 || t.connStats.BytesReadUsefulData.Int64() == 0 ||
+	if ch == nil || len(ch) != 0 || len(t.conns) == 0 || t.connStats.BytesReadUsefulData.Int64() == 0 ||
 		t.dataDownloadDisallowed.Bool() || limiting(t.cl.config.DownloadRateLimiter) != nil {
+		return
+	}
+	// A lone sender normally refills its own queue. It can get stuck
+	// when the last piece-sized slot was occupied until verification.
+	if len(t.conns) == 1 && t.suimyakuFreeBlocks() > int64(t.chunksPerRegularPiece()) {
 		return
 	}
 	for c := range t.conns {
@@ -148,7 +173,7 @@ func (t *Torrent) suimyakuNotifyIdle() {
 func (t *Torrent) SuimyakuRefreshIdle() {
 	t.lockDomain()
 	defer t.unlockDomain()
-	if t.closed.IsSet() || len(t.conns) < 2 || t.dataDownloadDisallowed.Bool() || t.suimyakuFreeBlocks() <= 0 ||
+	if t.closed.IsSet() || len(t.conns) == 0 || t.dataDownloadDisallowed.Bool() || t.suimyakuFreeBlocks() <= 0 ||
 		limiting(t.cl.config.DownloadRateLimiter) != nil {
 		return
 	}

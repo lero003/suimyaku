@@ -12,6 +12,17 @@ import window
 
 
 class SplitTests(unittest.TestCase):
+    def test_per_worker_timings(self):
+        keys = [(7, 10), (8, 20)]
+        report = "POLL 8 5 2.5 9.9\nPOLL 7 4 1.5 4.4"
+        self.assertEqual(run.poll_timings(report, keys), {7: (4, 1.5, 4.4), 8: (5, 2.5, 9.9)})
+        self.assertEqual(run.poll_timings("", keys), {})  # Older trial build.
+        for ambiguous in (keys[:1], [(7, 10), (7, 20)], [(7, 10), (9, 20)]):
+            with self.assertRaises(SystemExit):
+                run.poll_timings(report, ambiguous)
+        with self.assertRaises(SystemExit):
+            run.poll_timings(report + "\n" + report, keys)
+
     def setUp(self):
         self.source = SimpleNamespace(
             server_address=run.LOCAL, infohash=bytes(20), rate=0, sent=0,

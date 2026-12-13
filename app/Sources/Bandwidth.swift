@@ -150,16 +150,44 @@ enum ConnectionLoad: String, CaseIterable, Codable, Sendable {
   private var requested = false
   private var sleeper: Task<Void, Error>?
   private(set) var relaxed = false
+  private var finishChecks = 2
+  private var finishEstimate: Duration?
+  private var remainder: Duration?
 
   // Only the controller sleeps longer. Peer discovery and network I/O
   // continue independently. A control request always interrupts the wait.
   func updateIdleWait(hidden: Bool, metrics: TransferMetrics, progressed: Bool,
-    limits: WorkerLimits?, scheduled: Bool, networkJobs: Int) {
+    limits: WorkerLimits?, scheduled: Bool, networkJobs: Int, remaining: Int64? = nil) {
     // A lone upload cap has no other job waiting for its budget.
     // Joining a shared pool wakes existing workers via refreshSharedLimits().
     let stable = !scheduled && limits?.down == 0 && (limits?.up == 0 || networkJobs == 1)
     relaxed = hidden && stable && !progressed && metrics.peers == 0
       && (metrics.waitingSeconds ?? 0) >= 30 && metrics.trackerState != "retrying"
+    finishEstimate = nil
+    if finishChecks > 0, let remaining, remaining >= 0, metrics.down > 0, progressed {
+      let seconds = Double(remaining) / Double(metrics.down)
+      if seconds <= 0.5 {
+        finishEstimate = .seconds(max(0.25, seconds + 0.05))
+      }
+    }
+  }
+
+  // Split a normal interval near completion. If the estimate was optimistic,
+  // keep the second check near its original time. Only "ready" permits export.
+  func nextInterval() -> Duration {
+    let normal = Duration.milliseconds(800)
+    if let remainder {
+      self.remainder = nil
+      return remainder
+    }
+    if relaxed { return .milliseconds(2400) }
+    if let finishEstimate, finishChecks > 0 {
+      finishChecks -= 1
+      remainder = normal - finishEstimate
+      self.finishEstimate = nil
+      return finishEstimate
+    }
+    return normal
   }
 
   func resumePolling() {
@@ -172,6 +200,7 @@ enum ConnectionLoad: String, CaseIterable, Codable, Sendable {
 
   func request() {
     relaxed = false
+    remainder = nil
     if let sleeper { sleeper.cancel() }
     else { requested = true }
   }
@@ -182,7 +211,7 @@ enum ConnectionLoad: String, CaseIterable, Codable, Sendable {
       requested = false
       return
     }
-    let interval: Duration = relaxed ? .milliseconds(2400) : .milliseconds(800)
+    let interval = nextInterval()
     let delay = Task { try await Task.sleep(for: interval) }
     sleeper = delay
     defer { sleeper = nil }
@@ -201,7 +230,23 @@ enum ConnectionLoad: String, CaseIterable, Codable, Sendable {
 // but keep a separate baseline across closely spaced control replies.
 struct TransferTicks {
   private var previousDown: Int64 = 0, previousUp: Int64 = 0
-  private var start: SuspendingClock.Instant?
+  private struct Snapshot {
+    let exchange: ClosedRange<SuspendingClock.Instant>
+    let workerNS: Int64?
+
+    func duration(to next: Self) -> Duration {
+      // Each counter read must fall within its own local IPC round trip.
+      // Compare only deltas: the clocks have independent origins.
+      let fallback = exchange.upperBound.duration(to: next.exchange.upperBound)
+      guard let first = workerNS, first >= 0, let last = next.workerNS, last > first else { return fallback }
+      let interval = Duration.nanoseconds(last - first)
+      let shortest = exchange.upperBound.duration(to: next.exchange.lowerBound)
+      let longest = exchange.lowerBound.duration(to: next.exchange.upperBound)
+      return interval >= shortest && interval <= longest ? interval : fallback
+    }
+  }
+
+  private var start: Snapshot?
   private var pendingDown: Int64 = 0, pendingUp: Int64 = 0
   private var previousLimits: WorkerLimits?
   private var sampleLimits: WorkerLimits?
@@ -217,12 +262,14 @@ struct TransferTicks {
     }
   }
 
-  mutating func record(at now: SuspendingClock.Instant, down: Int64, up: Int64, limits: WorkerLimits? = nil)
+  mutating func record(at now: SuspendingClock.Instant, down: Int64, up: Int64, limits: WorkerLimits? = nil,
+    exchange: ClosedRange<SuspendingClock.Instant>? = nil, workerNS: Int64? = nil)
     -> (down: Int64, up: Int64, sample: Sample?) {
+    let snapshot = Snapshot(exchange: exchange ?? now...now, workerNS: workerNS)
     let received = max(0, down - previousDown), sent = max(0, up - previousUp)
     defer { previousDown = down; previousUp = up; previousLimits = limits }
     guard let start else {
-      self.start = now
+      self.start = snapshot
       sampleLimits = limits
       return (received, sent, nil)
     }
@@ -232,7 +279,7 @@ struct TransferTicks {
     }
     pendingDown = CapacityForecast.add(pendingDown, received)
     pendingUp = CapacityForecast.add(pendingUp, sent)
-    let interval = start.duration(to: now)
+    let interval = start.duration(to: snapshot)
     guard interval >= .milliseconds(250) else { return (received, sent, nil) }
     let elapsed = interval.components
     let sample = Sample(seconds: Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18,
@@ -240,7 +287,7 @@ struct TransferTicks {
       downLimit: sampleLimits.flatMap { $0.down > 0 ? $0.down : nil },
       upLimit: sampleLimits.flatMap { $0.up > 0 ? $0.up : nil })
     sampleLimits = limits
-    self.start = now
+    self.start = snapshot
     pendingDown = 0
     pendingUp = 0
     return (received, sent, sample)

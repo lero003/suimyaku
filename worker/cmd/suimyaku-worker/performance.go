@@ -191,7 +191,11 @@ func (r *idleRefresh) enable(cfg *torrent.ClientConfig) {
 
 func (r *idleRefresh) schedule() {
 	r.wake = nil
-	r.due = time.After(50 * time.Millisecond)
+	// Batch a short burst even after a quiet period. During sustained
+	// verification, keep scans at least 50 ms apart. Further completions
+	// cannot move a pending deadline.
+	const batch, spacing = 5 * time.Millisecond, 50 * time.Millisecond
+	r.due = time.After(max(batch, spacing-time.Since(r.last)))
 }
 
 // Clear just the current batch. A signal arriving after the drain is
@@ -235,7 +239,7 @@ type pieceSpan struct{ begin, end int }
 
 type requestRecovery struct {
 	lastBytes             int64
-	next                  time.Time
+	next, probe           time.Time
 	span, piece, attempts int
 	boosted               []int
 	earlyMax              int
@@ -245,6 +249,7 @@ type requestRecovery struct {
 }
 
 type pieceRequests interface {
+	SuimyakuReadySources() torrent.SuimyakuSources
 	PieceState(int) torrent.PieceState
 	CancelPieces(int, int)
 	DownloadPieces(int, int)
@@ -312,9 +317,10 @@ func (r *requestRecovery) poll(now time.Time, bytes int64, limit, first int, spa
 		*r = requestRecovery{}
 		return 0
 	}
-	const stall, page = 6 * time.Second, 750 * time.Millisecond
+	const stall, page, probeEvery = 6 * time.Second, 750 * time.Millisecond, 3 * time.Second
 	if r.next.IsZero() || bytes != r.lastBytes {
 		r.lastBytes, r.attempts, r.next = bytes, 0, now.Add(stall)
+		r.probe = time.Time{}
 		r.exhausted, r.sources = nil, nil
 		r.early = bytes == 0 && r.earlyMax > 0
 		if r.early {
@@ -330,8 +336,19 @@ func (r *requestRecovery) poll(now time.Time, bytes int64, limit, first int, spa
 		return 0
 	}
 	if now.Before(r.next) {
-		return 0
+		// During the 30 s backoff only a new sender may trigger a full
+		// scan. Don't push the original deadline out on a quiet probe.
+		if r.probe.IsZero() || now.Before(r.probe) {
+			return 0
+		}
+		r.probe = now.Add(probeEvery)
+		ready := t.SuimyakuReadySources()
+		if !ready.HasNew(r.sources) {
+			r.sources = ready
+			return 0
+		}
 	}
+	r.probe = time.Time{}
 	r.restore(t)
 	if len(spans) == 0 {
 		return 0
@@ -346,6 +363,7 @@ func (r *requestRecovery) poll(now time.Time, bytes int64, limit, first int, spa
 		if same && !sources.HasNew(r.sources) {
 			r.sources = sources
 			r.next = now.Add(30 * time.Second)
+			r.probe = now.Add(probeEvery)
 			return 0
 		}
 		r.attempts, r.exhausted, r.sources = 0, nil, nil

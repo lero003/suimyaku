@@ -187,7 +187,20 @@ func TestUnavailableWindow(t *testing.T) {
 }
 
 func TestPartialWindow(t *testing.T) {
-	tr, held, peak := windowReceiver(t, 128)
+	checkPartialWindow(t, false)
+}
+
+func TestSinglePeerWindowWake(t *testing.T) {
+	checkPartialWindow(t, true)
+}
+
+func checkPartialWindow(t *testing.T, notify bool) {
+	cfg := fixtureConfig(t.TempDir(), false)
+	var idle idleRefresh
+	if notify {
+		idle.enable(cfg)
+	}
+	tr, held, peak := configuredReceiver(t, cfg, 128, "standard", 0)
 	tr.DownloadPieces(0, 64)
 	// Use separate peers so their adaptive pipeline can't fill with
 	// withheld requests before all 64 pieces are partially downloaded.
@@ -231,7 +244,9 @@ func TestPartialWindow(t *testing.T) {
 		recovery.poll(time.Unix(int64(sec), 0), received, 0, 0, []pieceSpan{{0, 128}}, recoverySource{Torrent: tr}, tr.SuimyakuAvailable)
 	}
 	at(0)
-	at(6)
+	if !notify {
+		at(6)
+	}
 	back.SetReadDeadline(time.Now().Add(4 * time.Second))
 	var pending, withheld []pp.Message
 	for len(pending) < 64 {
@@ -275,6 +290,7 @@ func TestPartialWindow(t *testing.T) {
 	t.Logf("peak useful + outstanding %d bytes", peak.Load())
 	// Leave the accounting trial here: after a piece verifies, held
 	// still counts its bytes. Now prove the last slot can be reused.
+	released := time.Now()
 	for _, m := range withheld {
 		if _, err := back.Write((pp.Message{Type: pp.Piece, Index: m.Index, Begin: m.Begin, Piece: zeros}).MustMarshalBinary()); err != nil {
 			t.Fatal(err)
@@ -285,16 +301,32 @@ func TestPartialWindow(t *testing.T) {
 	if h == nil || h.GetCardinality() != 63 || h.Contains(uint32(pending[0].Index)) {
 		t.Fatal("completed piece counted again on resume")
 	}
-	received = 64 << 20
-	at(61)
-	at(67)
-	back.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if notify {
+		if tr.Stats().ActivePeers != 1 {
+			t.Fatal("expected only the tail peer")
+		}
+		select {
+		case <-idle.wake:
+			idle.schedule()
+		case <-time.After(time.Second):
+			t.Fatal("verification did not wake the single remaining peer")
+		}
+		<-idle.due
+		idle.run(tr)
+		back.SetReadDeadline(released.Add(300 * time.Millisecond))
+	} else {
+		received = 64 << 20
+		at(61)
+		at(67)
+		back.SetReadDeadline(time.Now().Add(3 * time.Second))
+	}
 	for {
 		var m pp.Message
 		if err := decoder.Decode(&m); err != nil {
 			t.Fatal("no new request after verification", err)
 		}
 		if m.Type == pp.Request {
+			t.Logf("last blocks sent to next request: %v", time.Since(released))
 			if m.Index < 64 || m.Index == pending[0].Index {
 				t.Fatal(m)
 			}
@@ -325,7 +357,7 @@ func TestLatePeerAfterChoke(t *testing.T) {
 		h, _ := tr.SuimyakuAvailable()
 		return h != nil && h.GetCardinality() == 64 && h.Contains(64) && !h.Contains(0)
 	})
-	if at(53) != 0 || at(54) != 64 || r.attempts != 1 {
+	if at(26) != 0 || at(27) != 64 || r.attempts != 1 {
 		t.Fatal("failed to refresh after availability change")
 	}
 	c.SetReadDeadline(time.Now().Add(3 * time.Second))
@@ -388,7 +420,7 @@ func checkLateSource(t *testing.T, replacement bool) {
 		t.Fatal(err)
 	}
 	waitPermission(true)
-	if at(48) != 0 || at(49) != 64 || r.attempts != 1 {
+	if at(21) != 0 || at(22) != 64 || r.attempts != 1 {
 		t.Fatal("missed new source or skipped backoff")
 	}
 	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
@@ -439,14 +471,14 @@ func TestRecoverySourceLoss(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitSources(1)
-	if at(54) != 0 || r.attempts != 3 {
+	if at(27) != 0 || at(53) != 0 || at(54) != 0 || r.attempts != 3 {
 		t.Fatal("retried without a new selected source")
 	}
 	if _, err := second.Write((pp.Message{Type: pp.Unchoke}).MustMarshalBinary()); err != nil {
 		t.Fatal(err)
 	}
 	waitSources(2)
-	if at(83) != 0 || at(84) != 64 || r.attempts != 1 {
+	if at(56) != 0 || at(57) != 64 || r.attempts != 1 {
 		t.Fatal("missed returning source")
 	}
 }

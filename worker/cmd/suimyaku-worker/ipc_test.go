@@ -112,6 +112,30 @@ func TestLiveBandwidth(t *testing.T) {
 	}
 }
 
+func TestIdleRefreshSpacing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var r idleRefresh
+		cfg := &torrent.ClientConfig{}
+		r.enable(cfg)
+		for _, tc := range []struct{ quiet, wait time.Duration }{
+			{0, 5}, {0, 50}, {17, 33}, {49, 5}, {50, 5}, {800, 5},
+		} {
+			time.Sleep(tc.quiet * time.Millisecond)
+			start := time.Now()
+			cfg.SuimyakuIdle <- struct{}{}
+			<-r.wake
+			r.schedule()
+			cfg.SuimyakuIdle <- struct{}{}
+			<-r.due
+			if elapsed := time.Since(start); elapsed != tc.wait*time.Millisecond {
+				t.Fatalf("after %d ms quiet waited %v", tc.quiet, elapsed)
+			}
+			r.reset()
+			r.last = time.Now()
+		}
+	})
+}
+
 func TestIdleRefreshReset(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var r idleRefresh
@@ -119,16 +143,18 @@ func TestIdleRefreshReset(t *testing.T) {
 		r.enable(cfg)
 		cfg.SuimyakuIdle <- struct{}{}
 		<-r.wake
+		r.last = time.Now()
 		r.schedule()
 		time.Sleep(40 * time.Millisecond)
 		cfg.SuimyakuIdle <- struct{}{}
 		r.reset() // A download limit took effect with a second completion pending.
-		if r.due != nil || r.wake == nil || len(r.signal) != 0 || !r.last.IsZero() {
+		if r.due != nil || r.wake == nil || len(r.signal) != 0 || time.Since(r.last) != 40*time.Millisecond {
 			t.Fatal("cancelled batch left work pending or delayed the fallback")
 		}
 		cfg.SuimyakuIdle <- struct{}{}
 		<-r.wake
 		start := time.Now()
+		r.last = start // A polling scan just ran.
 		r.schedule()
 		<-r.due
 		if time.Since(start) != 50*time.Millisecond {
@@ -204,8 +230,14 @@ func TestPerWorkerConnectionLoad(t *testing.T) {
 }
 
 type recoveryPieces struct {
+	probes                                  int
 	seen, cancelled, wanted, high, restored []int
 	state                                   func(int) torrent.PieceState
+}
+
+func (p *recoveryPieces) SuimyakuReadySources() torrent.SuimyakuSources {
+	p.probes++
+	return fixedSource()
 }
 
 func (p *recoveryPieces) PieceState(i int) torrent.PieceState {
@@ -252,6 +284,30 @@ func TestRequestRecoveryDebounce(t *testing.T) {
 	}
 	if at(81, 2, true) || at(87, 2, false) || at(88, 2, true) || !at(94, 2, true) {
 		t.Fatal("unexpected recovery during progress or hash work")
+	}
+}
+
+func TestQuietBackoffProbes(t *testing.T) {
+	var r requestRecovery
+	p := &recoveryPieces{}
+	var scans int
+	at := func(sec int, bytes int64) int {
+		return r.poll(time.Unix(int64(sec), 0), bytes, 0, 0, []pieceSpan{{0, 128}}, p,
+			func() (*roaring.Bitmap, torrent.SuimyakuSources) {
+				scans++
+				return allAdvertised()
+			})
+	}
+	if at(0, 0) != 0 || at(6, 0) != 8 || at(12, 0) != 8 || at(18, 0) != 8 || at(24, 0) != 0 {
+		t.Fatal("expected three retries followed by backoff")
+	}
+	for sec := 25; sec < 54; sec++ {
+		if at(sec, 0) != 0 || p.probes != (sec-24)/3 || scans != 4 {
+			t.Fatal("quiet probe restarted or rescanned", sec, p.probes, scans)
+		}
+	}
+	if at(54, 0) != 0 || scans != 5 || at(55, 1) != 0 || at(59, 1) != 0 || p.probes != 9 {
+		t.Fatal("probe moved deadline or persisted during progress")
 	}
 }
 

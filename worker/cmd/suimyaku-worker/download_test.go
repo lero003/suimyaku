@@ -235,12 +235,17 @@ func checkSwarm(t *testing.T, hybrid, proxied, public bool) {
 			reader := bufio.NewReaderSize(controller, maxFrame)
 			rotated := false
 			delayedFinalPoll := false
+			var lastSample int64
 			for {
 				var s jobStatus
 				line, err := reader.ReadSlice('\n')
 				if err != nil || json.Unmarshal(line, &s) != nil {
 					t.Fatal("worker status", err)
 				}
+				if s.SampleNS <= lastSample {
+					t.Fatal("missing or out-of-order counter timestamp")
+				}
+				lastSample = s.SampleNS
 				if delayedFinalPoll {
 					if s.Performance == nil || s.Performance.Down != 512*1024 || s.Performance.Up != 128*1024 {
 						t.Fatal("missing applied rates on requested status")
@@ -255,6 +260,7 @@ func checkSwarm(t *testing.T, hybrid, proxied, public bool) {
 				switch s.Result {
 				case "retryTracker":
 					rotated = true
+					lastSample = 0
 				case "ready":
 					data, err := os.ReadFile(filepath.Join(job, "payload", keyedPath(requestedPath)))
 					if hybrid && !delayedFinalPoll {

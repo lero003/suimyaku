@@ -28,3 +28,8 @@ func trialAvailable(t *torrent.Torrent) func() (*roaring.Bitmap, trialSources) {
 		return peers[0].PeerPieces(), trialSources{peers[0]: {}}
 	}
 }
+
+func (s recoverySource) SuimyakuReadySources() trialSources {
+	_, sources := trialAvailable(s.Torrent)()
+	return sources
+}

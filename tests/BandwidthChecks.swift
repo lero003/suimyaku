@@ -2,6 +2,23 @@ import Foundation
 
 extension TransferChecks {
   @MainActor static func checkPollCancellation() async throws {
+    let finishing = WorkerPoll()
+    func next(remaining: Int64?, speed: Int64 = 1000, progressed: Bool = true) -> Duration {
+      finishing.updateIdleWait(hidden: true, metrics: TransferMetrics(down: speed, peers: 1),
+        progressed: progressed, limits: nil, scheduled: false, networkJobs: 1, remaining: remaining)
+      return finishing.nextInterval()
+    }
+    let normal = Duration.milliseconds(800)
+    try require(next(remaining: 501) == normal && next(remaining: nil) == normal
+      && next(remaining: 0, speed: 0) == normal && next(remaining: 10, progressed: false) == normal,
+      "early poll without a recent near-complete download")
+    let first = next(remaining: 0)
+    try require(first == .milliseconds(250) && first + next(remaining: 0) == normal,
+      "a missed estimate postponed the normal poll")
+    let second = next(remaining: 400)
+    try require(second > .milliseconds(449) && second < .milliseconds(451)
+      && second + next(remaining: nil) == normal && next(remaining: 0) == normal,
+      "unbounded early polling or wrong finish estimate")
     let poll = WorkerPoll()
     for seconds in [29, 30] {
       for peers in [0, 1] {
@@ -62,6 +79,7 @@ extension TransferChecks {
   }
 
   static func checkAdaptiveBandwidth() throws {
+    try checkCounterTiming()
     let start = SuspendingClock.now
     var ticks = TransferTicks()
     let initial = ticks.record(at: start, down: 100, up: 40)
@@ -160,5 +178,43 @@ extension TransferChecks {
     try require(reserve(seed, 0, 256) != nil && reserve(a, 1024, 768)?.down == 1024,
       "seed used a download allocation")
     print("OK: adaptive bandwidth, recovery, caps and in-flight worker changes")
+  }
+
+  private static func checkCounterTiming() throws {
+    let start = SuspendingClock.now
+    var ticks = TransferTicks()
+    var legacy = TransferTicks()
+    // 10 MB/s throughout a slow status reply, then a real burst to 25 MB/s.
+    for (read, reply, mb, oldRate, rate) in [
+      (0, 0, 0, 0, 0), (800, 1200, 8, 6_666_666, 10_000_000),
+      (2000, 2000, 20, 15_000_000, 10_000_000), (2800, 2800, 40, 25_000_000, 25_000_000)
+    ] {
+      let now = start + .milliseconds(reply)
+      let bytes = Int64(mb) * 1_000_000
+      let old = legacy.record(at: now, down: bytes, up: 0)
+      let current = ticks.record(at: now + .milliseconds(75), down: bytes, up: bytes / 2,
+        exchange: (start + .milliseconds(read))...now, workerNS: 7 + Int64(read) * 1_000_000)
+      try require(old.down == current.down && (old.sample.map { $0.rate($0.down) } ?? 0) == Int64(oldRate)
+        && (current.sample.map { $0.rate($0.down) } ?? 0) == Int64(rate)
+        && (current.sample.map { $0.rate($0.up) } ?? 0) == Int64(rate / 2), "counter timing or burst lost")
+    }
+
+    for invalid: Int64? in [nil, .min, 0, 10, 400_000_000, .max] {
+      var fallback = TransferTicks()
+      _ = fallback.record(at: start, down: 0, up: 0, exchange: start...start, workerNS: 10)
+      let end = start + .seconds(1)
+      let result = fallback.record(at: end + .seconds(2), down: 100, up: 0,
+        exchange: (end - .milliseconds(5))...end, workerNS: invalid)
+      try require(result.sample?.seconds == 1 && result.down == 100, "invalid worker time escaped IPC bounds")
+    }
+    var combined = TransferTicks()
+    _ = combined.record(at: start, down: 0, up: 0, workerNS: 0)
+    let end = start + .milliseconds(300)
+    let early = combined.record(at: end, down: 20, up: 0,
+      exchange: (start + .milliseconds(200))...end, workerNS: 200_000_000)
+    let next = end + .milliseconds(100)
+    let merged = combined.record(at: next, down: 40, up: 0, workerNS: 400_000_000)
+    try require(early.sample == nil && merged.sample?.down == 40 && merged.sample?.seconds == 0.4,
+      "short worker samples were not combined")
   }
 }

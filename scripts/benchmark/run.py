@@ -150,6 +150,20 @@ def check_split(peers):
     return covered, sum(p.sent for p in peers) - covered
 
 
+def poll_timings(output, keys):
+    """Join the private trial pipe to process samples, rejecting ambiguous PID reuse."""
+    results = {}
+    for line in output.splitlines():
+        if line.startswith("POLL "):
+            _, pid, count, median, peak = line.split()
+            if int(pid) in results:
+                raise SystemExit("Repeated worker timing")
+            results[int(pid)] = (int(count), float(median), float(peak))
+    if results and (len(results) != len(keys) or set(results) != {pid for pid, _ in keys}):
+        raise SystemExit("Incomplete worker timings")
+    return results
+
+
 def sample(app, fixtures, peers, hidden, options):
     steady = "--steady" in options
     fast = steady or "--uncapped" in options or "--sharing" in options
@@ -157,6 +171,7 @@ def sample(app, fixtures, peers, hidden, options):
     paths, lib, factor = tools["setup"](app)
     snapshots = []
     fd_samples = []
+    worker_fds = {}
     memory = []
     payload = []
     next_tail_sample = 5
@@ -189,6 +204,8 @@ def sample(app, fixtures, peers, hidden, options):
                     counts = tools["descriptors"](pid for group in groups.values() for pid, _ in group)
                     if len(counts) == len(groups["worker"]) + 1 and groups["worker"]:
                         fd_samples.append((sum(counts.values()), len(groups["worker"])))
+                        for key in groups["worker"]:
+                            worker_fds[key] = max(worker_fds.get(key, 0), counts[key[0]])
                 if fast:
                     for key, v in groups["worker"].items():
                         snapshots.append((t, key, v.footprint / MIB, (v.user + v.system) * factor, v.interrupt_wakeups))
@@ -261,11 +278,16 @@ def sample(app, fixtures, peers, hidden, options):
         keys = sorted(set(row[1] for row in snapshots))
         if len(keys) != jobs:
             raise SystemExit("Missing worker samples")
+        timings = poll_timings(output, keys)
         for i, key in enumerate(keys):
             rows = [row for row in snapshots if row[1] == key]
             print("worker", i, "sampled peak MiB", round(max(r[2] for r in rows), 2),
-                  "sampled CPU s", round(rows[-1][3] - rows[0][3], 3),
-                  "interrupt wakeups", rows[-1][4] - rows[0][4])
+                  "sampled CPU s", round(rows[-1][3] - rows[0][3], 3) if len(rows) > 1 else "unmeasured",
+                  "interrupt wakeups", rows[-1][4] - rows[0][4] if len(rows) > 1 else "unmeasured")
+            if timings:
+                count, median, peak = timings[key[0]]
+                print("worker", i, "status polls", count, "median ms", round(median, 3),
+                      "max ms", round(peak, 3), "sampled max FDs", worker_fds.get(key, "unmeasured"))
         return
     print("phase s MiB main_cpu_pct worker_cpu_pct peak_MiB max_FDs pkg_idle_wakeups/s interrupt_wakeups/s cpu_s/100MiB"
           " main_median_MiB main_peak_MiB worker_median_MiB worker_peak_MiB total_median_MiB")

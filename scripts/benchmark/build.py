@@ -8,7 +8,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 # 10b7ffb predates idle notifications. 4d6063b predates the availability scan.
-IDLE_BUILDS = ("v0.9.4", "10b7ffb", "4d6063b", "current")
+IDLE_BUILDS = ("v0.9.4", "10b7ffb", "4d6063b", "v0.9.5", "current")
 LOAD_BUILDS = ("v0.9.1", "v0.9.2", "v0.9.3", *IDLE_BUILDS)
 BUILDS = ("v0.6.0", "v0.8.0", "v0.9.0", *LOAD_BUILDS, "seed")
 
@@ -29,7 +29,7 @@ def single_peer_engine(work, engine):
     perf = go / "performance.go"
     for line in ("cfg.SuimyakuPipeline = true", "cfg.SuimyakuIdle = r.signal", "t.SuimyakuRefreshIdle()"):
         replace(perf, line, "")
-    for _ in range(2):
+    for _ in range(3):
         replace(perf, "torrent.SuimyakuSources", "trialSources")
     replace(go / "download.go", "t.SuimyakuAvailable", "trialAvailable(t)")
     shutil.copy(Path(__file__).with_name("SinglePeer.go"), go / "single_peer.go")
@@ -122,6 +122,26 @@ def build(which, limits=False, io=False, engine=None):
         replace(src / "TransferQueue.swift", 'markTrial("ready")',
                 'markTrial("ready")\n      if let p = status.Performance { print("IO", p.Hits, p.Misses, p.BrokerUS, p.LockUS, p.StateUS, ' + queue_us + ') }')
         if which in IDLE_BUILDS:
+            # Keep the authenticated PID inside the local parent/child pipe.
+            # Report once per worker so long trials cannot fill that pipe.
+            session = src / "TransferSession.swift"
+            replace(session, "socket, _ in\n      let channel", """socket, trialPID in
+      var trialTimes: [Double] = []
+      defer {
+        trialTimes.sort()
+        if let peak = trialTimes.last {
+          let n = trialTimes.count
+          print("POLL", trialPID, n, (trialTimes[(n - 1) / 2] + trialTimes[n / 2]) / 2, peak)
+        }
+      }
+      let channel""")
+            replace(session, "let (status, body) = try await socket.exchange(",
+                    "let trialStart = SuspendingClock.now\n        let (status, body) = try await socket.exchange(")
+            replace(session, "var reply = status", """if !initial {
+          let elapsed = trialStart.duration(to: .now).components
+          trialTimes.append(Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15)
+        }
+        var reply = status""")
             # One worker per process. Only the status loop calls the refresh
             # method and reads these counters. Never export peer identifiers.
             engine = work / "scripts/torrent-window.go"

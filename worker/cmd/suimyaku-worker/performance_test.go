@@ -468,3 +468,32 @@ func TestRequeueVerifiedPrefix(t *testing.T) {
 		t.Fatal("did not skip the verified prefix on resume")
 	}
 }
+
+// Keep timing observations separate from correctness assertions. An idle
+// connection may advertise a large bitfield even if it never sends data.
+func TestBackoffCost(t *testing.T) {
+	if os.Getenv("SUIMYAKU_THROUGHPUT") != "1" {
+		t.Skip("local source probe measurements")
+	}
+	tr, _, _ := windowReceiver(t, 4096)
+	tr.DownloadPieces(0, 4096)
+	for i := range 16 {
+		windowPeer(t, tr, i, 2048+i, true)
+	}
+	windowWait(t, func() bool { return len(tr.SuimyakuReadySources()) == 16 })
+	full, all := tr.SuimyakuAvailable()
+	ready := tr.SuimyakuReadySources()
+	if full == nil || full.GetCardinality() != 2063 || len(all) != 16 || all.HasNew(ready) || ready.HasNew(all) {
+		t.Fatal("source probe disagrees with the full scan")
+	}
+	measure := func(label string, f func()) {
+		allocs := testing.AllocsPerRun(1000, f)
+		start := time.Now()
+		for range 5000 {
+			f()
+		}
+		t.Log(label, time.Since(start)/5000, "allocs", allocs)
+	}
+	measure("probe", func() { _ = tr.SuimyakuReadySources() })
+	measure("full", func() { _, _ = tr.SuimyakuAvailable() })
+}

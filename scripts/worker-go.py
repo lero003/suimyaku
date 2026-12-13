@@ -78,11 +78,17 @@ def main():
         request = "if t.PieceRequest(item.Key.Index) {"
         patch(engine / "internal/request-strategy/order.go",
               "58d13b5d9708191c24b9eedbe3185542359e422e90d4466602eee699ac16adc6",
-              scan, "live, _ := input.(interface{ SuimyakuUnavailable(int) bool })\n\tskipsLeft := 256\n\t" + scan,
+              scan, "live, _ := input.(interface{ SuimyakuUnavailable(int) (int64, bool) })\n\tskipsLeft := 256\n\t" + scan,
               (request, request + """
-			if live != nil && skipsLeft > 0 && live.SuimyakuUnavailable(item.Key.Index) {
-				skipsLeft--
-				continue
+			if live != nil && skipsLeft > 0 {
+				if retained, absent := live.SuimyakuUnavailable(item.Key.Index); absent {
+					skipsLeft--
+					allTorrentsUnverifiedBytes += min(retained, pieceLength)
+					if maxUnverifiedBytes != 0 && allTorrentsUnverifiedBytes >= maxUnverifiedBytes {
+						break
+					}
+					continue
+				}
 			}"""))
         patch(engine / "requesting.go", "37411dbbf2bbbd257b50363dd789def3d524c605d2209d32ccb95a67109fcf03",
               "existing := t.requestingPeer(req)",

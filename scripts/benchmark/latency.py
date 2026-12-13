@@ -81,11 +81,13 @@ if __name__ == "__main__":
     parser.add_argument("--delay-ms", type=int, default=50, choices=range(0, 151), metavar="MS")
     parser.add_argument("--rate", type=int, default=48, choices=range(4, 257), metavar="MIB/S")
     parser.add_argument("--sources", type=int, default=1, choices=(1, 2, 4))
+    parser.add_argument("--jobs", type=int, choices=(1, 3, 8), default=1,
+                        help="concurrent 192 MiB downloads, each with its own sources")
     parser.add_argument("--window", action="store_true",
                         help="split at the 64 MiB request window and time the second peer's first request")
     args = parser.parse_args()
-    if args.window and args.sources != 2:
-        parser.error("--window requires --sources 2")
+    if args.window and (args.sources != 2 or args.jobs != 1):
+        parser.error("--window requires --sources 2 and --jobs 1")
     app = args.app.resolve()
     with (app / "Contents/Info.plist").open("rb") as f:
         if plistlib.load(f)["CFBundleIdentifier"] != "dev.suimyaku.localbench":
@@ -94,7 +96,7 @@ if __name__ == "__main__":
     DelayedPeer.delay, DelayedPeer.rate = args.delay_ms / 1000, args.rate * run.MIB
     options = ["--split", "--uncapped"] + (["--high"] if args.high else [])
     with ExitStack() as stack:
-        fixtures, peers = run.swarm(stack, 1, options, args.sources, peer_class=DelayedPeer)
+        fixtures, peers = run.swarm(stack, args.jobs, options, args.sources, peer_class=DelayedPeer)
         stack.callback(DelayedPeer.stop.set)
         if args.window:
             front, back = peers

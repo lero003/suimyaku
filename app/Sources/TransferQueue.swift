@@ -1753,7 +1753,8 @@ final class TransferQueue {
     let now = SuspendingClock.now
     let applied = reservations.confirm(job.id) { [polls] in polls[$0]?.request() }
     let (down, up, sample) = lastTick[job.id, default: TransferTicks()].record(
-      at: now, down: status.Downloaded, up: status.Uploaded, limits: applied)
+      at: now, down: status.Downloaded, up: status.Uploaded, limits: applied,
+      exchange: status.exchange, workerNS: status.SampleNS)
     let downRate = sample.map { $0.rate($0.down) } ?? metrics[job.id]?.down ?? 0
     let upRate = sample.map { $0.rate($0.up) } ?? metrics[job.id]?.up ?? 0
     // Use @Observable's backing storage only here and for export progress.
@@ -1793,7 +1794,9 @@ final class TransferQueue {
     let completed = retrying ? jobs[i].completed : (session != nil ? job.total : status.Completed)
     let jobsChanged = jobs[i].completed != completed || down != 0 || up != 0
     polls[job.id]?.updateIdleWait(hidden: !windowVisible, metrics: next, progressed: jobsChanged,
-      limits: applied, scheduled: settings.daily != nil, networkJobs: networkJobs.count)
+      limits: applied, scheduled: settings.daily != nil, networkJobs: networkJobs.count,
+      remaining: status.result == "receiving" && down > 0 && (sample?.seconds ?? 6) <= 5
+        ? job.total - status.Completed : nil)
     if recovery.shouldReconnect(job.id, progressed: jobsChanged, peers: status.Peers,
       tracker: retrying ? "retrying" : status.TrackerState, now: now) {
       // Normal teardown waits for the worker before reusing its port and slot.
