@@ -239,6 +239,12 @@ struct TransferInspectorView: View {
             CopyFeedbackButton(title: "コピー", value: v2, compact: true)
           }
           .padding(.top, 4)
+          Text(m.hasV2PieceHashes
+            ? "hybrid · 受信中にv1とv2を検証します。"
+            : "hybrid · ピース層がないためv1で受信し、保存前にv2も検証します。")
+            .uiFont(.caption2)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
           Text(v2)
             .uiFont(.mono)
             .textSelection(.enabled)

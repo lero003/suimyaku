@@ -63,6 +63,7 @@ import os
     defer { try? fm.removeItem(at: root) }
     try checkClonePolicy(root)
     try checkReceipt(root)
+    try await checkHybrid(root)
     try await checkMagnetDestination(root)
     #if SUIMYAKU_CHECKS
       try await checkMagnetRetry(root)

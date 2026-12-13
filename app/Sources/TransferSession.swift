@@ -186,6 +186,7 @@ enum TransferSession {
           throw TransferError("SOCKS5ではHTTPまたはHTTPSトラッカーが必要です。UDPやDHTには接続しません。")
         case "noTracker":
           throw TransferError("使用できるトラッカーがありません。トラッカー付きのリンクか同じTorrentファイルを追加してください。")
+        case "hybridMismatch": throw HybridMerkle.mismatch
         case "invalid": throw TransferError("ワーカーがメタデータを受理できませんでした。")
         case "writeFailed":
           throw TransferError("受信データの書き込みに失敗しました。空き容量とアクセス権を確認して再開してください。（staging.write）")
@@ -240,6 +241,14 @@ enum TransferSession {
 
 struct MagnetInput {
   let hash, name: String
+  let v2Hash: String?
+
+  func validate(_ metadata: TorrentMetadata) throws {
+    guard hash == metadata.hash, v2Hash == nil || v2Hash == metadata.v2Hash else {
+      throw TransferError("MagnetのInfoHashと一致しません。")
+    }
+  }
+
   init(_ input: String) throws {
     let error = TransferError("v1のInfoHashを含む有効なMagnetリンクを入力してください。")
     guard input.utf8.count <= 16 * 1024 else { throw TransferError("Magnetリンクは16 KiB以内で入力してください。") }
@@ -248,13 +257,21 @@ struct MagnetInput {
     let trackers = (c.queryItems ?? []).filter { $0.name == "tr" }
     guard trackers.count <= 256, trackers.allSatisfy({ ($0.value?.utf8.count ?? 0) <= 8192 })
     else { throw TransferError("トラッカーは256件まで、各URLは8192バイトまで指定できます。") }
-    let hashes = (c.queryItems ?? []).filter { $0.name == "xt" }.compactMap(\.value).filter {
-      $0.lowercased().hasPrefix("urn:btih:")
-    }
-    if hashes.isEmpty, c.queryItems?.contains(where: {
-      $0.name == "xt" && $0.value?.lowercased().hasPrefix("urn:btmh:") == true
-    }) == true {
+    let topics = (c.queryItems ?? []).filter { $0.name == "xt" }.compactMap(\.value)
+    let hashes = topics.filter { $0.lowercased().hasPrefix("urn:btih:") }
+    let v2 = topics.map { $0.lowercased() }.filter { $0.hasPrefix("urn:btmh:") }
+    if hashes.isEmpty, !v2.isEmpty {
       throw TransferError("v2のみのリンクには対応していません。v1のInfoHash（btih）を含むリンクが必要です。")
+    }
+    if let topic = v2.first {
+      let prefix = "urn:btmh:1220"
+      let digest = String(topic.dropFirst(prefix.count))
+      guard v2.count == 1, topic.hasPrefix(prefix), digest.utf8.count == 64,
+        digest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+      else { throw TransferError("v2のInfoHash（btmh）が不正または重複しています。") }
+      v2Hash = digest
+    } else {
+      v2Hash = nil
     }
     guard hashes.count == 1 else { throw error }
     let raw = String(hashes[0].dropFirst(9)).lowercased()

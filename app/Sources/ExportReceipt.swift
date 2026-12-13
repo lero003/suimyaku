@@ -275,10 +275,11 @@ struct ExportReceipt: Codable, Sendable {
   }
 
   static func digest(
-    _ file: FileHandle, step: String, check: BlockingIO.Check,
+    _ file: FileHandle, step: String, check: BlockingIO.Check, piecesRoot: Data? = nil,
     onRead: (Int) throws -> Void = { _ in }
   ) throws -> String {
     var digest = SHA256()
+    var merkle = piecesRoot == nil ? nil : HybridMerkle()
     while true {
       try check()
       guard let data = try file.verificationChunk(upToCount: 1 << 20, step: step),
@@ -286,7 +287,9 @@ struct ExportReceipt: Codable, Sendable {
       else { break }
       try onRead(data.count)
       digest.update(data: data)
+      merkle?.update(data)
     }
+    if let piecesRoot { try merkle?.verify(piecesRoot) }
     return hex(digest.finalize())
   }
 
@@ -332,7 +335,7 @@ struct ExportReceipt: Codable, Sendable {
       guard st.st_mode & S_IFMT == S_IFREG, st.st_size == file.length else { throw mismatch }
       try inspect(file.id, leaf, st)
       var remaining = file.length
-      let actual = try Self.digest(reader, step: "verify.read", check: check) { count in
+      let actual = try Self.digest(reader, step: "verify.read", check: check, piecesRoot: file.piecesRoot) { count in
         guard count <= remaining else { throw mismatch }
         remaining -= Int64(count)
         verifiedBytes += Int64(count)

@@ -444,7 +444,7 @@ final class TransferQueue {
     let metadata = try await BlockingIO.run { check in
       let bytes = try readBoundedFile(url, limit: TorrentMetadata.maxBytes)
       try check()
-      return try TorrentMetadata(bytes, check: check)
+      return try TorrentMetadata(bytes, allowMissingLayers: true, check: check)
     }
     try Task.checkCancellation()
     guard job(id)?.hash == metadata.hash, expected == metadata.hash else {
@@ -544,7 +544,7 @@ final class TransferQueue {
     defer { try? FileManager.default.removeItem(at: temp) }
     let (m, selection) = try await BlockingIO.run { check in
       let raw = try readBoundedFile(url, limit: TorrentMetadata.maxBytes)
-      let parsed = try TorrentMetadata(raw, check: check)
+      let parsed = try TorrentMetadata(raw, allowMissingLayers: false, check: check)
       let selection = Set(parsed.files.lazy.filter { !$0.padding }.map(\.id))
       try check()
       try DurableFile.replace(raw, at: temp, exclusive: true)
@@ -553,7 +553,8 @@ final class TransferQueue {
     try Task.checkCancellation()
     if let i = jobs.firstIndex(where: { $0.hash == m.hash }) {
       let id = jobs[i].id
-      if jobs[i].magnet != nil {
+      if let pending = jobs[i].magnet {
+        try MagnetInput(pending).validate(m)
         try DurableFile.publish(temp, at: inputURL(id), exclusive: false)
         let previous = jobs[i]
         jobs[i].magnet = nil
@@ -586,7 +587,13 @@ final class TransferQueue {
   ) async throws -> UUID {
     guard loaded else { throw TransferError("キューが使用できません。") }
     let magnet = try MagnetInput(raw)
-    if let known = jobs.first(where: { $0.hash == magnet.hash && $0.magnet == nil }) { return known.id }
+    func existingID(_ id: UUID) async throws -> UUID {
+      if magnet.v2Hash != nil { try magnet.validate(await metadata(id)) }
+      return id
+    }
+    if let known = jobs.first(where: { $0.hash == magnet.hash && $0.magnet == nil }) {
+      return try await existingID(known.id)
+    }
     var destination: (Data, FileIdentity, String?)?
     if let folder {
       destination = try await BlockingIO.run { _ in
@@ -603,7 +610,12 @@ final class TransferQueue {
       try Task.checkCancellation()
     }
     let existing = jobs.firstIndex { $0.hash == magnet.hash }
-    if let existing, jobs[existing].magnet == nil { return jobs[existing].id }
+    if let existing {
+      guard let old = jobs[existing].magnet else { return try await existingID(jobs[existing].id) }
+      if let pinned = try MagnetInput(old).v2Hash, pinned != magnet.v2Hash {
+        throw TransferError("追加済みのMagnetとv2のInfoHashが一致しません。")
+      }
+    }
     var item = existing.map { jobs[$0] } ?? TransferJob(hash: magnet.hash, title: magnet.name)
     if let destination, let folder {
       item.bookmark = destination.0
@@ -679,7 +691,7 @@ final class TransferQueue {
           // v0.1 journals did not record the bytes in the boundary pieces.
           let path = privateRoot.appendingPathComponent(other.id.uuidString + ".torrent")
           if let data = try? readBoundedFile(path, limit: TorrentMetadata.maxBytes),
-             let meta = try? TorrentMetadata(data, check: check), meta.hash == other.hash,
+             let meta = try? TorrentMetadata(data, allowMissingLayers: true, check: check), meta.hash == other.hash,
              let old = try? SelectionSize(metadata: meta, selected: other.selected) {
             estimated = old.staging
           } else {
@@ -1303,7 +1315,7 @@ final class TransferQueue {
       let (raw, m, names) = try await BlockingIO.run { check -> (Data?, TorrentMetadata?, [String]) in
         guard job.magnet == nil else { return (nil, nil, []) }
         let data = try readBoundedFile(input, limit: TorrentMetadata.maxBytes)
-        let metadata = try TorrentMetadata(data, check: check)
+        let metadata = try TorrentMetadata(data, allowMissingLayers: true, check: check)
         guard metadata.hash == job.hash else { throw TransferError("保存したメタデータが一致しません。") }
         var names: [String] = []
         names.reserveCapacity(job.selected.count)
@@ -1698,8 +1710,9 @@ final class TransferQueue {
     let temp = root.appendingPathComponent("verify-" + UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: temp) }
     let (metadata, selection, reviewNames) = try await BlockingIO.run { check in
-      let m = try TorrentMetadata(bytes, check: check)
-      guard m.hash == job.hash else { throw TransferError("MagnetのInfoHashと一致しません。") }
+      let m = try TorrentMetadata(bytes, allowMissingLayers: true, check: check)
+      guard let link = job.magnet, m.hash == job.hash else { throw TransferError("MagnetのInfoHashと一致しません。") }
+      try MagnetInput(link).validate(m)
       try check()
       try DurableFile.replace(bytes, at: temp, exclusive: true)
       let review = job.autoReceiveAll == true && m.selectableFiles.contains(where: FileTree.needsNameReview)

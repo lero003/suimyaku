@@ -184,6 +184,7 @@ enum VerifiedExport {
     // Bind each output digest to exactly the bytes checked against the torrent.
     // Unselected neighbors and padding belong only to the piece hash.
     var sourceHash = SHA256()
+    var merkle: HybridMerkle?
     var expected = [Int: SHA256.Digest]()
     let emptyDigest = SHA256.hash(data: Data())
     for file in files where file.length == 0 { expected[file.id] = emptyDigest }
@@ -205,7 +206,10 @@ enum VerifiedExport {
           var count = min(remaining, f.offset + f.length - pos)
           let selectedFile = selected.contains(f.id)
           if cachedID != f.id {
-            if selectedFile { sourceHash = SHA256() }
+            if selectedFile {
+              sourceHash = SHA256()
+              merkle = f.piecesRoot == nil ? nil : HybridMerkle()
+            }
             try OperationFailure.performing("snapshot.close") { try cached?.close() }
             cached =
               f.padding
@@ -231,13 +235,20 @@ enum VerifiedExport {
               ?? (f.padding ? Data(count: n) : Data())
             guard bytes.count == n else { throw missing }
             digest.update(data: bytes)
-            if selectedFile { sourceHash.update(data: bytes) }
+            if selectedFile {
+              sourceHash.update(data: bytes)
+              merkle?.update(bytes)
+            }
             count -= Int64(n)
             cursor += Int64(n)
             pos += Int64(n)
             remaining -= Int64(n)
           }
           if selectedFile && cursor == f.length {
+            if let root = f.piecesRoot {
+              guard var tree = merkle else { throw missing }
+              try tree.verify(root)
+            }
             expected[f.id] = sourceHash.finalize()
           }
         }
