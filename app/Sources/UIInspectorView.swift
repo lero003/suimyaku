@@ -217,7 +217,7 @@ struct TransferInspectorView: View {
     InspectorCard(title: "InfoHash 照合") {
       VStack(alignment: .leading, spacing: 6) {
         HStack {
-          Text("v1 InfoHash")
+          Text(job.hash.utf8.count == 64 ? "v2 InfoHash" : "v1 InfoHash")
             .uiFont(.caption2, weight: .semibold)
             .foregroundStyle(.secondary)
           Spacer()
@@ -230,7 +230,7 @@ struct TransferInspectorView: View {
           .padding(6)
           .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
 
-        if let m = metadata, m.hash == job.hash, let v2 = m.v2Hash {
+        if let m = metadata, m.hash == job.hash, !m.isV2Only, let v2 = m.v2Hash {
           HStack {
             Text("v2 InfoHash")
               .uiFont(.caption2, weight: .semibold)
@@ -260,8 +260,9 @@ struct TransferInspectorView: View {
           .uiFont(.mono)
         let trimmed = comparingHash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !trimmed.isEmpty {
-          let v1Match = trimmed == job.hash
-          let v2Match = metadata?.hash == job.hash && metadata?.v2Hash == trimmed
+          let v1Match = job.hash.utf8.count == 40 && trimmed == job.hash
+          let v2Match = (job.hash.utf8.count == 64 && trimmed == job.hash)
+            || (metadata?.hash == job.hash && metadata?.v2Hash == trimmed)
           HStack(spacing: 5) {
             Image(systemName: (v1Match || v2Match) ? "checkmark.circle.fill" : "xmark.circle.fill")
             Text(v1Match ? "v1 InfoHash と一致" : (v2Match ? "v2 InfoHash と一致" : "一致しません"))

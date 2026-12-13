@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net"
@@ -35,6 +36,12 @@ func TestHybridSwarm(t *testing.T) {
 	}
 }
 
+func TestV2Swarm(t *testing.T) {
+	for _, route := range []string{"pure", "pure-mse", "pure-corrupt"} {
+		t.Run(route, func(t *testing.T) { checkHybridSwarm(t, route) })
+	}
+}
+
 func checkHybridSwarm(t *testing.T, route string) {
 	payload := append(bytes.Repeat([]byte("Suimyaku"), 8192), []byte("short tail")...)
 	file := filepath.Join(t.TempDir(), fixtureName)
@@ -46,13 +53,17 @@ func checkHybridSwarm(t *testing.T, route string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pure := route == "pure" || route == "pure-mse" || route == "pure-corrupt"
+	if pure {
+		info.Pieces, info.Length = nil, 0
+	}
 	if route == "no-layers" {
 		layers = nil
 	}
 	conflict := route == "conflict" || route == "reverse"
 	encryption := encryptionDisabled
 	switch route {
-	case "mse-required":
+	case "mse-required", "pure-mse":
 		encryption = encryptionRequired
 	case "mse-enabled":
 		encryption = encryptionEnabled
@@ -60,7 +71,7 @@ func checkHybridSwarm(t *testing.T, route string) {
 		// The v2 root and piece layer still match, but v1 contradicts them.
 		info.Pieces[len(info.Pieces)-1] ^= 1
 	}
-	v2Only := route == "v2" || conflict || encryption != encryptionDisabled
+	v2Only := pure || route == "v2" || conflict || encryption != encryptionDisabled
 	if route == "conflict" {
 		// Valid v1 payload and valid v2 layer, describing different bytes.
 		other := bytes.Clone(payload)
@@ -116,6 +127,9 @@ func checkHybridSwarm(t *testing.T, route string) {
 	}
 	name := keyedPath(fixtureName)
 	plan := downloadPlan{Socks5Port: new(uint16), PeerEncryption: encryption, Hash: mi.HashInfoBytes().HexString(), Selected: []string{name}, Resume: true}
+	if pure {
+		plan.Hash = hex.EncodeToString(sha[:])
+	}
 	planBytes, err := json.Marshal(plan)
 	if err != nil {
 		t.Fatal(err)
@@ -130,7 +144,7 @@ func checkHybridSwarm(t *testing.T, route string) {
 	if _, err := out.Write(payload[:65536]); err != nil {
 		t.Fatal(err)
 	}
-	if route == "corrupt" {
+	if route == "corrupt" || route == "pure-corrupt" {
 		// Existing bytes fail both hashes. Resume must fetch the tail again.
 		tail := bytes.Clone(payload[65536:])
 		tail[0] ^= 1
@@ -169,7 +183,7 @@ func checkHybridSwarm(t *testing.T, route string) {
 			if err != nil || !bytes.Equal(data, payload) || status.Downloaded != int64(len(payload)-65536) {
 				t.Fatal("mismatch", err, status.Downloaded)
 			}
-			if !one.Load() || two.Load() != (route != "no-layers") {
+			if one.Load() == pure || two.Load() != (route != "no-layers") {
 				t.Fatal("unexpected announcements", one.Load(), two.Load())
 			}
 			return

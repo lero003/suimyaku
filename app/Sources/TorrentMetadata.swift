@@ -123,6 +123,9 @@ struct TorrentMetadata: Sendable {
   let hash: String
   let pieceLength: Int64
   let hashes: Data
+  var isV2Only: Bool { hashes.isEmpty }
+  // Only v2-only seeding needs random access to the authenticated piece layer.
+  private let seedLayers: [Data: Data]
   let files: [TorrentFile]
   let selectableFiles: [TorrentFile]
   let selectableBytes: Int64
@@ -135,74 +138,87 @@ struct TorrentMetadata: Sendable {
   let trackers: [[String]]
   let rawInfo: Data
 
-  // Validate the two layouts before either swarm may contribute data. Match raw
-  // bytes, including spelling and normalization, with no synthetic padding in v2.
-  private static func validateHybrid(
-    info: BValue, layers: BValue?, data: Data, piece: Int64, multi: Bool,
-    files: inout [TorrentFile], allowMissingLayers: Bool, check: BlockingIO.Check
-  ) throws -> Bool {
-    let invalid = TransferError("hybridのファイル構成またはv2のハッシュ情報が不正です。")
-    guard piece >= HybridMerkle.block, piece.nonzeroBitCount == 1,
-      let tree = info["file tree"], layers == nil || layers?.fields != nil
-    else { throw invalid }
-    let layerMap = layers?.fields ?? [:]
-    var required = [Data: Int64]()
-    var real = [Int]()
-    for f in files {
-      let remainder = f.offset % piece
-      if f.padding {
-        guard multi, remainder != 0, f.length == piece - remainder else { throw invalid }
-      } else {
-        guard f.length == 0 || remainder == 0 else { throw invalid }
-        real.append(f.id)
-      }
-    }
-    var next = 0
-    var path = [Data]()
-    func walk(_ node: BValue) throws {
+  private struct V2Entry {
+    let path: [String]
+    let length: Int64
+    let root: Data?
+  }
+
+  // Flatten once in bencoded byte order. A short tree can share very long
+  // prefixes, so bound expanded paths as well as the original metadata.
+  private static func v2Entries(_ tree: BValue, data: Data, check: BlockingIO.Check) throws -> [V2Entry] {
+    let invalid = TransferError("v2のファイル構成が不正です。")
+    var entries = [V2Entry]()
+    var path = [String]()
+    var budget = maxBytes
+    func walk(_ node: BValue, pathBytes: Int) throws {
       guard let fields = node.fields, !fields.isEmpty else { throw invalid }
       if let leaf = fields[Data()] {
-        guard fields.count == 1, !path.isEmpty, next < real.count else { throw invalid }
-        let index = real[next]
-        let file = files[index]
-        let parts = file.components.dropFirst(multi ? 1 : 0)
-        guard parts.count == path.count,
-          zip(parts, path).allSatisfy({ $0.0.utf8.elementsEqual($0.1) }),
-          leaf["length"]?.integer == file.length, leaf["symlink path"] == nil
+        guard fields.count == 1, !path.isEmpty, entries.count < 50_000, pathBytes <= budget,
+          let length = leaf["length"]?.integer, length >= 0, leaf["symlink path"] == nil
         else { throw invalid }
+        budget -= pathBytes
         if let attr = leaf["attr"] {
           guard let bytes = attr.bytes,
             data[bytes].allSatisfy({ $0 < 128 && !"lxp".utf8.contains($0) })
           else { throw invalid }
         }
-        next += 1
-        if next.isMultiple(of: 128) { try check() }
-        if file.length == 0 {
+        var root: Data?
+        if length == 0 {
           guard leaf["pieces root"] == nil else { throw invalid }
-          return
+        } else {
+          guard let bytes = leaf["pieces root"]?.bytes, bytes.count == 32 else { throw invalid }
+          root = data.subdata(in: bytes)
         }
-        guard let bytes = leaf["pieces root"]?.bytes, bytes.count == 32 else { throw invalid }
-        let root = data.subdata(in: bytes)
-        files[index].piecesRoot = root
-        if file.length > piece {
-          let count = (file.length - 1) / piece + 1
-          if let old = required[root], old != count { throw invalid }
-          required[root] = count
-        }
+        entries.append(V2Entry(path: path, length: length, root: root))
+        if entries.count.isMultiple(of: 128) { try check() }
         return
       }
       for key in fields.keys.sorted(by: { $0.lexicographicallyPrecedes($1) }) {
-        path.append(key)
-        try walk(fields[key]!)
+        guard let part = String(data: key, encoding: .utf8), isValidComponent(part) else { throw invalid }
+        path.append(part)
+        try walk(fields[key]!, pathBytes: pathBytes + key.count + 1)
         path.removeLast()
       }
     }
-    try walk(tree)
-    guard next == real.count else { throw invalid }
+    try walk(tree, pathBytes: 0)
+    return entries
+  }
+
+  private static func validateLayers(
+    _ entries: [V2Entry], layers: BValue?, data: Data, piece: Int64, multi: Bool,
+    files: inout [TorrentFile], allowMissingLayers: Bool, check: BlockingIO.Check
+  ) throws -> Bool {
+    let invalid = TransferError("ファイル構成またはv2のハッシュ情報が不正です。")
+    guard layers == nil || layers?.fields != nil else { throw invalid }
+    let layerMap = layers?.fields ?? [:]
+    var required = [Data: Int64]()
+    var next = 0
+    for index in files.indices {
+      let f = files[index]
+      let remainder = f.offset % piece
+      if f.padding {
+        guard multi, remainder != 0, f.length == piece - remainder else { throw invalid }
+        continue
+      }
+      guard next < entries.count, f.length == 0 || remainder == 0 else { throw invalid }
+      let entry = entries[next]
+      next += 1
+      let parts = f.components.dropFirst(multi ? 1 : 0)
+      guard f.length == entry.length, parts.count == entry.path.count,
+        zip(parts, entry.path).allSatisfy({ $0.0.utf8.elementsEqual($0.1.utf8) }) else { throw invalid }
+      files[index].piecesRoot = entry.root
+      if f.length > piece, let root = entry.root {
+        let count = (f.length - 1) / piece + 1
+        if let old = required[root], old != count { throw invalid }
+        required[root] = count
+      }
+    }
+    guard next == entries.count else { throw invalid }
     // BEP 9 transfers only info. Old jobs can also lack the layer dictionary.
     if layerMap.isEmpty && !required.isEmpty {
       guard allowMissingLayers else {
-        throw TransferError("v2のピース層がありません。完全なhybridのTorrentファイルを指定してください。")
+        throw TransferError("v2のピース層がありません。完全なTorrentファイルを指定してください。")
       }
       return false
     }
@@ -218,12 +234,11 @@ struct TorrentMetadata: Sendable {
   init(_ input: Data, allowMissingLayers: Bool = false, check: BlockingIO.Check = {}) throws {
     guard input.count <= Self.maxBytes else {throw TransferError("メタデータが32 MiBを超えています。")}
     let data = input.startIndex == 0 ? input : Data(input)
-    let invalid = TransferError("対応するv1またはhybridのTorrentではありません。")
+    let invalid = TransferError("Torrentの形式またはピース情報が不正です。")
     var decoder = BDecoder(data: data)
     let root = try decoder.value(check: check)
     guard decoder.offset == data.count, let info = root["info"],
-      let piece = info["piece length"]?.integer, piece > 0, piece <= 64 * 1024 * 1024,
-      let pieces = info["pieces"]?.bytes
+      let piece = info["piece length"]?.integer, piece > 0, piece <= 64 * 1024 * 1024
     else { throw invalid }
     func string(_ node: BValue?) -> String? {
       node?.bytes.flatMap { String(data: data[$0], encoding: .utf8) }
@@ -234,12 +249,32 @@ struct TorrentMetadata: Sendable {
       }
       return s
     }
-    let name = try component(info["name.utf-8"] ?? info["name"])
-    let isMulti = info["files"] != nil
-    guard !isMulti || info["length"] == nil else { throw invalid }
-    guard !isMulti || info["files"]?.list != nil else { throw invalid }
-    let entries = isMulti ? info["files"]!.list! : [info]
-    guard (1...50_000).contains(entries.count) else { throw invalid }
+    var v2 = [V2Entry]()
+    if let version = info["meta version"] {
+      guard version.integer == 2, decoder.sortedNestedKeys, piece >= HybridMerkle.block,
+        piece.nonzeroBitCount == 1, let tree = info["file tree"] else { throw invalid }
+      v2 = try Self.v2Entries(tree, data: data, check: check)
+    }
+    let pure = info["pieces"] == nil
+    let pieces = info["pieces"]?.bytes
+    let entries: [BValue]
+    let isMulti: Bool
+    let name: String
+    if pure {
+      guard !v2.isEmpty, info["files"] == nil, info["length"] == nil else { throw invalid }
+      // Match the engine: a lone file is rooted at its first path component,
+      // even when the optional display name differs or the file is nested.
+      isMulti = v2.count > 1 || v2[0].path.count > 1
+      name = v2.count == 1 ? v2[0].path[0] : try component(info["name.utf-8"] ?? info["name"])
+      entries = []
+    } else {
+      guard pieces != nil else { throw invalid }
+      name = try component(info["name.utf-8"] ?? info["name"])
+      isMulti = info["files"] != nil
+      guard !isMulti || (info["length"] == nil && info["files"]?.list != nil) else { throw invalid }
+      entries = info["files"]?.list ?? [info]
+      guard (1...50_000).contains(entries.count) else { throw invalid }
+    }
     // Store each path component once. A table of all full prefixes can grow
     // quadratically for deeply nested torrents.
     struct PathNode {
@@ -250,23 +285,32 @@ struct TorrentMetadata: Sendable {
     var tree = [PathNode(spelling: "", leaf: false)]
     var offset: Int64 = 0
     var files: [TorrentFile] = []
-    for (i, entry) in entries.enumerated() {
+    for i in 0..<(pure ? v2.count : entries.count) {
       if i.isMultiple(of: 128) { try check() }
-      guard let n = entry["length"]?.integer, n >= 0, n <= Int64.max - offset else { throw invalid }
       var padding = false
-      if let attributes = entry["attr"] {
-        // BEP 47 attributes are single ASCII bytes, including in Go.
-        guard let attr = string(attributes), attr.unicodeScalars.allSatisfy(\.isASCII),
-          !attr.contains("l"), !attr.contains("x") else { throw invalid }
-        padding = attr.contains("p")
-      }
-      guard entry["symlink path"] == nil else { throw invalid }
       var parts = [name]
-      if isMulti {
-        guard let list = (entry["path.utf-8"] ?? entry["path"])?.list,
-          (1..<64).contains(list.count)
-        else { throw invalid }
-        parts += try list.map(component)
+      let n: Int64
+      if pure {
+        if offset % piece != 0 { offset += piece - offset % piece }
+        n = v2[i].length
+        // Bound engine piece state even when identical files share one layer.
+        guard n <= Int64(Self.maxBytes / 32) * piece - offset else { throw invalid }
+        parts = v2.count == 1 ? v2[i].path : [name] + v2[i].path
+      } else {
+        let entry = entries[i]
+        guard let length = entry["length"]?.integer, length >= 0, length <= Int64.max - offset,
+          entry["symlink path"] == nil else { throw invalid }
+        n = length
+        if let attributes = entry["attr"] {
+          guard let attr = string(attributes), attr.unicodeScalars.allSatisfy(\.isASCII),
+            !attr.contains("l"), !attr.contains("x") else { throw invalid }
+          padding = attr.contains("p")
+        }
+        if isMulti {
+          guard let list = (entry["path.utf-8"] ?? entry["path"])?.list,
+            (1..<64).contains(list.count) else { throw invalid }
+          parts += try list.map(component)
+        }
       }
       if !padding {
         var index = 0
@@ -292,17 +336,20 @@ struct TorrentMetadata: Sendable {
           id: i, components: parts, offset: offset, length: n, padding: padding))
       offset += n
     }
-    guard offset > 0, (offset - 1) / piece + 1 == Int64(pieces.count / 20), pieces.count % 20 == 0,
-      files.contains(where: { !$0.padding })
-    else { throw invalid }
-    if info["meta version"] != nil {
-      guard info["meta version"]?.integer == 2, decoder.sortedNestedKeys else { throw invalid }
-      hasV2PieceHashes = try Self.validateHybrid(
-        info: info, layers: root["piece layers"], data: data, piece: piece, multi: isMulti,
-        files: &files, allowMissingLayers: allowMissingLayers, check: check)
+    guard offset > 0, files.contains(where: { !$0.padding }) else { throw invalid }
+    if let pieces {
+      guard (offset - 1) / piece + 1 == Int64(pieces.count / 20), pieces.count % 20 == 0 else { throw invalid }
+    }
+    if !v2.isEmpty {
+      hasV2PieceHashes = try Self.validateLayers(
+        v2, layers: root["piece layers"], data: data, piece: piece, multi: pure ? v2.count > 1 : isMulti,
+        files: &files, allowMissingLayers: !pure && allowMissingLayers, check: check)
     } else {
       hasV2PieceHashes = false
     }
+    seedLayers = pure ? (root["piece layers"]?.fields ?? [:]).compactMapValues { layer in
+      layer.bytes.map { data.subdata(in: $0) }
+    } : [:]
     if let layers = root["piece layers"] {
       pieceLayerRange = layers.range
     } else if info["meta version"] != nil && !hasV2PieceHashes {
@@ -331,13 +378,35 @@ struct TorrentMetadata: Sendable {
     selectableFiles = files.filter { !$0.padding }
     selectableBytes = selectableFiles.reduce(0) { $0 + $1.length }
     self.size = offset
-    self.hashes = data.subdata(in: pieces)
+    self.hashes = pieces.map { data.subdata(in: $0) } ?? Data()
     self.rawInfo = data.subdata(in: info.range)
-    self.hash = hex(Insecure.SHA1.hash(data: rawInfo))
     self.v2Hash = info["meta version"]?.integer == 2 ? hex(SHA256.hash(data: rawInfo)) : nil
+    self.hash = pure ? self.v2Hash! : hex(Insecure.SHA1.hash(data: rawInfo))
     self.multi = isMulti
     self.isPrivate = privateValue == 1
     self.trackers = tiers
+  }
+
+  // V2 pieces stop at the file boundary. Gaps never have a backing file.
+  func pieceSize(_ piece: Int) -> Int? {
+    guard piece >= 0, piece <= (size - 1) / pieceLength else { return nil }
+    let start = Int64(piece) * pieceLength
+    if !isV2Only { return Int(min(pieceLength, size - start)) }
+    var low = 0, high = files.count
+    while low < high {
+      let mid = (low + high) / 2, file = files[mid]
+      if file.offset + file.length <= start { low = mid + 1 } else { high = mid }
+    }
+    guard low < files.count, files[low].offset <= start else { return nil }
+    return Int(min(pieceLength, files[low].offset + files[low].length - start))
+  }
+
+  func v2PieceHash(_ piece: Int, file: TorrentFile) -> Data? {
+    guard let root = file.piecesRoot else { return nil }
+    if file.length <= pieceLength { return root }
+    let start = (piece - Int(file.offset / pieceLength)) * 32
+    guard let layer = seedLayers[root], start >= 0, start + 32 <= layer.count else { return nil }
+    return layer.subdata(in: start..<(start + 32))
   }
 
   // Import only the authenticated layer. Trackers (including private URLs),

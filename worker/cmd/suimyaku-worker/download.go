@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"iter"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -22,6 +23,7 @@ import (
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/anacrolix/torrent/storage"
+	infohashV2 "github.com/anacrolix/torrent/types/infohash-v2"
 	"golang.org/x/sys/unix"
 	"golang.org/x/time/rate"
 )
@@ -76,11 +78,20 @@ func safeTrackers(tiers [][]string) [][]string {
 	return good
 }
 
-// The controller selects the v1 file layout, while the engine uses the v2
+// The broker and controller use identical file numbers, including padding
+// entries in v1/hybrid and implicit alignment gaps (no entry) in v2.
+func storageFiles(info *metainfo.Info) iter.Seq[metainfo.FileInfo] {
+	if info.HasV1() {
+		return info.UpvertedV1Files()
+	}
+	return info.UpvertedFilesIter()
+}
+
+// The controller selects the v1 file layout on hybrid, while the engine uses the v2
 // tree when present. Check that both describe the same bytes on disk.
 func compatibleLayout(info *metainfo.Info) bool {
-	if !info.HasV2() {
-		return true
+	if !info.HasV2() || !info.HasV1() {
+		return info.HasV1() || info.HasV2()
 	}
 	name := info.NameUtf8
 	if name == "" {
@@ -191,7 +202,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	}
 	failed := func(reason string) error { status.Result = reason; return send() }
 	var plan downloadPlan
-	if json.Unmarshal(input.plan, &plan) != nil || plan.Socks5Port == nil || (plan.Magnet == "") != (len(input.torrent) > 0) || len(plan.Selected) > 50_000 || len(plan.Hash) != 40 || len(plan.Magnet) > 16384 {
+	if json.Unmarshal(input.plan, &plan) != nil || plan.Socks5Port == nil || (plan.Magnet == "") != (len(input.torrent) > 0) || len(plan.Selected) > 50_000 || (len(plan.Hash) != 40 && len(plan.Hash) != 64) || len(plan.Magnet) > 16384 {
 		return failed("invalid")
 	}
 	if port := *plan.Socks5Port; port != 0 && !checkOnly {
@@ -210,6 +221,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	}
 	var spec torrent.TorrentSpec
 	private, dual := false, false
+	pure := len(plan.Hash) == 64
 	metadataOnly := plan.Magnet != ""
 	if input.seed && (metadataOnly || checkOnly || plan.Resume || input.broker == nil || plan.DownBPS != 0) {
 		return failed("invalid")
@@ -219,7 +231,17 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		if err != nil {
 			return failed("invalid")
 		}
-		spec.InfoHash = m.InfoHash
+		if pure {
+			if !m.InfoHash.IsZero() || !m.InfoHashV2.Ok {
+				return failed("invalid")
+			}
+			spec.InfoHashV2 = m.InfoHashV2
+		} else {
+			if m.InfoHash.IsZero() {
+				return failed("invalid")
+			}
+			spec.InfoHash = m.InfoHash
+		}
 		spec.Trackers = safeTrackers(m.Trackers)
 		spec.DeferStorageOpen = true
 	} else {
@@ -227,22 +249,23 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		if err != nil {
 			return failed("invalid")
 		}
-		spec.InfoHash = mi.HashInfoBytes()
-		if spec.InfoHash.HexString() != plan.Hash {
+		info, err := mi.UnmarshalInfo()
+		if err != nil || info.HasV1() == pure || info.PieceLength <= 0 || !compatibleLayout(&info) {
 			return failed("invalid")
 		}
-		info, err := mi.UnmarshalInfo()
-		if err != nil || !info.HasV1() || info.PieceLength <= 0 || !compatibleLayout(&info) {
-			return failed("invalid")
+		if pure {
+			spec.InfoHashV2.Set(infohashV2.HashBytes(mi.InfoBytes))
+		} else {
+			spec.InfoHash = mi.HashInfoBytes()
 		}
 		if info.HasV2() {
 			// BEP 9 may supply only the info dictionary. Never mix swarms
 			// until every required layer can be authenticated by the engine.
-			dual = true
+			dual = !pure
 			for file := range info.UpvertedFilesIter() {
 				if file.Length > info.PieceLength {
 					if _, ok := mi.PieceLayers[string(file.PiecesRoot.Value[:])]; !ok {
-						if len(mi.PieceLayers) != 0 {
+						if pure || len(mi.PieceLayers) != 0 {
 							return failed("invalid")
 						}
 						dual = false
@@ -252,7 +275,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		}
 		if input.seed {
 			remaining := make(map[string]bool)
-			for f := range info.UpvertedV1Files() {
+			for f := range storageFiles(&info) {
 				if !strings.Contains(f.Attr, "p") {
 					remaining[keyedPath(strings.Join(f.PathComponents(&info), "/"))] = true
 				}
@@ -277,7 +300,9 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 			spec.Trackers = safeTrackers([][]string{{mi.Announce}})
 		}
 	}
-	if spec.InfoHash.HexString() != plan.Hash {
+	// Truncation is exclusively a wire concern. Pin all 256 bits for both
+	// metadata resolution and every later download, rehash or seed.
+	if (pure && spec.InfoHashV2.Value.HexString() != plan.Hash) || (!pure && spec.InfoHash.HexString() != plan.Hash) {
 		return failed("invalid")
 	}
 	if input.seed && len(spec.Trackers) == 0 && !plan.Discovery {
@@ -308,7 +333,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	}
 	cfg := torrent.NewDefaultClientConfig()
 	var mismatch atomic.Bool
-	cfg.SuimyakuV1Only = !dual
+	cfg.SuimyakuV1Only = !dual && !pure
 	if dual {
 		cfg.SuimyakuHybridMismatch = func() { mismatch.Store(true) }
 	}
@@ -521,6 +546,11 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 			case <-announceDone:
 				return rotate()
 			case <-t.GotInfo():
+				// BEP 9 supplies only info. Keep the existing metadata timeout
+				// and network policy until BEP 52 hash replies authenticate all layers.
+				if pure && !t.SuimyakuLayersReady() {
+					break
+				}
 				var output bytes.Buffer
 				mi := t.Metainfo()
 				mi.AnnounceList = allTrackers

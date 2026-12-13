@@ -2,7 +2,7 @@ import Foundation
 import Darwin
 
 // One anonymous socket per authenticated worker. Requests contain a protocol
-// version and a v1 file index, never a path or a selectable job identifier.
+// version and a file index, never a path or a selectable job identifier.
 struct StorageBroker: Sendable {
   let seed: SavedSeedSource?
   let payload: FileHandle?

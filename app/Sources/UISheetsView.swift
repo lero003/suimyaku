@@ -569,7 +569,7 @@ struct MagnetSheet: View {
             Text(parsed.name)
               .uiFont(.caption, weight: .medium)
               .lineLimit(1)
-            Text("v1 InfoHash: \(parsed.hash)")
+            Text(parsed.hash == parsed.v2Hash ? "v2 InfoHash: \(parsed.hash)" : "v1 InfoHash: \(parsed.hash)")
               .uiFont(.monoSmall)
               .foregroundStyle(.secondary)
           }

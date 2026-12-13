@@ -263,8 +263,9 @@ func trapLocalDNS(t *testing.T) {
 
 func TestSOCKS5Swarm(t *testing.T) {
 	trapLocalDNS(t)
-	t.Run("private", func(t *testing.T) { checkSwarm(t, false, true, false) })
-	t.Run("public", func(t *testing.T) { checkSwarm(t, false, true, true) })
+	t.Run("private", func(t *testing.T) { checkSwarm(t, "v1", true, false) })
+	t.Run("public", func(t *testing.T) { checkSwarm(t, "v1", true, true) })
+	t.Run("v2", func(t *testing.T) { checkSwarm(t, "v2", true, true) })
 }
 
 func TestSOCKS5Failures(t *testing.T) {

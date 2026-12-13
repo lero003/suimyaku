@@ -289,7 +289,9 @@ struct ExportReceipt: Codable, Sendable {
       digest.update(data: data)
       merkle?.update(data)
     }
-    if let piecesRoot { try merkle?.verify(piecesRoot) }
+    if let piecesRoot, merkle?.matches(piecesRoot) != true {
+      throw TransferError("保存済みファイルがv2の検証情報と一致しません。")
+    }
     return hex(digest.finalize())
   }
 

@@ -192,13 +192,14 @@ enum VerifiedExport {
     var index = 0
     var verified = 0
     for range in pieces.rangeView {
-      var pos = Int64(range.lowerBound) * m.pieceLength
       for piece in range {
         // Hybrid files start on piece boundaries, so at most one non-empty
         // file ends here. Its final v1 piece may still have padding to hash.
         var pendingRoot: Data?
-        var digest = Insecure.SHA1()
-        var remaining = min(m.pieceLength, m.size - pos)
+        var pos = Int64(piece) * m.pieceLength
+        guard let length = m.pieceSize(piece) else { throw missing }
+        var remaining = Int64(length)
+        var digest = m.isV2Only ? nil : Insecure.SHA1()
         while remaining > 0 {
           try check()
           while index < m.files.count && m.files[index].offset + m.files[index].length <= pos {
@@ -237,7 +238,7 @@ enum VerifiedExport {
               try cached?.verificationChunk(upToCount: n, step: "snapshot.read")
               ?? (f.padding ? Data(count: n) : Data())
             guard bytes.count == n else { throw missing }
-            digest.update(data: bytes)
+            digest?.update(data: bytes)
             if selectedFile {
               sourceHash.update(data: bytes)
               merkle?.update(bytes)
@@ -253,14 +254,17 @@ enum VerifiedExport {
           }
         }
         let offset = piece * 20
-        guard digest.finalize().elementsEqual(m.hashes[offset..<(offset + 20)]) else {
+        if let digest, !digest.finalize().elementsEqual(m.hashes[offset..<(offset + 20)]) {
           throw missing
         }
         // A damaged snapshot needs a staging recheck, even if its Merkle
         // root also fails. Report conflicting metadata only after v1 passed.
         if let pendingRoot {
           guard var tree = merkle else { throw missing }
-          try tree.verify(pendingRoot)
+          if !tree.matches(pendingRoot) {
+            if m.isV2Only { throw missing }
+            throw HybridMerkle.mismatch
+          }
         }
         verified += 1
         let now = ContinuousClock.now

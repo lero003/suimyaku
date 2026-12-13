@@ -6,9 +6,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -47,17 +50,19 @@ func (fixtureNetwork) dial(ctx context.Context, network, addr string) (net.Conn,
 func (fixtureNetwork) listen(network, addr string) (net.PacketConn, error) { return nil, deniedAddress }
 
 func TestPrivateTrackerTransferAndMagnet(t *testing.T) {
-	t.Run("v1", func(t *testing.T) { checkSwarm(t, false, false, false) })
-	t.Run("hybrid", func(t *testing.T) { checkSwarm(t, true, false, false) })
+	t.Run("v1", func(t *testing.T) { checkSwarm(t, "v1", false, false) })
+	t.Run("hybrid", func(t *testing.T) { checkSwarm(t, "hybrid", false, false) })
+	t.Run("v2", func(t *testing.T) { checkSwarm(t, "v2", false, false) })
 }
-func checkSwarm(t *testing.T, hybrid, proxied, public bool) {
+func checkSwarm(t *testing.T, format string, proxied, public bool) {
+	hybrid, pure := format == "hybrid", format == "v2"
 	payload := bytes.Repeat([]byte("private fixture\n"), 2048)
 	seedRoot := t.TempDir()
 	info := metainfo.Info{PieceLength: 16384}
 	requestedPath := fixtureName
 	expectedPeerBytes := int64(len(payload))
 	var layers map[string]string
-	if hybrid {
+	if hybrid || pure {
 		path := filepath.Join(seedRoot, fixtureName)
 		if err := os.WriteFile(path, payload, 0600); err != nil {
 			t.Fatal(err)
@@ -90,6 +95,9 @@ func checkSwarm(t *testing.T, hybrid, proxied, public bool) {
 		requestedPath = "set/middle"
 		expectedPeerBytes = 3 * info.PieceLength
 	}
+	if pure {
+		info.Pieces, info.Length = nil, 0
+	}
 	private := !public
 	info.Private = &private
 	raw, err := bencode.Marshal(&info)
@@ -97,6 +105,12 @@ func checkSwarm(t *testing.T, hybrid, proxied, public bool) {
 		t.Fatal(err)
 	}
 	mi := metainfo.MetaInfo{InfoBytes: raw, PieceLayers: layers}
+	identity, wire := mi.HashInfoBytes().HexString(), string(mi.HashInfoBytes().Bytes())
+	topic := "urn:btih:"
+	if pure {
+		hash := sha256.Sum256(raw)
+		identity, wire, topic = hex.EncodeToString(hash[:]), string(hash[:20]), "urn:btmh:1220"
+	}
 	seed, err := client(seedRoot, true)
 	if err != nil {
 		t.Fatal(err)
@@ -121,7 +135,7 @@ func checkSwarm(t *testing.T, hybrid, proxied, public bool) {
 	}))
 	defer first.Close()
 	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("info_hash") != string(mi.HashInfoBytes().Bytes()) {
+		if r.URL.Query().Get("info_hash") != wire {
 			t.Error("incorrect announced hash")
 		}
 		if r.URL.Query().Get("port") != "0" {
@@ -177,9 +191,9 @@ func checkSwarm(t *testing.T, hybrid, proxied, public bool) {
 			if err := mi.Write(&encoded); err != nil {
 				t.Fatal(err)
 			}
-			plan := downloadPlan{Socks5Port: new(uint16), PeerEncryption: encryptionRequired, Hash: mi.HashInfoBytes().HexString(), Discovery: true, Resume: true, Selected: []string{keyedPath(requestedPath)}}
+			plan := downloadPlan{Socks5Port: new(uint16), PeerEncryption: encryptionRequired, Hash: identity, Discovery: true, Resume: true, Selected: []string{keyedPath(requestedPath)}}
 			if magnet {
-				plan.Magnet = "magnet:?xt=urn:btih:" + plan.Hash + "&tr=" + url.QueryEscape(firstURL) + "&tr=" + url.QueryEscape(privateURL)
+				plan.Magnet = "magnet:?xt=" + topic + plan.Hash + "&tr=" + url.QueryEscape(firstURL) + "&tr=" + url.QueryEscape(privateURL)
 				encoded.Reset()
 			}
 			if proxied && magnet {
@@ -196,7 +210,7 @@ func checkSwarm(t *testing.T, hybrid, proxied, public bool) {
 			}
 			var approved []*os.File
 			if !magnet {
-				for f := range info.UpvertedV1Files() {
+				for f := range storageFiles(&info) {
 					name := keyedPath(strings.Join(f.PathComponents(&info), "/"))
 					file, err := os.Create(filepath.Join(dir, name))
 					if err != nil {
@@ -221,7 +235,7 @@ func checkSwarm(t *testing.T, hybrid, proxied, public bool) {
 				controller.Close()
 				<-exited
 				wantCompleted := int32(0)
-				if hybrid && !magnet {
+				if (hybrid || pure) && !magnet {
 					wantCompleted = 1
 				}
 				attempts := failed.Load() - beforeFailed
@@ -263,7 +277,7 @@ func checkSwarm(t *testing.T, hybrid, proxied, public bool) {
 					lastSample = 0
 				case "ready":
 					data, err := os.ReadFile(filepath.Join(job, "payload", keyedPath(requestedPath)))
-					if hybrid && !delayedFinalPoll {
+					if (hybrid || pure) && !delayedFinalPoll {
 						t.Fatal("expected a failed completed event before the final poll")
 					}
 					if magnet || !rotated || err != nil || !bytes.Equal(data, payload) || s.Downloaded != expectedPeerBytes || s.Completed != int64(len(payload)) {
@@ -282,6 +296,9 @@ func checkSwarm(t *testing.T, hybrid, proxied, public bool) {
 					if !magnet || !rotated || err != nil || !bytes.Equal(resolved.InfoBytes, raw) || !bytes.Contains(body, []byte(privateURL)) {
 						t.Fatal("incorrect metadata", err)
 					}
+					if pure && (len(layers) == 0 || !maps.Equal(resolved.PieceLayers, layers)) {
+						t.Fatal("did not fetch the authenticated layer from the peer")
+					}
 					files, err := os.ReadDir(filepath.Join(job, "payload"))
 					if err != nil || len(files) != 0 {
 						t.Fatal("premature payload storage", files, err)
@@ -291,7 +308,7 @@ func checkSwarm(t *testing.T, hybrid, proxied, public bool) {
 				default:
 					t.Fatal("unexpected status", s.Result)
 				}
-				if hybrid && !magnet && rotated && s.Result == "receiving" && !delayedFinalPoll {
+				if (hybrid || pure) && !magnet && rotated && s.Result == "receiving" && !delayedFinalPoll {
 					// The controller can stay busy even after every piece is on disk.
 					// Keep it from asking for ready until the tracker has rejected
 					// completed and the first normal retry would have occurred.
@@ -320,7 +337,7 @@ func checkSwarm(t *testing.T, hybrid, proxied, public bool) {
 			}
 		})
 	}
-	if !hybrid {
+	if !hybrid && !pure {
 		for _, useBroker := range []bool{false, true} {
 			key := "unwritable-payload"
 			if useBroker {
@@ -409,12 +426,13 @@ func checkSwarm(t *testing.T, hybrid, proxied, public bool) {
 }
 
 func TestSavedSeed(t *testing.T) {
-	t.Run("public", func(t *testing.T) { checkSavedSeed(t, false, false) })
-	t.Run("private", func(t *testing.T) { checkSavedSeed(t, false, true) })
-	t.Run("SOCKS5", func(t *testing.T) { checkSavedSeed(t, true, true) })
+	t.Run("public", func(t *testing.T) { checkSavedSeed(t, false, false, false) })
+	t.Run("private", func(t *testing.T) { checkSavedSeed(t, false, true, false) })
+	t.Run("SOCKS5", func(t *testing.T) { checkSavedSeed(t, true, true, false) })
+	t.Run("v2", func(t *testing.T) { checkSavedSeed(t, false, true, true) })
 }
 
-func checkSavedSeed(t *testing.T, proxy, private bool) {
+func checkSavedSeed(t *testing.T, proxy, private, pure bool) {
 	dir := t.TempDir()
 	data := bytes.Repeat([]byte("saved data"), 19055)
 	path := filepath.Join(dir, fixtureName)
@@ -422,14 +440,27 @@ func checkSavedSeed(t *testing.T, proxy, private bool) {
 		t.Fatal(err)
 	}
 	info := metainfo.Info{Private: &private, PieceLength: 32768}
-	if err := info.BuildFromFilePath(path); err != nil {
+	var layers map[string]string
+	if pure {
+		var err error
+		layers, err = info.BuildHybridFromFilePath(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info.Pieces, info.Length = nil, 0
+	} else if err := info.BuildFromFilePath(path); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := bencode.Marshal(info)
+	raw, err := bencode.Marshal(&info)
 	if err != nil {
 		t.Fatal(err)
 	}
-	mi := metainfo.MetaInfo{InfoBytes: raw}
+	mi := metainfo.MetaInfo{InfoBytes: raw, PieceLayers: layers}
+	hash := mi.HashInfoBytes().HexString()
+	if pure {
+		sum := sha256.Sum256(raw)
+		hash = hex.EncodeToString(sum[:])
+	}
 	dest := t.TempDir()
 	receiver, err := client(dest, false)
 	if err != nil {
@@ -484,7 +515,7 @@ func checkSavedSeed(t *testing.T, proxy, private bool) {
 	if err := mi.Write(&encoded); err != nil {
 		t.Fatal(err)
 	}
-	plan, _ := json.Marshal(downloadPlan{Socks5Port: new(uint16), PeerEncryption: encryptionEnabled, Hash: mi.HashInfoBytes().HexString(), Selected: []string{keyedPath(fixtureName)}})
+	plan, _ := json.Marshal(downloadPlan{Socks5Port: new(uint16), PeerEncryption: encryptionEnabled, Hash: hash, Selected: []string{keyedPath(fixtureName)}})
 	broker, controller := socketPair(t)
 	defer broker.Close()
 	defer controller.Close()

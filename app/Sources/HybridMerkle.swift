@@ -47,8 +47,16 @@ struct HybridMerkle {
   }
 
   mutating func verify(_ expected: Data) throws {
+    guard matches(expected) else { throw Self.mismatch }
+  }
+
+  // A piece within a larger file extends to a full piece subtree. A whole
+  // file smaller than a piece extends only to the next power of two.
+  mutating func matches(_ expected: Data, minimumLength: Int64 = 0) -> Bool {
     if used > 0 { append(Data(leaf.finalize())) }
-    guard root(padding: Self.zero) == expected else { throw Self.mismatch }
+    guard !levels.isEmpty else { return false }
+    while (Int64(Self.block) << (levels.count - 1)) < minimumLength { levels.append(nil) }
+    return root(padding: Self.zero) == expected
   }
 
   private func root(padding: Data) -> Data? {

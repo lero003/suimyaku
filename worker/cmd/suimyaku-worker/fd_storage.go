@@ -96,6 +96,7 @@ type fdStore struct {
 	limit        int
 	mu           sync.Mutex
 	lru          []*fdEntry // most recent first
+	starts       []int64
 	ends         []int64
 	padding      []bool
 	borrowed     bool
@@ -110,10 +111,14 @@ var _ storage.ClientImpl = (*fdStore)(nil)
 
 // Use v1 indices even for aligned hybrid pieces. Padding has no backing file.
 func (s *fdStore) OpenTorrent(ctx context.Context, info *metainfo.Info, _ metainfo.Hash) (storage.TorrentImpl, error) {
-	if s.ends != nil || s.limit <= 0 || !info.HasV1() || !compatibleLayout(info) || len(info.Files) > 50000 {
+	if s.ends != nil || s.limit <= 0 || !compatibleLayout(info) || len(info.Files) > 50000 {
 		return storage.TorrentImpl{}, os.ErrInvalid
 	}
-	for file := range info.UpvertedV1Files() {
+	for file := range storageFiles(info) {
+		if len(s.ends) >= 50000 {
+			return storage.TorrentImpl{}, os.ErrInvalid
+		}
+		s.starts = append(s.starts, file.TorrentOffset)
 		s.padding = append(s.padding, strings.Contains(file.Attr, "p"))
 		s.ends = append(s.ends, file.TorrentOffset+file.Length)
 	}
@@ -356,9 +361,9 @@ func (f fdPiece) transfer(b []byte, off int64, write bool) (int, error) {
 		if i == len(s.ends) {
 			return total, io.ErrUnexpectedEOF
 		}
-		var start int64
-		if i > 0 {
-			start = s.ends[i-1]
+		start := s.starts[i]
+		if position < start {
+			return total, os.ErrInvalid
 		}
 		chunk := b[:min(int64(len(b)), s.ends[i]-position)]
 		if s.padding[i] {

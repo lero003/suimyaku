@@ -108,10 +108,99 @@ extension TransferChecks {
     }
   #endif
 
+  @MainActor private static func checkV2(_ root: URL, hybrid: Data, data: Data) async throws {
+    var raw = hybrid
+    guard let start = raw.range(of: Data("5:files".utf8)),
+      let stop = raw.range(of: Data("12:meta version".utf8)) else { throw TransferError("missing v1 files") }
+    raw.removeSubrange(start.lowerBound..<stop.lowerBound)
+    guard let pieces = raw.range(of: Data("6:pieces80:".utf8)) else { throw TransferError("missing v1 pieces") }
+    raw.removeSubrange(pieces.lowerBound..<(pieces.upperBound + 80))
+    let m = try TorrentMetadata(raw)
+    let hash = hex(SHA256.hash(data: m.rawInfo))
+    try require(m.isV2Only && m.hash == hash && m.v2Hash == hash && m.hasV2PieceHashes, "v2 identity")
+    try require(m.files.map(\.offset) == [0, 32768, 131072] && m.selectableBytes == 65549, "v2 offsets")
+    let selection = try SelectionSize(metadata: m, selected: [0, 1])
+    try require(selection.staging == 65549 && selection.output == 65549, "v2 gap charged")
+    let link = "magnet:?xt=urn:btmh:1220" + hash
+    try MagnetInput(link).validate(m)
+    let other = String(hash.prefix(40)) + String(repeating: "a", count: 24)
+    try expectError("short hash accepted") { try MagnetInput("magnet:?xt=urn:btmh:1220" + other).validate(m) }
+    let noLayers = Data("d4:info".utf8) + m.rawInfo + Data("e".utf8)
+    try expectError("v2 missing layer") { _ = try TorrentMetadata(noLayers, allowMissingLayers: true) }
+    var broken = raw
+    broken[broken.count - 3] ^= 1
+    try expectError("v2 bad layer") { _ = try TorrentMetadata(broken) }
+    let fm = FileManager.default
+    let id = UUID()
+    let stage = try TransferSession.shared.appendingPathComponent(id.uuidString.lowercased())
+    let payload = stage.appendingPathComponent("payload")
+    let out = root.appendingPathComponent("pure-out")
+    let journal = root.appendingPathComponent("pure-receipts")
+    for dir in [payload, out, journal] { try fm.createDirectory(at: dir, withIntermediateDirectories: true) }
+    defer { try? fm.removeItem(at: stage) }
+    let source = payload.appendingPathComponent(m.files[1].storageName)
+    try data.write(to: source)
+    func rehash(_ selected: Set<Int>, _ expected: Int64) async throws {
+      let plan = WorkerPlan(hash: m.hash, magnet: "",
+        selected: m.files.filter { selected.contains($0.id) }.map(\.storageName),
+        downBPS: 0, upBPS: 0, listenPort: 0, discovery: false, publicMagnet: false, peerEncryption: .required)
+      try await TransferSession.receive(id: id, input: raw, metadata: m, selection: selected,
+        plan: plan, rehash: true) { status in
+          if status.result == "checking" { return true }
+          try require(status.result == "checked" && status.Completed == expected, "v2 IPC rehash")
+          return false
+      }
+    }
+    try await rehash([1], 65546)
+    try VerifiedExport.run(metadata: m, selected: [1], staging: stage, privateRoot: journal,
+      destination: out, outputName: "Partial") { _ in }
+    try require(try fm.contentsOfDirectory(atPath: out.appendingPathComponent("Partial").path) == ["b"],
+      "v2 exported an unselected neighbour")
+    try Data("abc".utf8).write(to: payload.appendingPathComponent(m.files[0].storageName))
+    let all: Set<Int> = [0, 1, 2]
+    try await rehash(all, 65549)
+    var damaged = data
+    damaged[damaged.count - 1] ^= 1
+    try damaged.write(to: source)
+    try await rehash(all, 65539)
+    do {
+      try VerifiedExport.run(metadata: m, selected: all, staging: stage, privateRoot: journal,
+        destination: out, id: id) { _ in }
+      throw TransferError("v2 published damaged staging")
+    } catch where VerifiedExport.requiresStagingRecheck(error) {}
+    try data.write(to: source)
+    try VerifiedExport.run(metadata: m, selected: all, staging: stage, privateRoot: journal,
+      destination: out, id: id) { _ in }
+    guard let receipt = try ExportReceipt.read(ExportReceipt.location(journal, id)) else {
+      throw TransferError("missing v2 receipt")
+    }
+    let saved = try SavedSeedSource(m, receipt: receipt, directory: out)
+    #if SUIMYAKU_CHECKS || FD_CHECKS
+      try require(try saved.read(piece: 0, offset: 0, count: 3) == Data("abc".utf8)
+        && saved.read(piece: 3, offset: 0, count: 10) == data.suffix(10), "v2 seed short pieces")
+      try expectError("seeded gap") { _ = try saved.read(piece: 0, offset: 3, count: 1) }
+    #endif
+    #if SUIMYAKU_CHECKS
+      let queue = TransferQueue(root: root.appendingPathComponent("pure-queue"))
+      try queue.applySettings(QueueSettings(discovery: false))
+      queue.magnetFixture = raw
+      let ticket = try await queue.importMagnet(link)
+      try await wait(queue, id: ticket) { $0.phase == .configure && !queue.hasWorkers }
+      let input = root.appendingPathComponent("pure.torrent")
+      try raw.write(to: input)
+      try require(try await queue.importTorrent(input) == ticket, "duplicate v2 torrent")
+      try require(try await queue.importMagnet(link) == ticket, "duplicate v2 magnet")
+      try require(queue.job(ticket)?.hash == hash, "v2 queue lost full hash")
+      try await queue.remove(ticket, staging: true)
+    #endif
+    print("OK: v2 identity, layers, FD rehash, gap, partial export, corruption recovery and seed")
+  }
+
   @MainActor static func checkHybrid(_ root: URL) async throws {
     let fm = FileManager.default
     let data = Data((0..<65546).map { UInt8(truncatingIfNeeded: $0 / 17) })
     let raw = alignedHybrid(data)
+    try await checkV2(root, hybrid: raw, data: data)
     let m = try TorrentMetadata(raw)
     try require(m.hasV2PieceHashes && m.selectableFiles.map(\.id) == [0, 2, 3], "hybrid layout")
     let missing = alignedHybrid(data, layers: false)

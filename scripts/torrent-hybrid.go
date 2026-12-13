@@ -42,3 +42,20 @@ func (t *Torrent) suimyakuHashHybrid(p Piece) (correct bool, peers map[bannableA
 	correct = v1OK && v2OK
 	return
 }
+
+// Metadata sessions never open storage. The engine installs an entire file's
+// layer under one lock after checking its root. Check the first piece of each
+// file rather than serializing the metainfo at every poll.
+func (t *Torrent) SuimyakuLayersReady() bool {
+	t.rLockDomain()
+	defer t.rUnlockDomain()
+	if !t.haveInfo() || !t.info.HasV2() {
+		return false
+	}
+	for _, f := range *t.files {
+		if f.Length() > t.info.PieceLength && t.pieces[f.BeginPieceIndex()].hashV2 == nil {
+			return false
+		}
+	}
+	return true
+}

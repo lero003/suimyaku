@@ -250,7 +250,7 @@ struct MagnetInput {
   }
 
   init(_ input: String) throws {
-    let error = TransferError("v1のInfoHashを含む有効なMagnetリンクを入力してください。")
+    let error = TransferError("v1またはv2のInfoHashを含む有効なMagnetリンクを入力してください。")
     guard input.utf8.count <= 16 * 1024 else { throw TransferError("Magnetリンクは16 KiB以内で入力してください。") }
     guard let c = URLComponents(string: input), c.scheme?.lowercased() == "magnet"
     else { throw TransferError("magnet:? で始まるリンクを入力してください。") }
@@ -260,9 +260,6 @@ struct MagnetInput {
     let topics = (c.queryItems ?? []).filter { $0.name == "xt" }.compactMap(\.value)
     let hashes = topics.filter { $0.lowercased().hasPrefix("urn:btih:") }
     let v2 = topics.map { $0.lowercased() }.filter { $0.hasPrefix("urn:btmh:") }
-    if hashes.isEmpty, !v2.isEmpty {
-      throw TransferError("v2のみのリンクには対応していません。v1のInfoHash（btih）を含むリンクが必要です。")
-    }
     if let topic = v2.first {
       let prefix = "urn:btmh:1220"
       let digest = String(topic.dropFirst(prefix.count))
@@ -273,12 +270,26 @@ struct MagnetInput {
     } else {
       v2Hash = nil
     }
-    guard hashes.count == 1 else { throw error }
-    let raw = String(hashes[0].dropFirst(9)).lowercased()
+    if hashes.isEmpty, let v2Hash {
+      hash = v2Hash
+    } else {
+      guard hashes.count == 1 else { throw error }
+      hash = try Self.decodeV1(String(hashes[0].dropFirst(9)).lowercased(), error: error)
+    }
+    let display = (c.queryItems ?? []).first { $0.name == "dn" }?.value ?? ""
+    guard display.utf8.count <= 255,
+      !display.unicodeScalars.contains(where: {
+        CharacterSet.controlCharacters.contains($0) || $0.properties.isBidiControl
+      })
+    else { throw TransferError("Magnetの表示名に使用できない文字または長さです。") }
+    name = display.isEmpty ? hash : display
+  }
+
+  private static func decodeV1(_ raw: String, error: TransferError) throws -> String {
     if raw.utf8.count == 40,
       raw.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
     {
-      hash = raw
+      return raw
     } else if raw.utf8.count == 32 {
       var result = Data()
       var bits = 0
@@ -294,16 +305,8 @@ struct MagnetInput {
           buffer &= (1 << bits) - 1
         }
       }
-      hash = hex(result)
-    } else {
-      throw error
+      return hex(result)
     }
-    let display = (c.queryItems ?? []).first { $0.name == "dn" }?.value ?? ""
-    guard display.utf8.count <= 255,
-      !display.unicodeScalars.contains(where: {
-        CharacterSet.controlCharacters.contains($0) || $0.properties.isBidiControl
-      })
-    else { throw TransferError("Magnetの表示名に使用できない文字または長さです。") }
-    name = display.isEmpty ? hash : display
+    throw error
   }
 }
