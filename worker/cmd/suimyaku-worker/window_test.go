@@ -124,6 +124,68 @@ func windowWait(t *testing.T, condition func() bool) {
 	}
 }
 
+// No status poll or recovery boost. Observe the first actual wire request.
+func firstWindowRequest(t *testing.T, c net.Conn, reader *pp.Decoder) pp.Message {
+	t.Helper()
+	c.SetReadDeadline(time.Now().Add(time.Second))
+	for {
+		var m pp.Message
+		if err := reader.Decode(&m); err != nil {
+			t.Fatal(err)
+		}
+		if m.Type == pp.Request {
+			if m.Length != 16<<10 {
+				t.Fatal(m)
+			}
+			return m
+		}
+	}
+}
+
+func TestUnavailableWindow(t *testing.T) {
+	t.Run("rare-selected", func(t *testing.T) {
+		tr, _, _ := windowReceiver(t, 193)
+		tr.DownloadPieces(0, 64)
+		tr.DownloadPieces(65, 193)
+		windowPeer(t, tr, 65, 129, false)
+		windowWait(t, func() bool {
+			h, _ := tr.SuimyakuAvailable()
+			return h != nil && h.GetCardinality() == 64
+		})
+		// 0..63 absent, 64 unselected, 65..128 common, 129..192 rare.
+		c, reader := windowPeer(t, tr, 64, 193, true)
+		if m := firstWindowRequest(t, c, reader); m.Index < 129 || m.Index >= 193 {
+			t.Fatal(m)
+		}
+	})
+	t.Run("late-have", func(t *testing.T) {
+		tr, _, _ := windowReceiver(t, 258)
+		tr.DownloadPieces(0, 257)
+		c, reader := windowPeer(t, tr, 257, 258, true)
+		windowWait(t, func() bool {
+			peers := tr.PeerConns()
+			return len(peers) == 1 && peers[0].Stats().RemotePieceCount == 1
+		})
+		if _, err := c.Write((pp.Message{Type: pp.Have, Index: 256}).MustMarshalBinary()); err != nil {
+			t.Fatal(err)
+		}
+		m := firstWindowRequest(t, c, reader)
+		if m.Index != 256 {
+			t.Fatal(m)
+		}
+		if _, err := c.Write((pp.Message{Type: pp.Piece, Index: m.Index, Begin: m.Begin, Piece: make([]byte, m.Length)}).MustMarshalBinary()); err != nil {
+			t.Fatal(err)
+		}
+		windowWait(t, func() bool { s := tr.Stats(); return s.BytesReadUsefulData.Int64() == 16<<10 })
+	})
+	t.Run("seed", func(t *testing.T) {
+		tr, _, _ := windowReceiver(t, 192)
+		tr.DownloadPieces(0, 192)
+		c, reader := windowPeer(t, tr, 0, 192, true)
+		firstWindowRequest(t, c, reader)
+	})
+}
+
 func TestPartialWindow(t *testing.T) {
 	tr, held, peak := windowReceiver(t, 128)
 	tr.DownloadPieces(0, 64)
@@ -481,12 +543,24 @@ func checkIdlePeer(t *testing.T, mode string, limitDuringDelay bool) {
 	idle.enable(cfg)
 	tr, _, _ := configuredReceiver(t, cfg, 128, mode, 0)
 	tr.DownloadPieces(0, 128)
-	back, reader := windowPeer(t, tr, 64, 128, true)
+	// Advertise both halves before granting permission. Otherwise the back
+	// peer can start immediately while the front half has no source.
+	back, reader := windowPeer(t, tr, 64, 128, false)
+	front, requests := windowPeer(t, tr, 0, 64, false)
+	windowWait(t, func() bool {
+		h, sources := tr.SuimyakuAvailable()
+		return len(sources) == 0 && h == nil
+	})
+	if _, err := back.Write((pp.Message{Type: pp.Unchoke}).MustMarshalBinary()); err != nil {
+		t.Fatal(err)
+	}
 	windowWait(t, func() bool {
 		h, sources := tr.SuimyakuAvailable()
 		return len(sources) == 1 && h != nil && h.GetCardinality() == 64
 	})
-	front, requests := windowPeer(t, tr, 0, 64, true)
+	if _, err := front.Write((pp.Message{Type: pp.Unchoke}).MustMarshalBinary()); err != nil {
+		t.Fatal(err)
+	}
 	data := make([]byte, 16<<10)
 	var sent [64]int
 	for {
@@ -564,20 +638,21 @@ func checkIdlePeer(t *testing.T, mode string, limitDuringDelay bool) {
 	}
 }
 
-// If the prefix arrives first, the unavailable tail fills the request
-// window. The second bitfield changes the order but only wakes its owner.
+// A tail beyond the 256 extra candidates still fills the request window.
+// The second bitfield changes the order but only wakes its owner.
 func TestIdlePrefixFirst(t *testing.T) {
 	cfg := fixtureConfig(t.TempDir(), false)
 	var idle idleRefresh
 	idle.enable(cfg)
-	tr, held, _ := configuredReceiver(t, cfg, 192, "standard", 0)
-	tr.DownloadPieces(0, 192)
+	const pieces = 64 + 256 + 64
+	tr, held, _ := configuredReceiver(t, cfg, pieces, "standard", 0)
+	tr.DownloadPieces(0, pieces)
 	front, reader := windowPeer(t, tr, 0, 64, true)
 	windowWait(t, func() bool {
 		h, sources := tr.SuimyakuAvailable()
 		return len(sources) == 1 && h != nil && h.GetCardinality() == 64
 	})
-	windowPeer(t, tr, 64, 192, true)
+	windowPeer(t, tr, 64, pieces, true)
 	windowWait(t, func() bool {
 		h, sources := tr.SuimyakuAvailable()
 		return len(sources) == 2 && h == nil

@@ -2,6 +2,8 @@
 
 ## 初回受信と検証後の待ち時間
 
+この節は `4d6063b` までの測定。後述の[要求候補の変更](#一部だけを持つピアへの初回要求)は含まない。
+
 1 MiBのピースを192個、複数のTCPピアが分担して送った。下りは無制限で、各ピアが送れる範囲に重なりはない。従来は、検証で受信枠が空いた後、待機中の相手への要求を次の状態確認で見直していた。開発版では[エンジン](../scripts/torrent-window.go)が検証完了を知らせ、[ワーカー](../worker/cmd/suimyaku-worker/performance.go)が50 ms分をまとめて見直す。既存の状態確認でも再評価できる。
 
 ### 2ピアが先頭64 MiBと後続128 MiBを分担
@@ -63,14 +65,14 @@
 
 macOS 26実機、長時間運転、物理ドライブの取り外し、手動の画面確認、ブラウザーE2E、配布用署名と公証は実施していない。
 
-## 再現手順
+## 検証通知の再現手順
 
-GoのモジュールキャッシュがあるMacで、リポジトリのルートから実行する。以下の手順では変更前と、初回受信前の見直しを含む現在のコードを比較する。比較用アプリは同じ試験用IDを使うため、同時に起動しない。
+GoのモジュールキャッシュがあるMacで、リポジトリのルートから実行する。以下の手順では変更前と、初回受信前の見直しを含む当時のコードを比較する。比較用アプリは同じ試験用IDを使うため、同時に起動しない。
 
 ```sh
 export GOPROXY=off GOTOOLCHAIN=local
 old=$(python3 -B scripts/benchmark/build.py 10b7ffb --io)
-new=$(python3 -B scripts/benchmark/build.py current --io)
+new=$(python3 -B scripts/benchmark/build.py 4d6063b --io)
 for round in $(seq 1 10); do
   first="$old"
   second="$new"
@@ -82,3 +84,50 @@ done
 ```
 
 2ピアの比較ではループ内の `--sources 4` を `--sources 2 --window --delay-ms 10 --rate 96` に置き換える。「高」を試すときは `--high` を追加する。
+
+## 一部だけを持つピアへの初回要求
+
+選択した448 MiBのうち先頭256 MiBを送れるピアを1つだけ接続した。残り192 MiBの保有者はいない。変更前は保有者のいないピースが要求候補の先頭に並び、64 MiBの枠が埋まった。ワーカーが失速を検出して優先度を変えるまで、ピアに要求が届かなかった。
+
+[変更後のエンジン](../scripts/worker-go.py)は、保有者がいない未受信ピースを探索1回につき最大256個飛ばす。部分受信と検証中のデータは従来どおり扱う。ピース長は1 MiB。上記と同じMac、Private、ローカルTCP、負荷「標準」、下り無制限で測定した。各比較で実行順を交互に入れ替え、各条件10回。括弧内は最悪値。
+
+| 比較 | 条件 | 保有通知から初回要求まで（ms） | 1秒以上待った回数 | 設定開始から256 MiB受信確認まで（秒） |
+| --- | --- | ---: | ---: | ---: |
+| 通常のワーカー | 直前の開発版 `4d6063b` | 1,619.33（1,663.35） | 10/10 | 2.673（2.743） |
+| 通常のワーカー | 今回の変更後 | 0.22（0.28） | 0/10 | 1.020（1.124） |
+| エンジンのみ交換 | 無改変のanacrolix/torrent | 1,637.68（1,648.25） | 10/10 | 2.679（2.739） |
+| エンジンのみ交換 | 水脈の改変あり | 0.24（0.27） | 0/10 | 1.028（1.123） |
+
+初回要求は試験ピアがBITFIELDを送った直後から最初のREQUESTを読んだ時点まで。全40回で入手可能な範囲を過不足なく1回ずつ送信した。256 MiBの受信確認にはアプリ側の状態確認待ちも含む。全体は未完了で、残り192 MiBの受信や保存は含まない。一部の試行はビルドや回帰試験と重なった。実回線での速度差、多数ピアでのCPU時間・起床・メモリ・FDへの影響は未測定。
+
+後半の比較では、両方のワーカーに同じ[単一ピア用の処理](../scripts/benchmark/SinglePeer.go)を使った。常に送信を許可する1ピア、全ファイル選択に限定し、保有範囲を公開APIで取得する。先行要求と複数ピアの再評価用フックを両方で外し、失速時の優先度変更は残した。ワーカーのソースが同一で、無改変側の同梱ファイル595件が上流のモジュールと一致することを確認した。改変側には既存の受信枠の制御も含む。今回の変更だけの効果は表の前半で比較できる。
+
+### 回帰試験と制約
+
+- [TCP試験](../worker/cmd/suimyaku-worker/window_test.go)で、保有者なし・選択外・複数ピアが保有する範囲が混在するときに、1ピアだけが持つ選択範囲へ先に要求した。256個の欠落に続くピースの保有通知（HAVE）からも16 KiBを受信した。両条件は変更前に1秒でタイムアウトした。全ピースを持つピアも含め、変更後は各10回成功した。
+- 320個の欠落がある試験では、追加探索の上限に達した後、別のピアが残りを補うと初回の再評価で受信できた。部分受信試験で、検証前の有用データと要求中のブロックの合計は最大64 MiBだった。
+- 通常の変更後のアプリで、末尾256 MiBだけを持つ場合と先頭512 MiBを持つ場合は取得可能な範囲を受信し、先頭256 MiBだけを選択した場合は保存まで確認した。各1回。
+- 上記と同じMacで `GOPROXY=off make -j 3 PROFILE=review check volume-checks fd-checks`、通常・試験用のGo vet、受信枠・再評価・交代の競合検査3回に合格。レビュー用アプリのローカル署名と、同梱ソースから再ビルドしたワーカーの署名前のSHA-256の一致も確認した。未実施の実機・長時間・配布試験は前節と同じ。
+
+### 初回要求の再現手順
+
+```sh
+export GOPROXY=off GOTOOLCHAIN=local
+before=$(python3 -B scripts/benchmark/build.py 4d6063b --limits)
+after=$(python3 -B scripts/benchmark/build.py current --limits)
+upstream=$(python3 -B scripts/benchmark/build.py current --limits --engine upstream)
+patched=$(python3 -B scripts/benchmark/build.py current --limits --engine patched)
+compare_pair() {
+  for round in $(seq 1 10); do
+    first="$1"
+    second="$2"
+    if [ $((round % 2)) = 0 ]; then first="$2"; second="$1"; fi
+    for app in "$first" "$second"; do
+      echo "$round $app"
+      python3 -B scripts/benchmark/window.py "$app" all || return 1
+    done
+  done
+}
+compare_pair "$before" "$after"
+compare_pair "$upstream" "$patched"
+```

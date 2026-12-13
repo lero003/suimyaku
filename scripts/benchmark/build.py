@@ -7,8 +7,8 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-# 10b7ffb includes peer replacement recovery but still relies on polling.
-IDLE_BUILDS = ("v0.9.4", "10b7ffb", "current")
+# 10b7ffb predates idle notifications. 4d6063b predates the availability scan.
+IDLE_BUILDS = ("v0.9.4", "10b7ffb", "4d6063b", "current")
 LOAD_BUILDS = ("v0.9.1", "v0.9.2", "v0.9.3", *IDLE_BUILDS)
 BUILDS = ("v0.6.0", "v0.8.0", "v0.9.0", *LOAD_BUILDS, "seed")
 
@@ -20,7 +20,37 @@ def replace(path, old, new):
     path.write_text(text.replace(old, new, 1))
 
 
-def build(which, limits=False, io=False):
+def single_peer_engine(work, engine):
+    # Both arms use the same worker, including its fallback on stalled scans.
+    # Restrict the adapter to the unchoked, single-source partial fixture.
+    replace(work / "app/Sources/SuimyakuApp.swift", "guard Bundle.main.bundleIdentifier",
+            'guard ["--all", "--wide"].contains(mode), Bundle.main.bundleIdentifier')
+    go = work / "worker/cmd/suimyaku-worker"
+    perf = go / "performance.go"
+    for line in ("cfg.SuimyakuPipeline = true", "cfg.SuimyakuIdle = r.signal", "t.SuimyakuRefreshIdle()"):
+        replace(perf, line, "")
+    for _ in range(2):
+        replace(perf, "torrent.SuimyakuSources", "trialSources")
+    replace(go / "download.go", "t.SuimyakuAvailable", "trialAvailable(t)")
+    shutil.copy(Path(__file__).with_name("SinglePeer.go"), go / "single_peer.go")
+    if engine == "upstream":
+        # Keep module version, checksum verification, build flags, source
+        # archive and temporary replace identical. Omit only the engine edits.
+        script = work / "scripts/worker-go.py"
+        text = script.read_text()
+        start = text.index('        patch(engine / "config.go"')
+        end = text.index('        if command == "source":', start)
+        script.write_text(text[:start] + text[end:])
+        notices = work / "scripts/release-notices.py"
+        text = notices.read_text()
+        start = text.index('        output.write("Suimyaku modifies')
+        end = text.index('        for (name, source, root)', start)
+        notices.write_text(text[:start] + text[end:])
+
+
+def build(which, limits=False, io=False, engine=None):
+    if engine and (which != "current" or not limits):
+        raise SystemExit("--engine requires current --limits")
     if which not in BUILDS:
         raise SystemExit("Expected one of " + ", ".join(BUILDS))
     (ROOT / ".build").mkdir(exist_ok=True)
@@ -39,6 +69,8 @@ def build(which, limits=False, io=False):
         if which not in LOAD_BUILDS:
             raise SystemExit("Limits trial requires one of " + ", ".join(LOAD_BUILDS))
         shutil.copy(Path(__file__).with_name("LimitsTrial.swift"), src / "SuimyakuApp.swift")
+        if engine:
+            single_peer_engine(work, engine)
         queue = src / "TransferQueue.swift"
         confirm = next(line for line in queue.read_text().splitlines()
                        if line.startswith("    let applied = reservations.confirm(job.id)"))
@@ -132,5 +164,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--limits", action="store_true")
     mode.add_argument("--io", action="store_true")
+    parser.add_argument("--engine", choices=("upstream", "patched"),
+                        help="Single-peer engine comparison only (current --limits, window.py all or wide)")
     args = parser.parse_args()
-    build(args.which, args.limits, args.io)
+    build(args.which, args.limits, args.io, args.engine)

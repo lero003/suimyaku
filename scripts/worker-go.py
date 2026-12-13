@@ -14,10 +14,17 @@ MODULE = "github.com/anacrolix/torrent"
 VERSION = "v1.66.0"
 
 
-def patch(path, digest, before, after):
-    if hashlib.sha256(path.read_bytes()).hexdigest() != digest or path.read_text().count(before) != 1:
-        raise SystemExit(f"Review the Suimyaku window patch for {path.name}")
-    path.write_text(path.read_text().replace(before, after))
+def patch(path, digest, before, after, *more):
+    original = path.read_bytes()
+    error = f"Review the Suimyaku window patch for {path.name}"
+    if hashlib.sha256(original).hexdigest() != digest:
+        raise SystemExit(error)
+    text = original.decode()
+    for old, new in ((before, after), *more):
+        if text.count(old) != 1:
+            raise SystemExit(error)
+        text = text.replace(old, new)
+    path.write_text(text)
 
 
 def export_source(engine, destination):
@@ -65,6 +72,18 @@ def main():
         patch(engine / "peerconn.go", "9755ce4e6889097f7ccf0c9b419e36207b095180f3ad76e16ccb1b07a73a0841",
               'if c.isLowOnRequests() {\n\t\t\t\tc.onNeedUpdateRequests("Peer.receiveChunk deleted request")',
               'if c.isLowOnRequests() || (requested && c.suimyakuRefill()) {\n\t\t\t\tc.onNeedUpdateRequests("Peer.receiveChunk deleted request")')
+        # Only extend the candidate scan. Keep storage, hash and actual block
+        # accounting intact, and bound extra work under the client lock.
+        scan = "for item := range pro.tree.Scan {"
+        request = "if t.PieceRequest(item.Key.Index) {"
+        patch(engine / "internal/request-strategy/order.go",
+              "58d13b5d9708191c24b9eedbe3185542359e422e90d4466602eee699ac16adc6",
+              scan, "live, _ := input.(interface{ SuimyakuUnavailable(int) bool })\n\tskipsLeft := 256\n\t" + scan,
+              (request, request + """
+			if live != nil && skipsLeft > 0 && live.SuimyakuUnavailable(item.Key.Index) {
+				skipsLeft--
+				continue
+			}"""))
         patch(engine / "requesting.go", "37411dbbf2bbbd257b50363dd789def3d524c605d2209d32ccb95a67109fcf03",
               "existing := t.requestingPeer(req)",
               """existing := t.requestingPeer(req)

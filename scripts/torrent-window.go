@@ -8,6 +8,14 @@ import (
 	"github.com/RoaringBitmap/roaring/v2"
 )
 
+// Called under the client lock for single-torrent request scans. A seed
+// can join or leave without updating every stored order key. Count live
+// advertisements (even from choked peers), and keep all dirty pieces charged.
+func (r requestStrategyInputSingleTorrent) SuimyakuUnavailable(i int) bool {
+	p := r.t.piece(i)
+	return len(r.t.webSeeds) == 0 && p.availability() == 0 && !p.hasDirtyChunks()
+}
+
 // Start replenishing a busy connection before the last blocks arrive.
 // Keep the engine's ramp-up, remote queue, cancellation and storage limits.
 func (c *PeerConn) suimyakuRefill() bool {
