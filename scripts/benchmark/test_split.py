@@ -12,6 +12,13 @@ import window
 
 
 class SplitTests(unittest.TestCase):
+    def test_disjoint_sources_across_byte_boundaries(self):
+        for n in (2, 4, 16):
+            fields = [run.bitfield(range(rank, run.COUNT, n)) for rank in range(n)]
+            for i in range(run.COUNT):
+                self.assertEqual([rank for rank, bits in enumerate(fields)
+                                  if bits[i // 8] & (128 >> (i % 8))], [i % n])
+
     def test_per_worker_timings(self):
         keys = [(7, 10), (8, 20)]
         report = "POLL 8 5 2.5 9.9\nPOLL 7 4 1.5 4.4"

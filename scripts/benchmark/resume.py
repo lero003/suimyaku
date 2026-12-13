@@ -1,4 +1,4 @@
-"""Alternate the same delayed-window TCP fixture on v0.9.6 and the working tree."""
+"""Alternate the same delayed-window TCP fixture on v0.9.6 and a candidate commit or working tree."""
 import argparse
 import hashlib
 import os
@@ -22,7 +22,18 @@ def build(root, binary, go, env):
     print(binary.name, "test SHA-256", hashlib.sha256(binary.read_bytes()).hexdigest(), flush=True)
 
 
-def compare(rounds):
+def extract(revision, target):
+    commit = subprocess.check_output(["git", "rev-parse", "--verify", "--end-of-options",
+                                      revision + "^{commit}"], cwd=ROOT, text=True).strip()
+    print(target.name, commit, flush=True)
+    target.mkdir()
+    archive = target.with_suffix(".tar")
+    subprocess.run(["git", "archive", "-o", archive, commit, "scripts", "worker"], cwd=ROOT, check=True)
+    subprocess.run(["tar", "-xf", archive], cwd=target, check=True)
+    return target
+
+
+def compare(rounds, revision):
     go = os.getenv("GO") or shutil.which("go") or str(ROOT / ".build/dev-go/go/bin/go")
     if "/" in go:
         go = str(Path(go).resolve())
@@ -30,14 +41,12 @@ def compare(rounds):
     (ROOT / ".build").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="resume-", dir=ROOT / ".build") as directory:
         work = Path(directory)
-        old = work / "old"
-        old.mkdir()
-        subprocess.run(["git", "archive", "-o", work / "src.tar", BASE, "scripts", "worker"], cwd=ROOT, check=True)
-        subprocess.run(["tar", "-xf", work / "src.tar"], cwd=old, check=True)
-        shutil.copyfile(ROOT / FIXTURE, old / FIXTURE)
+        old = extract(BASE, work / "old")
+        candidate = extract(revision, work / "new") if revision else ROOT
+        shutil.copyfile(candidate / FIXTURE, old / FIXTURE)
         binaries = [work / "baseline", work / "candidate"]
         build(old, binaries[0], go, env)
-        build(ROOT, binaries[1], go, env)
+        build(candidate, binaries[1], go, env)
         samples = {path: [] for path in binaries}
         for i in range(rounds):
             for path in (binaries if i % 2 == 0 else reversed(binaries)):
@@ -56,4 +65,6 @@ def compare(rounds):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=10, choices=range(1, 101), metavar="1..100")
-    compare(parser.parse_args().rounds)
+    parser.add_argument("--candidate", help="build from this commit instead of the working tree")
+    args = parser.parse_args()
+    compare(args.rounds, args.candidate)

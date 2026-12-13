@@ -32,8 +32,14 @@ class DelayedPeer(run.Peer):
                     if getattr(self.server, "watch_window", False):
                         if msg.startswith(b"\x04") and not hasattr(self.server, "first_have"):
                             self.server.first_have = time.monotonic()
+                            if getattr(self.server, "unchoke_on_have", False):
+                                if msg != struct.pack(">BI", 4, 0):
+                                    raise ValueError
+                                self.wfile.write(struct.pack(">IB", 1, 1))
                         if msg.startswith(b"\x06") and not hasattr(self.server, "first_request"):
                             self.server.first_request = time.monotonic()
+                            if gate := getattr(self.server, "release", None):
+                                gate.set()
                     if not msg.startswith(b"\x06"):
                         continue
                     index, offset, count = struct.unpack(">III", msg[1:])
@@ -80,12 +86,19 @@ if __name__ == "__main__":
     parser.add_argument("--high", action="store_true")
     parser.add_argument("--delay-ms", type=int, default=50, choices=range(0, 151), metavar="MS")
     parser.add_argument("--rate", type=int, default=48, choices=range(4, 257), metavar="MIB/S")
-    parser.add_argument("--sources", type=int, default=1, choices=(1, 2, 4))
+    parser.add_argument("--sources", type=int, default=1, choices=(1, 2, 4, 16))
     parser.add_argument("--jobs", type=int, choices=(1, 3, 8), default=1,
                         help="concurrent 192 MiB downloads, each with its own sources")
     parser.add_argument("--window", action="store_true",
                         help="split at the 64 MiB request window and time the second peer's first request")
+    parser.add_argument("--blocked", action="store_true",
+                        help="one piece then 64 choked pieces and a ready tail (three peers)")
+    parser.add_argument("--details", action="store_true", help="collect peer details in a current --inspector build")
     args = parser.parse_args()
+    if args.blocked and (args.sources != 1 or args.jobs != 1 or args.window):
+        parser.error("--blocked sets its own three sources for one job")
+    if args.details and args.jobs != 1:
+        parser.error("--details requires one job")
     if args.window and (args.sources != 2 or args.jobs != 1):
         parser.error("--window requires --sources 2 and --jobs 1")
     app = args.app.resolve()
@@ -95,17 +108,30 @@ if __name__ == "__main__":
     DelayedPeer.stop = threading.Event()
     DelayedPeer.delay, DelayedPeer.rate = args.delay_ms / 1000, args.rate * run.MIB
     options = ["--split", "--uncapped"] + (["--high"] if args.high else [])
+    if args.details:
+        options.append("--details")
     with ExitStack() as stack:
-        fixtures, peers = run.swarm(stack, args.jobs, options, args.sources, peer_class=DelayedPeer)
+        fixtures, peers = run.swarm(stack, args.jobs, options, 3 if args.blocked else args.sources, peer_class=DelayedPeer)
         stack.callback(DelayedPeer.stop.set)
+        if args.blocked:
+            front, middle, back = peers
+            for peer, indices in zip(peers, (range(1), range(1, 65), range(65, run.COUNT))):
+                peer.bits = run.bitfield(indices)
+            # Hold the tail until it sees the verified prefix. Hold the
+            # middle until the worker has actually requested the tail.
+            front.advertised_all = middle.advertised_all = back.advertised_all = threading.Barrier(3)
+            back.unchoke_on_have = True
+            middle.unchoke_after_request = back.release = threading.Event()
+            stack.callback(back.release.set)
+            back.watch_window = True
         if args.window:
             front, back = peers
             front.bits = b"\xff" * 8 + bytes(run.COUNT // 8 - 8)
             back.bits = bytes(8) + b"\xff" * (run.COUNT // 8 - 8)
             back.watch_window = True
         run.sample(app, fixtures, peers, True, options)
-        if args.window:
+        if args.window or args.blocked:
             if (back.connections != 1 or not hasattr(back, "first_have")
                     or not hasattr(back, "first_request") or back.first_request < back.first_have):
-                raise SystemExit("Second peer was not waiting for verification")
+                raise SystemExit("Tail peer was not waiting for verification")
             print("first HAVE to first request ms", round((back.first_request - back.first_have) * 1000, 3))

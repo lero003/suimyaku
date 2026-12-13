@@ -61,9 +61,20 @@ class Peer(socketserver.StreamRequestHandler):
             self.server.wait_start = time.monotonic()
             if stop.wait(75):
                 return
+        if barrier := getattr(self.server, "advertised_all", None):
+            try:
+                barrier.wait(10)
+            except threading.BrokenBarrierError:
+                self.server.wrong.set()
+                return
+        if gate := getattr(self.server, "unchoke_after_request", None):
+            if not gate.wait(20):
+                self.server.wrong.set()
+                return
         if getattr(self.server, "delayed", False):
             time.sleep(14)
-        self.wfile.write(struct.pack(">IB", 1, 1))
+        if not getattr(self.server, "unchoke_on_have", False):
+            self.wfile.write(struct.pack(">IB", 1, 1))
         self.send_blocks()
 
     def send_blocks(self):
@@ -236,6 +247,14 @@ def sample(app, fixtures, peers, hidden, options):
     if (not {"start", "ready", "done"} <= marks.keys() or starts.keys() != ends.keys()
             or len(starts) != jobs or any(not p.sent for p in peers) or sum(p.sent for p in peers) < jobs * COUNT * MIB):
         raise SystemExit("Incomplete transfer")
+    windows = [line.split()[1:] for line in output.splitlines() if line.startswith("WINDOW ")]
+    if windows or "--details" in options:
+        if len(windows) != 1:
+            raise SystemExit("Expected one --inspector worker")
+        count, wait = map(int, windows[0])
+        if count < 0 or wait < 0 or (count > 0) != ("--details" in options):
+            raise SystemExit("Unexpected inspector state")
+        print("window snapshots", count, "read lock wait ns", wait)
     if "--split" in options:
         covered, duplicates = check_split(peers)
         if covered != jobs * COUNT * MIB:
@@ -354,6 +373,13 @@ def run(app, hidden=False, jobs=1, options=(), sources=1):
         sample(app, fixtures, peers, hidden, options)
 
 
+def bitfield(indices):
+    bits = bytearray(COUNT // 8)
+    for i in indices:
+        bits[i // 8] |= 128 >> (i % 8)
+    return bytes(bits)
+
+
 def swarm(stack, jobs, options, sources, inbound=False, peer_class=Peer):
     fixtures, peers = [], []
     for index in range(jobs):
@@ -381,7 +407,7 @@ def swarm(stack, jobs, options, sources, inbound=False, peer_class=Peer):
                 peer.blocks = {}
                 peer.wrong = threading.Event()
                 peer.lock = threading.Lock()
-                peer.bits = bytes([sum(128 >> i for i in range(rank, 8, sources))]) * (COUNT // 8)
+                peer.bits = bitfield(range(rank, COUNT, sources))
             if "--tail" in options:
                 if peer is prefix:
                     peer.bits = bytes([255]) * 32 + bytes((COUNT - 256) // 8)

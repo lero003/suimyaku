@@ -49,7 +49,7 @@ def single_peer_engine(work, engine):
         notices.write_text(text[:start] + text[end:])
 
 
-def build(which, limits=False, io=False, engine=None):
+def build(which, limits=False, io=False, engine=None, inspector=False):
     if engine and (which != "current" or not limits):
         raise SystemExit("--engine requires current --limits")
     if which not in BUILDS:
@@ -102,6 +102,30 @@ def build(which, limits=False, io=False, engine=None):
         bundle = "dev.suimyaku.limitsbench"
     makefile.write_text(makefile.read_text().replace("dev.suimyaku.review", bundle))
     go = work / "worker/cmd/suimyaku-worker"
+    if inspector:
+        if which != "current":
+            raise SystemExit("Inspector trial requires current")
+        # Both arms run offscreen. Toggle only queue detail collection, without
+        # forcing diagnostics on as the separate --io build does.
+        replace(src / "Trial.swift", 'markTrial("start")', '''queue.setPresentation(visible: true,
+      peerDetail: CommandLine.arguments.contains("--details") ? trials[0].0 : nil)
+    markTrial("start")''')
+        engine = work / "scripts/torrent-window.go"
+        replace(engine, "package torrent", 'package torrent\nimport trialTime "time"')
+        replace(engine, "func (t *Torrent) SuimyakuWindow()", """var TrialWindowCount, TrialWindowWaitNS int64
+func (t *Torrent) SuimyakuWindow()""")
+        replace(engine, "choked int) {\n\tt.rLockDomain()", """choked int) {
+    started := trialTime.Now()
+    t.rLockDomain()
+    TrialWindowWaitNS += trialTime.Since(started).Nanoseconds()
+    TrialWindowCount++""")
+        replace(go / "download.go", "type jobStatus struct {", "type jobStatus struct {\n TrialWindows, TrialWaitNS int64")
+        replace(go / "download.go", 'status.Result = "ready"', """status.Result = "ready"
+            status.TrialWindows, status.TrialWaitNS = torrent.TrialWindowCount, torrent.TrialWindowWaitNS""")
+        replace(src / "TransferSession.swift", "let Peers: Int", "let TrialWindows, TrialWaitNS: Int?\n  let Peers: Int")
+        replace(src / "TransferSession.swift", "case PeerAddresses,", "case TrialWindows, TrialWaitNS, PeerAddresses,")
+        replace(src / "TransferQueue.swift", 'markTrial("ready")',
+                'markTrial("ready")\n      print("WINDOW", status.TrialWindows ?? -1, status.TrialWaitNS ?? -1)')
     if io:
         if which not in LOAD_BUILDS:
             raise SystemExit("I/O trial requires one of " + ", ".join(LOAD_BUILDS))
@@ -196,7 +220,8 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--limits", action="store_true")
     mode.add_argument("--io", action="store_true")
+    mode.add_argument("--inspector", action="store_true")
     parser.add_argument("--engine", choices=("upstream", "patched"),
                         help="Single-peer engine comparison only (current --limits, window.py all or wide)")
     args = parser.parse_args()
-    build(args.which, args.limits, args.io, args.engine)
+    build(args.which, args.limits, args.io, args.engine, args.inspector)
