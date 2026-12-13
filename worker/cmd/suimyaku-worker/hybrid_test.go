@@ -23,13 +23,14 @@ import (
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/bencode"
 	"github.com/anacrolix/torrent/metainfo"
+	"github.com/anacrolix/torrent/mse"
 	pp "github.com/anacrolix/torrent/peer_protocol"
 )
 
 // A tracker result alone doesn't prove that the client actually speaks to
 // the corresponding swarm. This peer rejects a wrong initial wire hash.
 func TestHybridSwarm(t *testing.T) {
-	for _, route := range []string{"v1", "v2", "both", "upgrade", "no-layers", "conflict"} {
+	for _, route := range []string{"v1", "v2", "both", "upgrade", "no-layers", "conflict", "reverse", "corrupt", "mse-enabled", "mse-required"} {
 		t.Run(route, func(t *testing.T) { checkHybridSwarm(t, route) })
 	}
 }
@@ -48,6 +49,18 @@ func checkHybridSwarm(t *testing.T, route string) {
 	if route == "no-layers" {
 		layers = nil
 	}
+	conflict := route == "conflict" || route == "reverse"
+	encryption := encryptionDisabled
+	switch route {
+	case "mse-required":
+		encryption = encryptionRequired
+	case "mse-enabled":
+		encryption = encryptionEnabled
+	case "reverse":
+		// The v2 root and piece layer still match, but v1 contradicts them.
+		info.Pieces[len(info.Pieces)-1] ^= 1
+	}
+	v2Only := route == "v2" || conflict || encryption != encryptionDisabled
 	if route == "conflict" {
 		// Valid v1 payload and valid v2 layer, describing different bytes.
 		other := bytes.Clone(payload)
@@ -89,7 +102,7 @@ func checkHybridSwarm(t *testing.T, route string) {
 			return
 		}
 		var peers string
-		if route == "both" || (ih == v2) == (route == "v2" || route == "conflict") {
+		if route == "both" || (ih == v2) == v2Only {
 			peers = string(peer)
 		}
 		reply, _ := bencode.Marshal(map[string]any{"interval": 60, "peers": peers})
@@ -102,7 +115,7 @@ func checkHybridSwarm(t *testing.T, route string) {
 		t.Fatal(err)
 	}
 	name := keyedPath(fixtureName)
-	plan := downloadPlan{Socks5Port: new(uint16), PeerEncryption: encryptionDisabled, Hash: mi.HashInfoBytes().HexString(), Selected: []string{name}, Resume: true}
+	plan := downloadPlan{Socks5Port: new(uint16), PeerEncryption: encryption, Hash: mi.HashInfoBytes().HexString(), Selected: []string{name}, Resume: true}
 	planBytes, err := json.Marshal(plan)
 	if err != nil {
 		t.Fatal(err)
@@ -116,6 +129,14 @@ func checkHybridSwarm(t *testing.T, route string) {
 	// Only the final piece is missing. No other source exists.
 	if _, err := out.Write(payload[:65536]); err != nil {
 		t.Fatal(err)
+	}
+	if route == "corrupt" {
+		// Existing bytes fail both hashes. Resume must fetch the tail again.
+		tail := bytes.Clone(payload[65536:])
+		tail[0] ^= 1
+		if _, err := out.Write(tail); err != nil {
+			t.Fatal(err)
+		}
 	}
 	broker := startFDStore(t, 1, []*os.File{out}, 2)
 	input := transferInput{plan: planBytes, torrent: encoded.Bytes(), broker: broker.socket}
@@ -141,7 +162,7 @@ func checkHybridSwarm(t *testing.T, route string) {
 			t.Fatal(err)
 		}
 		if status.Result == "ready" || status.Result == "hybridMismatch" {
-			if !sent || (status.Result == "hybridMismatch") != (route == "conflict") {
+			if !sent || (status.Result == "hybridMismatch") != conflict {
 				t.Fatal(status.Result)
 			}
 			data, err := os.ReadFile(out.Name())
@@ -164,12 +185,24 @@ func checkHybridSwarm(t *testing.T, route string) {
 			}
 			defer c.Close()
 			c.SetDeadline(time.Now().Add(5 * time.Second))
+			var wire io.ReadWriter = c
+			if encryption != encryptionDisabled {
+				// The receiver knows only the v2 secret. Require an encrypted
+				// stream through the actual BitTorrent request and piece.
+				var method mse.CryptoMethod
+				wire, method, err = mse.ReceiveHandshake(ctx, c,
+					func(yield func([]byte) bool) { yield(sha[:20]) },
+					func(offered mse.CryptoMethod) mse.CryptoMethod { return offered & mse.CryptoMethodRC4 })
+				if err != nil || method != mse.CryptoMethodRC4 {
+					t.Fatal("v2 MSE handshake", method, err)
+				}
+			}
 			var hello [68]byte
-			if _, err := io.ReadFull(c, hello[:]); err != nil {
+			if _, err := io.ReadFull(wire, hello[:]); err != nil {
 				t.Fatal(err)
 			}
 			ih := string(hello[28:48])
-			if !(ih == v1 && (route == "both" || route == "v1" || route == "upgrade" || route == "no-layers") || ih == v2 && (route == "both" || route == "v2" || route == "conflict")) {
+			if (ih != v1 && ih != v2) || (route != "both" && (ih == v2) != v2Only) {
 				t.Fatal("wrong handshake")
 			}
 			upgrade := hello[27]&0x10 != 0
@@ -181,15 +214,15 @@ func checkHybridSwarm(t *testing.T, route string) {
 			}
 			clear(hello[20:28])
 			copy(hello[48:], bytes.Repeat([]byte{7}, 20))
-			if _, err = c.Write(hello[:]); err != nil {
+			if _, err = wire.Write(hello[:]); err != nil {
 				t.Fatal(err)
 			}
 			for _, m := range []pp.Message{{Type: pp.Bitfield, Bitfield: []bool{false, false, true}}, {Type: pp.Unchoke}} {
-				if _, err = c.Write(m.MustMarshalBinary()); err != nil {
+				if _, err = wire.Write(m.MustMarshalBinary()); err != nil {
 					t.Fatal(err)
 				}
 			}
-			decoder := pp.Decoder{R: bufio.NewReader(c), MaxLength: 1 << 20}
+			decoder := pp.Decoder{R: bufio.NewReader(wire), MaxLength: 1 << 20}
 			for {
 				var m pp.Message
 				if err := decoder.Decode(&m); err != nil {
@@ -201,7 +234,7 @@ func checkHybridSwarm(t *testing.T, route string) {
 				if m.Index != 2 || m.Begin != 0 || int(m.Length) != len(payload)-65536 {
 					t.Fatal(m)
 				}
-				_, err = c.Write((pp.Message{Type: pp.Piece, Index: 2, Piece: payload[65536:]}).MustMarshalBinary())
+				_, err = wire.Write((pp.Message{Type: pp.Piece, Index: 2, Piece: payload[65536:]}).MustMarshalBinary())
 				if err != nil {
 					t.Fatal(err)
 				}

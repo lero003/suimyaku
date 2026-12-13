@@ -22,17 +22,23 @@ func (t *Torrent) suimyakuHashHybrid(p Piece) (correct bool, peers map[bannableA
 		return
 	}
 	t.countBytesHashed(padding)
-	if !bytes.Equal(v1.materialize().Sum(nil), p.v1HashBytes()) {
-		return // Normal incomplete or corrupt piece. The engine can retry.
-	}
+	v1OK := bytes.Equal(v1.materialize().Sum(nil), p.v1HashBytes())
+	var v2OK bool
 	if hash := p.state().hashV2; hash != nil {
-		correct = bytes.Equal(v2.SumMinLength(nil, int(t.info.PieceLength)), hash[:])
-	} else if !p.hasPieceLayer() && p.numFiles() == 1 {
-		root := p.mustGetOnlyFile().piecesRoot
-		correct = root.Ok && bytes.Equal(v2.Sum(nil), root.Value[:])
+		v2OK = bytes.Equal(v2.SumMinLength(nil, int(t.info.PieceLength)), hash[:])
+	} else if !p.hasPieceLayer() && p.numFiles() == 1 && p.mustGetOnlyFile().piecesRoot.Ok {
+		root := p.mustGetOnlyFile().piecesRoot.Value
+		v2OK = bytes.Equal(v2.Sum(nil), root[:])
+	} else {
+		// Dual mode requires an authenticated v2 hash for every piece.
+		t.cl.config.SuimyakuHybridMismatch()
+		return
 	}
-	if !correct {
+	// Both failing is ordinary corruption. Retrying bytes that match exactly
+	// one authenticated hash cannot resolve a contradictory hybrid.
+	if v1OK != v2OK {
 		t.cl.config.SuimyakuHybridMismatch()
 	}
+	correct = v1OK && v2OK
 	return
 }

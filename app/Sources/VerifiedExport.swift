@@ -194,6 +194,9 @@ enum VerifiedExport {
     for range in pieces.rangeView {
       var pos = Int64(range.lowerBound) * m.pieceLength
       for piece in range {
+        // Hybrid files start on piece boundaries, so at most one non-empty
+        // file ends here. Its final v1 piece may still have padding to hash.
+        var pendingRoot: Data?
         var digest = Insecure.SHA1()
         var remaining = min(m.pieceLength, m.size - pos)
         while remaining > 0 {
@@ -245,16 +248,19 @@ enum VerifiedExport {
             remaining -= Int64(n)
           }
           if selectedFile && cursor == f.length {
-            if let root = f.piecesRoot {
-              guard var tree = merkle else { throw missing }
-              try tree.verify(root)
-            }
+            pendingRoot = f.piecesRoot
             expected[f.id] = sourceHash.finalize()
           }
         }
         let offset = piece * 20
         guard digest.finalize().elementsEqual(m.hashes[offset..<(offset + 20)]) else {
           throw missing
+        }
+        // A damaged snapshot needs a staging recheck, even if its Merkle
+        // root also fails. Report conflicting metadata only after v1 passed.
+        if let pendingRoot {
+          guard var tree = merkle else { throw missing }
+          try tree.verify(pendingRoot)
         }
         verified += 1
         let now = ContinuousClock.now
