@@ -56,6 +56,7 @@ func (c *ioCounters) report(out *performance) {
 }
 
 type diagnostics struct {
+	session          uint64
 	io               ioCounters
 	timeouts, denied atomic.Int64
 	previous         map[*torrent.PeerConn]int64
@@ -401,7 +402,10 @@ func (r *requestRecovery) poll(now time.Time, bytes int64, limit, first int, spa
 	}
 	if r.early {
 		r.early = false
-		if have == nil || have.IsEmpty() || int(have.GetCardinality()) > r.earlyMax || (bytes > 0 && len(sources) == 0) {
+		// Aggregating peer bitmaps releases the engine lock. Recheck the
+		// counter, pending requests, permission and limiter before promoting.
+		if have == nil || have.IsEmpty() || int(have.GetCardinality()) > r.earlyMax ||
+			(bytes > 0 && (len(sources) == 0 || !t.SuimyakuCanResume(bytes))) {
 			r.next = r.next.Add(stall - page)
 			return 0
 		}

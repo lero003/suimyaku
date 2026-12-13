@@ -53,6 +53,7 @@ struct WorkerStatus: Decodable, Sendable {
   var SampleNS: Int64?
   var exchange: ClosedRange<SuspendingClock.Instant>?
   var resolved: Data?
+  var peerSession: UInt64?  // Local request context, never decoded from a reply.
 
   enum CodingKeys: String, CodingKey {
     case version, jobID, result, Completed, Uploaded, Downloaded, Peers
@@ -105,7 +106,7 @@ enum TransferSession {
   static func receive(
     id: UUID, input: Data?, metadata: TorrentMetadata?, selection: Set<Int>, plan: WorkerPlan, rehash: Bool = false,
     seed: SavedSeedSource? = nil, poll: WorkerPoll? = nil,
-    statusOptions: @Sendable () async -> (WorkerLimits?, Bool) = { (nil, false) },
+    statusOptions: @Sendable () async -> (WorkerLimits?, UInt64?) = { (nil, nil) },
     update: @Sendable (WorkerStatus) async throws -> Bool
   ) async throws {
     struct Command: Encodable {
@@ -114,6 +115,7 @@ enum TransferSession {
       let planBytes, torrentBytes: Int
       let limits: WorkerLimits?
       let includePeers: Bool?
+      let peerSession: UInt64?
     }
     let shared = try shared
     let key = id.uuidString.lowercased()
@@ -151,11 +153,11 @@ enum TransferSession {
           cursor = try await BlockingIO.run { _ in try seed.checkFiles(from: start) }
           try Task.checkCancellation()
         }
-        let (limits, details) = initial || rehash ? (nil, false) : await statusOptions()
+        let (limits, details) = initial || rehash ? (nil, nil) : await statusOptions()
         let command = Command(
           op: op, jobID: key, planBytes: initial ? encoded.count : 0,
           torrentBytes: initial ? (input?.count ?? 0) : 0,
-          limits: limits == lastLimits ? nil : limits, includePeers: details ? true : nil)
+          limits: limits == lastLimits ? nil : limits, includePeers: details != nil ? true : nil, peerSession: details)
         if let limits { lastLimits = limits }
         let requested = SuspendingClock.now
         let (status, body) = try await socket.exchange(
@@ -164,6 +166,7 @@ enum TransferSession {
           try response.expectedBytes(job: key, magnet: magnet)
         }
         var reply = status
+        reply.peerSession = details
         reply.exchange = requested...SuspendingClock.now
         if !body.isEmpty { reply.resolved = body }
         if magnet {

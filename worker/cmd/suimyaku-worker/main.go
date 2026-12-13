@@ -31,6 +31,7 @@ func (b bandwidth) valid() bool {
 }
 
 type request struct {
+	PeerSession  uint64     `json:"peerSession,omitempty"`
 	IncludePeers bool       `json:"includePeers,omitempty"`
 	Limits       *bandwidth `json:"limits,omitempty"`
 	Version      int        `json:"version"`
@@ -61,7 +62,7 @@ func readRequest(reader *bufio.Reader) (request, error) {
 		req.Version != 1 || !jobIDPattern.MatchString(req.JobID) {
 		return req, errProtocol
 	}
-	if (req.IncludePeers && req.Op != "status") || (req.Limits != nil && (req.Op != "status" || !req.Limits.valid())) {
+	if (req.PeerSession != 0 && !req.IncludePeers) || (req.IncludePeers && req.Op != "status") || (req.Limits != nil && (req.Op != "status" || !req.Limits.valid())) {
 		return request{}, errProtocol
 	}
 	if req.Op == "download" || req.Op == "rehash" || req.Op == "seed" {

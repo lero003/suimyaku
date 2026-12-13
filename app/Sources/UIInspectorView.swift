@@ -653,6 +653,7 @@ struct NetworkPerformanceCard: View {
         if !seeding { Text("適用中の下り上限　\(limit(data.Down))") }
         Text("適用中の上り上限　\(limit(data.Up))")
         Text("試行中 \(data.Dialing)　候補 \(data.Pending)　受信元 \(data.Sending)")
+          .help("前回の計測から新たに有用なデータを受信した接続数です。初回は0です。")
         Text("TCP \(data.TCP)　uTP \(data.UTP)")
         Text("トラッカー \(data.Tracker)　DHT \(data.DHT)　PEX \(data.PEX)")
         Text("着信 \(data.Incoming)　その他 \(data.Other)")
@@ -667,6 +668,7 @@ struct NetworkPerformanceCard: View {
           Text("検証前 \(window.Dirty)　要求中 \(window.Requested)")
           Text("必要なデータを持つピア").foregroundStyle(.secondary)
           Text("送信許可あり \(window.Ready)　許可待ち \(window.Choked)")
+            .help("必要なデータを持つピアのうち、要求を許可している接続と許可待ちの接続です。許可されてもデータが届くとは限りません。")
           if window.Ready == 0 && window.Choked > 0 && window.Requested == 0 {
             Text("接続先からの送信許可を待っています。").foregroundStyle(.secondary)
           }

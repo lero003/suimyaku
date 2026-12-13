@@ -187,6 +187,13 @@ func TestLiveBandwidthPendingUpload(t *testing.T) {
 }
 
 func TestPeerDetailOptIn(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		line := strings.Replace(ipcHeader("status", 0, 0), "{", fmt.Sprintf(`{"peerSession":8,"includePeers":%t,`, enabled), 1)
+		req, err := readRequest(bufio.NewReader(strings.NewReader(line)))
+		if (err == nil) != enabled || enabled && req.PeerSession != 8 {
+			t.Fatal("peer session without opt-in or not decoded", req, err)
+		}
+	}
 	for _, op := range []string{"status", "download", "rehash", "seed"} {
 		n := 0
 		if op != "status" {
@@ -230,13 +237,16 @@ func TestPerWorkerConnectionLoad(t *testing.T) {
 }
 
 type recoveryPieces struct {
+	received                                int64
 	canResume                               bool
 	probes                                  int
 	seen, cancelled, wanted, high, restored []int
 	state                                   func(int) torrent.PieceState
 }
 
-func (p *recoveryPieces) SuimyakuCanResume(int64) bool { return p.canResume }
+func (p *recoveryPieces) SuimyakuCanResume(sample int64) bool {
+	return p.canResume && (p.received == 0 || p.received == sample)
+}
 
 func (p *recoveryPieces) SuimyakuReadySources() torrent.SuimyakuSources {
 	p.probes++
@@ -535,5 +545,53 @@ func TestPostProgressWindowGuards(t *testing.T) {
 				t.Fatal("normal recovery was postponed")
 			}
 		})
+	}
+}
+
+func TestRecoveryWindowChangesDuringScan(t *testing.T) {
+	for _, changed := range []string{"progress", "choke", "limit"} {
+		t.Run(changed, func(t *testing.T) {
+			p := &recoveryPieces{canResume: true}
+			r := requestRecovery{earlyMax: 64}
+			reads := 0
+			at := func(ms int) int {
+				return r.poll(time.UnixMilli(int64(ms)), 1, 0, 0, []pieceSpan{{0, 128}}, p, func() (*roaring.Bitmap, torrent.SuimyakuSources) {
+					reads++
+					h := roaring.BitmapOf(65)
+					// Model an engine state change between the two lock acquisitions.
+					switch changed {
+					case "progress":
+						p.received = 2
+					case "limit":
+						p.canResume = false
+					case "choke":
+						return h, nil
+					}
+					return h, fixedSource()
+				})
+			}
+			if at(0) != 0 || at(750) != 0 || at(5999) != 0 || reads != 1 || len(p.cancelled)+len(p.high) != 0 ||
+				r.attempts != 0 || !r.next.Equal(time.UnixMilli(6000)) {
+				t.Fatal("stale promotion or missed deadline", p, r)
+			}
+		})
+	}
+}
+
+func TestRecoveryPartialRestall(t *testing.T) {
+	p := &recoveryPieces{canResume: true}
+	r := requestRecovery{earlyMax: 64}
+	at := func(ms int, received int64) int {
+		return r.poll(time.UnixMilli(int64(ms)), received, 0, 0, []pieceSpan{{0, 128}}, p, func() (*roaring.Bitmap, torrent.SuimyakuSources) {
+			if len(p.high) > 0 {
+				return roaring.BitmapOf(66), fixedSource()
+			}
+			return roaring.BitmapOf(65), fixedSource()
+		})
+	}
+	const partial = 1 + 16<<10
+	if at(0, 1) != 0 || at(750, 1) != 1 || at(800, partial) != 0 || at(1550, partial) != 0 || at(6799, partial) != 0 ||
+		len(p.restored) != 0 || at(6800, partial) != 1 || !slices.Equal(p.restored, []int{65}) || !slices.Equal(r.boosted, []int{66}) {
+		t.Fatal("lost priority or unexpected retry after partial data", p, r)
 	}
 }

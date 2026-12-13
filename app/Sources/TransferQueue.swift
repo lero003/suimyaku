@@ -209,6 +209,7 @@ final class TransferQueue {
   // journal and control plane always read the latest values.
   @ObservationIgnored private var windowVisible = true
   @ObservationIgnored private var peerDetailID: UUID?
+  @ObservationIgnored private var peerSession: UInt64 = 0
   @ObservationIgnored private var lastDisplay = SuspendingClock.now
   private struct DisplayChanges: OptionSet {
     let rawValue: UInt8
@@ -222,7 +223,23 @@ final class TransferQueue {
     if windowVisible && !visible { lastDisplay = .now }
     if visible && !windowVisible { for poll in polls.values { poll.resumePolling() } }
     windowVisible = visible
-    peerDetailID = visible ? peerDetail : nil
+    let next = visible ? peerDetail : nil
+    if next != peerDetailID {
+      // A brief A → B → A can occur entirely inside one worker exchange.
+      // Invalidate that reply and start fresh counters even if B never polled.
+      peerSession &+= 1
+      let previous = peerDetailID
+      peerDetailID = next
+      if let previous {
+        if var old = metrics[previous] {
+          old.performance = nil
+          old.peerAddresses = []
+          metrics[previous] = old
+        }
+        polls[previous]?.request()
+      }
+      if let next { polls[next]?.request() }
+    }
     if visible { flushDisplay() }
   }
 
@@ -1086,8 +1103,8 @@ final class TransferQueue {
     }
   }
 
-  private func statusOptions(for id: UUID) -> (WorkerLimits?, Bool) {
-    (limits(for: id, reserve: true), wantsPeers(id))
+  private func statusOptions(for id: UUID) -> (WorkerLimits?, UInt64?) {
+    (limits(for: id, reserve: true), wantsPeers(id) ? peerSession : nil)
   }
 
   func limits(for id: UUID, reserve: Bool = false) -> WorkerLimits? {
@@ -1781,10 +1798,11 @@ final class TransferQueue {
       }
       graphChanged = _speeds[job.id, default: SpeedSeries()].append(down: downRate, up: upRate, elapsed: sample.seconds)
     }
+    let showPeers = wantsPeers(job.id) && status.peerSession == peerSession
     var next = TransferMetrics(
       down: downRate, up: upRate, peers: status.Peers,
-      performance: wantsPeers(job.id) ? status.Performance : nil,
-      peerAddresses: wantsPeers(job.id) ? status.PeerAddresses ?? [] : [], trackerHost: status.TrackerHost, trackerState: status.TrackerState)
+      performance: showPeers ? status.Performance : nil,
+      peerAddresses: showPeers ? status.PeerAddresses ?? [] : [], trackerHost: status.TrackerHost, trackerState: status.TrackerState)
     if status.result == "receiving" {
       next.updateWait(previous: metrics[job.id], received: down, now: now)
     }

@@ -306,6 +306,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	// file progress or running recovery. The origin resets on rotation.
 	origin := time.Now()
 	includePeers := false
+	var peerSession uint64
 	waitStatus := func() error {
 		for {
 			select {
@@ -322,6 +323,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 					return errProtocol
 				}
 				includePeers = req.IncludePeers
+				peerSession = req.PeerSession
 				if req.Limits != nil {
 					if checkOnly || !req.Limits.valid() || (input.seed && req.Limits.Down != 0) {
 						return errProtocol
@@ -472,8 +474,8 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 			}
 			return
 		}
-		if diag == nil {
-			diag = &diagnostics{failedAtStart: unsuccessfulDials()}
+		if diag == nil || diag.session != peerSession {
+			diag = &diagnostics{session: peerSession, failedAtStart: unsuccessfulDials()}
 			observed.active.Store(diag)
 			if fd != nil {
 				fd.diagnostics.Store(&diag.io)

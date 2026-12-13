@@ -764,3 +764,24 @@ func TestReceiveWindowSnapshot(t *testing.T) {
 		t.Fatal("stale requests or lost partial data", w)
 	}
 }
+
+func TestWindowBeforeMetadata(t *testing.T) {
+	cfg := fixtureConfig(t.TempDir(), false)
+	var idle idleRefresh
+	idle.enable(cfg)
+	cfg.IPBlocklist = fixtureNetwork{}
+	var limit bandwidth
+	limit.configure(cfg, 0, bandwidth{})
+	cl, err := torrent.NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	tr, _, err := cl.AddTorrentSpec(&torrent.TorrentSpec{InfoHash: metainfo.HashBytes([]byte("missing"))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr.SuimyakuCanResume(0) || windowSnapshot(tr) != nil {
+		t.Fatal("window without metadata")
+	}
+}

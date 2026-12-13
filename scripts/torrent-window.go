@@ -77,12 +77,12 @@ func (t *Torrent) SuimyakuWindow() (slots, dirty, requested int64, ready, choked
 	return
 }
 
-// Called once on the first quiet poll after progress, never per block.
+// Checked around the availability scan on the first quiet poll after progress.
 // Reject a stale worker sample or an active pipeline before merging bitmaps.
 func (t *Torrent) SuimyakuCanResume(sample int64) bool {
 	t.rLockDomain()
 	defer t.rUnlockDomain()
-	if t.cl.config.SuimyakuIdle == nil || t.closed.IsSet() || t.dataDownloadDisallowed.Bool() ||
+	if t.cl.config.SuimyakuIdle == nil || t.closed.IsSet() || !t.haveInfo() || t.dataDownloadDisallowed.Bool() ||
 		limiting(t.cl.config.DownloadRateLimiter) != nil || len(t.requestState) != 0 ||
 		t.connStats.BytesReadUsefulData.Int64() != sample || t.suimyakuFreeBlocks() < int64(t.chunksPerRegularPiece()) {
 		return false

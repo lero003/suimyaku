@@ -352,8 +352,18 @@ import os
     let window = queue.metrics[id]?.performance?.Window
     try require(window?.used != nil && window?.Ready == 0 && window?.Choked == 0 && window?.Requested == 0
       && queue.metrics[competitor]?.performance == nil, "invalid or cross-job receive window")
-    queue.setPresentation(visible: false, peerDetail: id)
-    try require(!queue.wantsPeers(id), "hidden peer request")
+    queue.setPresentation(visible: true, peerDetail: competitor)
+    try require(queue.metrics[id]?.performance == nil && queue.metrics[id]?.peerAddresses == [],
+      "switch retained the old job's peer details")
+    queue.setPresentation(visible: true, peerDetail: id)
+    try require(queue.metrics[id]?.performance == nil, "quick return reused stale measurements")
+    try await wait(queue, id: id) { _ in queue.metrics[id]?.performance?.Window != nil }
+    queue.setPresentation(visible: true, peerDetail: competitor)
+    try await wait(queue, id: competitor) { _ in queue.metrics[competitor]?.performance?.Window != nil }
+    try require(queue.metrics[id]?.performance == nil, "late reply leaked previous window")
+    queue.setPresentation(visible: false, peerDetail: competitor)
+    try require(!queue.wantsPeers(competitor) && queue.metrics[competitor]?.performance == nil
+      && queue.metrics[competitor]?.peerAddresses == [], "hidden peer details")
     let notified = OSAllocatedUnfairLock(initialState: false)
     let firstSample = withObservationTracking {
       queue.speeds[id]?.samples.last?.id ?? 0
