@@ -35,6 +35,10 @@ private final class WorkerInstance {
   func close() async throws {
     if let socket = try? connection.get() { _ = shutdown(socket.connection, SHUT_RDWR) }
     let exited = await Task { await Self.waitForExit(application) }.value
+    #if SUIMYAKU_CHECKS
+      // Always reap the real test worker before simulating a lost exit confirmation.
+      if WorkerProbe.simulateShutdownTimeout && Task.isCancelled { throw ProbeError.shutdown }
+    #endif
     guard exited else { throw ProbeError.shutdown }
   }
 
@@ -48,6 +52,10 @@ private final class WorkerInstance {
 }
 
 struct WorkerProbe {
+  #if SUIMYAKU_CHECKS
+    @TaskLocal static var simulateShutdownTimeout = false
+  #endif
+
   #if SUIMYAKU_PROBE
     static func run(
       jobID: UUID = UUID(), checkCanaries: Bool = false,

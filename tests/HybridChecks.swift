@@ -34,7 +34,7 @@ extension TransferChecks {
 
   #if SUIMYAKU_CHECKS
     @MainActor private static func checkLayerUpgrade(_ queue: TransferQueue, ticket: UUID, input: URL,
-      metadata: TorrentMetadata, bytes: Data, root: URL, active: Bool) async throws {
+      metadata: TorrentMetadata, bytes: Data, root: URL, active: Bool, shutdownTimeout: Bool = false) async throws {
       let fm = FileManager.default
       let directory = try TransferSession.shared.appendingPathComponent(ticket.uuidString.lowercased())
       defer { try? fm.removeItem(at: directory) }
@@ -47,7 +47,9 @@ extension TransferChecks {
       var starts = 0
       queue.onReceive = { if $0 == ticket { starts += 1 } }
       defer { queue.onReceive = nil }
-      try await queue.configure(ticket, metadata: metadata, selection: [2], folder: destination, up: 12, down: 34)
+      try await WorkerProbe.$simulateShutdownTimeout.withValue(shutdownTimeout) {
+        try await queue.configure(ticket, metadata: metadata, selection: [2], folder: destination, up: 12, down: 34)
+      }
       try await wait(queue, id: ticket) { $0.phase == .downloading && $0.completed == 32768 }
       if !active {
         queue.pause(ticket)
@@ -60,6 +62,13 @@ extension TransferChecks {
       let attempts = starts
       let revision = queue.metadataRevision
       try require(try await queue.importTorrent(input) == ticket, "hybrid promotion changed id")
+      if shutdownTimeout {
+        try await wait(queue, id: ticket) { $0.phase == .failed || starts > attempts }
+        try require(starts == attempts && !queue.isRunning(ticket)
+          && queue.job(ticket)?.message?.contains("shutdown") == true, "restarted after unconfirmed shutdown")
+        try require(try Data(contentsOf: source) == bytes.prefix(32768), "lost staged bytes on shutdown timeout")
+        queue.start(ticket)
+      }
       if active {
         try await wait(queue, id: ticket) {
           starts == attempts + 1 && $0.phase == .downloading && $0.completed == 32768
@@ -255,6 +264,11 @@ extension TransferChecks {
       try require(try !TorrentMetadata(incoming).trackers.isEmpty, "fixture tracker missing")
       try await checkLayerUpgrade(queue, ticket: ticket, input: input, metadata: fallback,
         bytes: data, root: root, active: true)
+      let timeout = try await queue.importMagnet(link + topic)
+      try await wait(queue, id: timeout) { $0.phase == .configure && !queue.hasWorkers }
+      try await checkLayerUpgrade(queue, ticket: timeout, input: input, metadata: fallback,
+        bytes: data, root: root, active: true, shutdownTimeout: true)
+      print("OK: unconfirmed worker exit blocks automatic layer upgrade restart until manual resume")
       queue.magnetFixture = empty
       let paused = try await queue.importMagnet(link + topic)
       try await wait(queue, id: paused) { $0.phase == .configure && !queue.hasWorkers }

@@ -1533,9 +1533,14 @@ final class TransferQueue {
         jobs[i].readyToExport = nil
         jobs[i].completed = 0
       }
-      if !Task.isCancelled || jobs[i].phase == .cleanup {
+      // A metadata upgrade queues the replacement before cancelling this task.
+      // Don't let deferred scheduling reuse the job while the old worker may still be alive.
+      let unconfirmedRestart = jobs[i].phase == .queued && error as? ProbeError == .shutdown
+      if !Task.isCancelled || jobs[i].phase == .cleanup || unconfirmedRestart {
         let detail: String
-        if let failure = error as? OperationFailure, failure.step.hasPrefix("ipc.") {
+        if unconfirmedRestart {
+          detail = "前のワーカーの終了を確認できないため、自動再開を停止しました。終了を確認してから再開してください。（shutdown）"
+        } else if let failure = error as? OperationFailure, failure.step.hasPrefix("ipc.") {
           let cause = failure.code == ETIMEDOUT ? "ワーカーの応答がありません。" : "ワーカーとの通信に失敗しました。"
           detail = cause + "もう一度再開してください。" + failure.localizedDescription
         } else if recheckStaging || error is OperationFailure {
