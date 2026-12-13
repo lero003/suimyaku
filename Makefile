@@ -172,6 +172,14 @@ fd-checks:
 	codesign --verify --deep --strict "$(FD_APP)"
 	"$(FD_APP)/Contents/MacOS/TransferChecks" --fd-probe
 
+.PHONY: export-trial
+export-trial: .build/export-trial
+	@set -e; for format in v1 hybrid v2 hybrid v2 v1 v2 v1 hybrid; do .build/export-trial .build $$format; done
+
+.build/export-trial: $(CHECK_SRC) $(SWIFT_HEADER) scripts/benchmark/Export.swift Makefile
+	mkdir -p .build
+	xcrun swiftc -O -swift-version 6 -import-objc-header "$(SWIFT_HEADER)" -target $$(uname -m)-apple-macos26.0 -parse-as-library $(CHECK_SRC) scripts/benchmark/Export.swift -o $@
+
 .PHONY: selection-stress
 selection-stress:
 	mkdir -p .build/ui-tests
