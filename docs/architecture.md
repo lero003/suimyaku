@@ -1,6 +1,6 @@
 # 転送と保存のアーキテクチャ
 
-この文書は公開版v0.9.8を対象とする。[前版v0.9.7の設計](https://github.com/lero003/suimyaku/blob/v0.9.7/docs/architecture.md)も参照できる。メインとヘルパーの最低対応OSはmacOS 26。
+この文書は公開版v0.9.8を対象とする。開発版の差分は[v2専用の識別子・ファイル配置・検証](v2-0.9.9.md)を参照。[前版v0.9.7の設計](https://github.com/lero003/suimyaku/blob/v0.9.7/docs/architecture.md)も参照できる。メインとヘルパーの最低対応OSはmacOS 26。
 
 v0.9.8で加わった探索経路の引き継ぎ、hybridの二重検証、Magnetの制限は[設計と試験記録](hybrid-0.9.8.md)にまとめた。
 
