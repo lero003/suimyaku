@@ -2,7 +2,44 @@ import AppKit
 import Observation
 import SwiftUI
 
+enum AppAppearance: String, CaseIterable {
+  case system, light, dark
+
+  static let storageKey = "suimyaku.appearance"
+
+  static func saved(in defaults: UserDefaults = .standard) -> Self {
+    defaults.string(forKey: storageKey).flatMap(Self.init(rawValue:)) ?? .system
+  }
+
+  var title: String {
+    switch self {
+    case .system: "システムに合わせる"
+    case .light: "ライト"
+    case .dark: "ダーク"
+    }
+  }
+
+  // Keep SwiftUI windows, sheets and AppKit panels on the same appearance.
+  @MainActor func apply() {
+    NSApp.appearance = switch self {
+    case .system: nil
+    case .light: NSAppearance(named: .aqua)
+    case .dark: NSAppearance(named: .darkAqua)
+    }
+  }
+}
+
 enum SuimyakuTheme {
+  static let supportingText = Color.primary.opacity(0.74)
+  // Small text needs a deeper blue than the progress gradient in light mode.
+  static let streamText = Color(
+    nsColor: NSColor(name: nil) { appearance in
+      appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        ? NSColor(srgbRed: 0.46, green: 0.89, blue: 1.0, alpha: 1)
+        : NSColor(srgbRed: 0.01, green: 0.40, blue: 0.55, alpha: 1)
+    }
+  )
+  static let onStream = Color(nsColor: .textBackgroundColor)
   static let stream = Color(
     nsColor: NSColor(name: nil) { appearance in
       appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
@@ -391,6 +428,7 @@ extension View {
 
 @Observable @MainActor
 final class AppCommandsState {
+  let dockBadge = DockCompletionBadge()
   #if SUIMYAKU_SELECTION_STRESS
     @ObservationIgnored var removalCandidates: Set<UUID>?
   #endif
@@ -400,9 +438,13 @@ final class AppCommandsState {
     set { selectedJobIDs = newValue.map { [$0] } ?? [] }
   }
   var notificationJobID: UUID?
-  var showInspector = false
+  private static let inspectorKey = "suimyaku.showInspector"
+  var showInspector = UserDefaults.standard.bool(forKey: AppCommandsState.inspectorKey) {
+    didSet { UserDefaults.standard.set(showInspector, forKey: Self.inspectorKey) }
+  }
   var inspectorTab: InspectorTab = .overview
   var showTorrentPicker = false
+  private(set) var torrentPickerTarget: UUID?
   var showHistory = false
   var showMagnetSheet = false
   var magnetInput = ""
@@ -413,8 +455,9 @@ final class AppCommandsState {
   var requestBandwidthSelectedCount = 0
   @ObservationIgnored var openMainWindow: (() -> Void)?
 
-  func openTorrentPicker() {
-    openMainWindow?()
+  func openTorrentPicker(forMagnet target: UUID? = nil) {
+    guard !showTorrentPicker else { return }
+    torrentPickerTarget = target
     showTorrentPicker = true
   }
 
@@ -472,19 +515,12 @@ struct PhaseBadge: View {
   var body: some View {
     let color = SuimyakuTheme.tint(for: job.phase)
     let label = SuimyakuTheme.badgeLabel(for: job, metrics: metrics, isActive: isActive)
-    HStack(spacing: 4) {
-      Circle()
-        .fill(color)
-        .frame(width: 6, height: 6)
-        .opacity(isActive ? 1 : 0.85)
-        .shadow(color: isActive ? color.opacity(0.6) : .clear, radius: isActive ? 3 : 0)
-      Text(label)
-        .uiFont(.caption2, weight: .medium, monospacedDigit: true)
-    }
-    .foregroundStyle(color)
-    .padding(.horizontal, 7)
-    .padding(.vertical, 2.5)
-    .background(color.opacity(0.12), in: Capsule())
+    Text(label)
+      .uiFont(.caption2, weight: .medium, monospacedDigit: true)
+      .foregroundStyle(.primary)
+      .padding(.horizontal, 7)
+      .padding(.vertical, 2.5)
+      .background(color.opacity(0.12), in: Capsule())
   }
 }
 

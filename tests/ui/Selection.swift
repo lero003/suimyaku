@@ -4,6 +4,59 @@ import SwiftUI
 // Exercise the real SwiftUI list with synthetic events confined to an invisible
 // window. Report active/key to AppKit without activating over the user's app.
 @main struct SelectionTest {
+  @MainActor static func checkAppearanceAndBadge() {
+    let suite = "dev.suimyaku.ui-tests.\(UUID())"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    guard AppAppearance.saved(in: defaults) == .system else { exit(63) }
+    defaults.set("unknown", forKey: AppAppearance.storageKey)
+    guard AppAppearance.saved(in: defaults) == .system else { exit(64) }
+    for mode in [AppAppearance.dark, .light, .system] {
+      defaults.set(mode.rawValue, forKey: AppAppearance.storageKey)
+      AppAppearance.saved(in: defaults).apply()
+      let expected: NSAppearance.Name? = switch mode {
+      case .dark: .darkAqua
+      case .light: .aqua
+      case .system: nil
+      }
+      guard NSApp.appearance?.name == expected else { exit(65) }
+    }
+
+    let badge = DockCompletionBadge()
+    let first = UUID()
+    badge.record(first, .metadataReady)
+    badge.record(first, .failed)
+    guard NSApp.dockTile.badgeLabel == nil else { exit(66) }
+    badge.record(first, .saved)
+    badge.record(first, .saved)
+    guard NSApp.dockTile.badgeLabel == "1" else { exit(67) }
+    badge.record(UUID(), .saved)
+    guard NSApp.dockTile.badgeLabel == "2" else { exit(68) }
+    badge.viewingTransfers = true
+    badge.record(UUID(), .saved)
+    guard NSApp.dockTile.badgeLabel == nil else { exit(69) }
+    badge.viewingTransfers = false
+    badge.record(UUID(), .saved)
+    guard NSApp.dockTile.badgeLabel == "1" else { exit(70) }
+    badge.viewingTransfers = true
+    print("OK: appearance preferences, system fallback, background saves and Dock badge reset")
+  }
+
+  @MainActor static func checkRowHeight() {
+    for scale: CGFloat in [1, 1.5] {
+      let heights = [JobPhase.downloading, .verifying, .cleanup, .complete].map { phase in
+        var job = TransferJob(hash: "fixture", title: "Example.iso", bookmark: Data(), total: 1024, phase: phase)
+        job.completed = job.total
+        job.published = phase == .complete || phase == .cleanup
+        let row = TransferRowView(job: job, metrics: TransferMetrics(down: 4096, peers: 18),
+          isRunning: phase != .complete, isSelected: true, onPrimaryAction: {}, onConfigure: {}, onReveal: {})
+        return NSHostingView(rootView: row.frame(width: 660).environment(\.uiFontScale, scale)).fittingSize.height
+      }
+      print("Transfer row heights", scale, heights)
+      guard Set(heights).count == 1 else { exit(78) }
+    }
+  }
+
   @MainActor static func checkWaiting() throws {
     var job = TransferJob(hash: String(repeating: "a", count: 40), title: "Fixture")
     job.phase = .queued
@@ -66,6 +119,8 @@ import SwiftUI
   @MainActor static func main() throws {
     _ = LocalApp.shared
     NSApp.setActivationPolicy(.prohibited)
+    checkAppearanceAndBadge()
+    checkRowHeight()
     try checkWaiting()
     try checkReviewFilter()
     try checkReceiveWindow()
@@ -315,6 +370,51 @@ import SwiftUI
     changed.selected = [1]
     guard SeedSheet(queue: restored, job: changed).block == .changed else { exit(43) }
     print("OK: legacy partial seed sheet, disabled start and selection change")
+
+    let scrollRoot = root.appendingPathComponent("scroll")
+    try FileManager.default.createDirectory(at: scrollRoot, withIntermediateDirectories: false)
+    let many = (0..<36).map { index in
+      var row = rows[0]
+      row.id = UUID()
+      row.hash = String(format: "%040x", index)
+      row.title = "Archive \(index)"
+      return row
+    }
+    try JournalWriter(root: scrollRoot).commit(Journal(jobs: many, settings: QueueSettings(),
+      pendingRemovals: nil, active: nil, privateStaging: true, history: nil))
+    let scrollQueue = TransferQueue(root: scrollRoot)
+    scrollQueue.load()
+    let state = AppCommandsState()
+    let listView = NSHostingView(rootView: TransfersView(queue: scrollQueue, commands: state))
+    window.contentView = listView
+    tick()
+    guard let source = tableIn(listView), source.numberOfRows == many.count,
+      let search = searchField(listView) else { exit(71) }
+    source.scrollRowToVisible(23)
+    tick()
+    let origin = source.rows(in: source.visibleRect).location
+    guard origin > 0, window.makeFirstResponder(search), let input = search.currentEditor() else { exit(72) }
+    input.insertText("Nothing matches")
+    tick()
+    guard tableIn(listView) == nil else { exit(73) }
+    input.selectAll(nil)
+    input.deleteBackward(nil)
+    tick()
+    tick()
+    guard let result = tableIn(listView), result.numberOfRows == many.count else { exit(74) }
+    let after = result.rows(in: result.visibleRect).location
+    print("Search scroll top before", origin, "after", after)
+    guard after == origin, state.selectedJobIDs.isEmpty else { exit(75) }
+    input.insertText("Archive 32")
+    tick()
+    guard tableIn(listView)?.numberOfRows == 1 else { exit(76) }
+    input.selectAll(nil)
+    input.deleteBackward(nil)
+    tick()
+    tick()
+    guard let back = tableIn(listView), back.rows(in: back.visibleRect).location == origin,
+      state.selectedJobIDs.isEmpty else { exit(77) }
+    print("OK: restored original job after empty and single-result searches without selecting it")
     #endif
   }
 

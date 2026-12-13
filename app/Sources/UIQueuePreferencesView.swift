@@ -28,6 +28,7 @@ struct QueuePreferencesView: View {
   let queue: TransferQueue
 
   @AppStorage("suimyaku.showMenuBar") private var showMenuBar = true
+  @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system
   @AppStorage(UIFontScale.storageKey) private var fontScale = 1.0
   @AppStorage(AppCommandsState.suggestClipboardKey) private var suggestClipboardMagnet = false
   @State private var concurrency = 3
@@ -153,14 +154,21 @@ struct QueuePreferencesView: View {
   private var generalTab: some View {
     let scalePercent = Int((UIFontScale.clamp(fontScale) * 100).rounded())
     return Form {
-      Section("表示（文字サイズ）") {
+      Section("表示") {
+        Picker("テーマ", selection: $appearance) {
+          ForEach(AppAppearance.allCases, id: \.self) { value in
+            Text(value.title).tag(value)
+          }
+        }
+        .onChange(of: appearance) { _, value in value.apply() }
+
         VStack(alignment: .leading, spacing: 8) {
           HStack {
             Text("文字サイズ")
             Spacer()
             Text("\(scalePercent)%")
               .uiFont(.callout, weight: .semibold, monospacedDigit: true)
-              .foregroundStyle(SuimyakuTheme.stream)
+              .foregroundStyle(SuimyakuTheme.streamText)
           }
           Slider(
             value: Binding(
@@ -203,8 +211,8 @@ struct QueuePreferencesView: View {
           .uiFont(.caption)
           .foregroundStyle(.secondary)
           .fixedSize(horizontal: false, vertical: true)
-        Toggle("メニューバーに常駐してライブ速度を表示", isOn: $showMenuBar)
-        Text("ウィンドウを閉じてもメニューバーに残ります。アプリを終了（⌘Q）すると一緒に終了します。")
+        Toggle("メニューバーにアイコンを表示", isOn: $showMenuBar)
+        Text("アイコンをクリックすると、転送速度を確認できます。")
           .uiFont(.caption)
           .foregroundStyle(.secondary)
         Toggle(

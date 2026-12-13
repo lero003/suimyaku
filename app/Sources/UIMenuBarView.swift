@@ -8,24 +8,17 @@ struct MenuBarLabelView: View {
   @Environment(\.openWindow) private var openWindow
 
   var body: some View {
-    HStack(spacing: 4) {
-      Image(systemName: queue.seedingOnly ? "arrow.up.circle.fill"
-        : (queue.hasWorkers ? "arrow.down.circle.fill" : "water.waves"))
-      if queue.hasWorkers {
-        let down = queue.totalDownRate
-        let up = queue.totalUpRate
-        let text = down > 0 ? "↓ \(UIFormat.rate(down))" : up > 0
-          ? "↑ \(UIFormat.rate(up))" : "\(queue.jobs.filter { TransferFilter.active.matches($0) }.count)"
-        MetricText(value: text, sample: "↓ 888.8 MB/s")
-          .font(.system(size: 11, weight: .medium).monospacedDigit())
+    let seeding = queue.seedingOnly
+    let active = queue.hasWorkers
+    Image(systemName: seeding ? "arrow.up.circle.fill" : (active ? "arrow.down.circle.fill" : "water.waves"))
+      .frame(width: 20)
+      .accessibilityLabel(seeding ? "Suimyaku、シード中" : (active ? "Suimyaku、転送中" : "Suimyaku、待機中"))
+      .onAppear {
+        commands.openMainWindow = {
+          NSApp.activate(ignoringOtherApps: true)
+          openWindow(id: "main")
+        }
       }
-    }
-    .onAppear {
-      commands.openMainWindow = {
-        NSApp.activate(ignoringOtherApps: true)
-        openWindow(id: "main")
-      }
-    }
   }
 }
 
@@ -59,7 +52,7 @@ struct MenuBarPopoverView: View {
         if queue.hasWorkers {
           HStack(spacing: 8) {
             TransferRate(direction: .down, bytes: queue.totalDownRate)
-              .foregroundStyle(SuimyakuTheme.stream)
+              .foregroundStyle(SuimyakuTheme.streamText)
             TransferRate(direction: .up, bytes: queue.totalUpRate)
               .foregroundStyle(.secondary)
           }
@@ -176,9 +169,7 @@ struct MenuBarPopoverView: View {
   private func menuRow(_ job: TransferJob) -> some View {
     let m = queue.metrics[job.id]
     let progress: Double
-    if job.phase == .complete {
-      progress = 1
-    } else if job.phase == .verifying {
+    if job.phase == .verifying {
       progress = UIFormat.exportFraction(job, m)
     } else if job.phase == .checking && job.stagingCleared == true {
       progress = m?.verification ?? 0
@@ -222,12 +213,14 @@ struct MenuBarPopoverView: View {
         }
       }
 
-      SlimProgressBar(
-        progress: progress,
-        color: SuimyakuTheme.tint(for: job.phase),
-        gradient: SuimyakuTheme.gradient(for: job.phase),
-        indeterminate: job.phase == .metadata || job.phase == .cleanup
-      )
+      if job.phase != .complete {
+        SlimProgressBar(
+          progress: progress,
+          color: SuimyakuTheme.tint(for: job.phase),
+          gradient: SuimyakuTheme.gradient(for: job.phase),
+          indeterminate: job.phase == .metadata || job.phase == .cleanup
+        )
+      }
 
       MenuTransferStatus(job: job, metrics: m, isRunning: queue.isRunning(job.id))
     }
@@ -250,7 +243,7 @@ struct MenuBarPopoverView: View {
       if isCustom {
         Text("カスタム")
           .uiFont(.caption2)
-          .foregroundStyle(SuimyakuTheme.stream)
+          .foregroundStyle(SuimyakuTheme.streamText)
           .help("下り \(current.0 == 0 ? "無制限" : "\(current.0) KiB/s") · 上り \(current.1 == 0 ? "無制限" : "\(current.1) KiB/s")")
       }
       Spacer(minLength: 4)
@@ -261,11 +254,11 @@ struct MenuBarPopoverView: View {
         } label: {
           Text(preset.title)
             .uiFont(.caption2, weight: active ? .semibold : .regular)
-            .foregroundStyle(active ? Color.white : Color.primary)
+            .foregroundStyle(active ? SuimyakuTheme.onStream : Color.primary)
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
             .background(
-              active ? SuimyakuTheme.stream : Color.primary.opacity(0.06),
+              active ? SuimyakuTheme.streamText : Color.primary.opacity(0.06),
               in: Capsule()
             )
         }
@@ -320,7 +313,7 @@ struct MenuTransferStatus: View {
 
   var body: some View {
     let badge = Text(SuimyakuTheme.badgeLabel(for: job, metrics: metrics, isActive: isRunning))
-      .foregroundStyle(SuimyakuTheme.tint(for: job.phase))
+      .foregroundStyle(.primary)
     Group {
       switch detail {
       case let .waiting(wait, .some(up)):

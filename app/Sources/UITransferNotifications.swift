@@ -2,6 +2,23 @@ import AppKit
 import UserNotifications
 
 @MainActor
+final class DockCompletionBadge {
+  private var unseen = Set<UUID>()
+  var viewingTransfers = false {
+    didSet {
+      guard viewingTransfers, !unseen.isEmpty else { return }
+      unseen.removeAll()
+      NSApp.dockTile.badgeLabel = nil
+    }
+  }
+
+  func record(_ id: UUID, _ event: TransferEvent) {
+    guard event == .saved, !viewingTransfers, unseen.insert(id).inserted else { return }
+    NSApp.dockTile.badgeLabel = String(unseen.count)
+  }
+}
+
+@MainActor
 final class TransferNotifications: NSObject, UNUserNotificationCenterDelegate {
   static let preference = "suimyaku.transferNotifications"
   private let queue: TransferQueue
@@ -26,6 +43,7 @@ final class TransferNotifications: NSObject, UNUserNotificationCenterDelegate {
   }
 
   private func post(_ id: UUID, _ event: TransferEvent) {
+    commands.dockBadge.record(id, event)
     guard UserDefaults.standard.bool(forKey: Self.preference) else { return }
     if event == .saved, !NSApp.isActive, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
       NSApp.requestUserAttention(.informationalRequest)

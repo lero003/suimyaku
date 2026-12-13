@@ -41,15 +41,14 @@ enum EntryPoint {
   let queue = TransferQueue()
   let commands = AppCommandsState()
   private lazy var notifications = TransferNotifications(queue: queue, commands: commands)
-  private let dockProgress = DockProgressController()
   func applicationWillFinishLaunching(_ notification: Notification) {
+    AppAppearance.saved().apply()
     notifications.register()
     if let icon = appIconImage() { NSApp.applicationIconImage = icon }
   }
   func applicationDidFinishLaunching(_ notification: Notification) {
     if let icon = appIconImage() { NSApp.applicationIconImage = icon }
     queue.load()
-    dockProgress.start(observing: queue)
   }
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
     false
@@ -76,7 +75,7 @@ enum EntryPoint {
     return true
   }
   func applicationWillTerminate(_ notification: Notification) {
-    dockProgress.stop()
+    NSApp.dockTile.badgeLabel = nil
     queue.checkpoint()
   }
 }
@@ -151,6 +150,7 @@ private struct SuimyakuCommands: Commands {
 
     CommandGroup(replacing: .newItem) {
       Button("Torrentファイルを開く…") {
+        commands.openMainWindow?()
         commands.openTorrentPicker()
       }
       .keyboardShortcut("o", modifiers: .command)

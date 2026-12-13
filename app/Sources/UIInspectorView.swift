@@ -19,15 +19,30 @@ struct TransferInspectorView: View {
   @State private var verifiedRequest: ChecksumRequest?
   @State private var verification: ChecksumVerification = .invalid
   let onConfigure: (TransferJob) -> Void
+  let onSeed: (TransferJob) -> Void
   let onOpenBandwidth: (TransferJob) -> Void
 
   @Environment(\.uiFontScale) private var fontScale
 
   private var minCol: CGFloat { (270 * (1 + (fontScale - 1) * 0.45)).rounded() }
-  private var idealCol: CGFloat { (315 * (1 + (fontScale - 1) * 0.5)).rounded() }
+  @AppStorage("suimyaku.inspectorWidth") private var savedWidth = 0.0
+  private var idealCol: CGFloat {
+    let standard = (315 * (1 + (fontScale - 1) * 0.5)).rounded()
+    return savedWidth > 0 ? min(max(savedWidth, minCol), maxCol) : standard
+  }
   private var maxCol: CGFloat { (440 * (1 + (fontScale - 1) * 0.5)).rounded() }
 
   var body: some View {
+    content
+      .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { width in
+        guard (minCol...maxCol).contains(width), width != idealCol else { return }
+        savedWidth = width
+      }
+      .inspectorColumnWidth(min: minCol, ideal: idealCol, max: maxCol)
+  }
+
+  @ViewBuilder
+  private var content: some View {
     if let job {
       VStack(spacing: 0) {
         header(for: job)
@@ -46,14 +61,12 @@ struct TransferInspectorView: View {
           .padding(14)
         }
       }
-      .inspectorColumnWidth(min: minCol, ideal: idealCol, max: maxCol)
     } else {
       ContentUnavailableView {
         Label("転送を選択", systemImage: "sidebar.right")
       } description: {
         Text("一覧からジョブを選ぶと、検証フェーズ・InfoHash・ファイル・通信状況を確認できます。")
       }
-      .inspectorColumnWidth(min: minCol, ideal: idealCol, max: maxCol)
     }
   }
 
@@ -110,6 +123,66 @@ struct TransferInspectorView: View {
 
   @ViewBuilder
   private func overviewTab(for job: TransferJob) -> some View {
+    if job.phase == .complete && job.published {
+      savedOverview(job)
+        .id(job.id)
+    } else {
+      protectionCard(job)
+      activityCards(job)
+      transferSummary(job)
+      hashCard(job)
+      if job.published { checksumCard(for: job) }
+    }
+  }
+
+  private func savedOverview(_ job: TransferJob) -> some View {
+    let summary = job.exportSummary ?? receipt?.summary
+    return VStack(alignment: .leading, spacing: 14) {
+      InspectorCard(title: "保存結果") {
+        infoRow("保存容量", UIFormat.bytes(job.total))
+        infoRow("保存先", job.destinationName ?? "未選択")
+        if let name = job.outputName { infoRow("保存名", name) }
+        if let saved = UIFormat.selectionSummary(job) {
+          Text(saved + "。シードには全ファイルの保存が必要です。")
+            .uiFont(.caption)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        Divider()
+        Label("保存時にTorrentのハッシュと一致", systemImage: "checkmark.shield")
+          .uiFont(.callout, weight: .medium)
+        if let flags = summary?.quarantineFlags, !flags.isEmpty {
+          Label("保存時に検疫属性を確認", systemImage: "checkmark")
+            .uiFont(.caption)
+        }
+        Text("配布元の署名・無害性は未確認です。")
+          .uiFont(.caption).foregroundStyle(SuimyakuTheme.supportingText)
+        if let message = job.message, !message.isEmpty {
+          Text(message).uiFont(.caption).fixedSize(horizontal: false, vertical: true)
+        }
+        if job.canSeed {
+          Divider()
+          Button("シードを開始…") { onSeed(job) }
+            .controlSize(.small).disabled(queue.isRunning(job.id))
+        }
+      }
+      DisclosureGroup("検証と保存の詳細") {
+        VStack(alignment: .leading, spacing: 12) {
+          SecurityPipelineView(job: job, exportStage: nil)
+          provenanceBadges(summary: summary)
+          hashCard(job)
+          checksumCard(for: job)
+        }
+        .padding(.top, 8)
+      }
+      Divider()
+      DisclosureGroup("転送統計と帯域上限") {
+        transferSummary(job).padding(.top, 8)
+      }
+    }
+    .uiFont(.callout)
+  }
+
+  private func protectionCard(_ job: TransferJob) -> some View {
     InspectorCard(title: "保護・保存フェーズ") {
       SecurityPipelineView(job: job, exportStage: queue.metrics[job.id]?.exportStage)
       if job.phase == .verifying, let stage = queue.metrics[job.id]?.exportStage {
@@ -137,13 +210,16 @@ struct TransferInspectorView: View {
               .padding(.top, 1)
             Text("保存時にTorrentのハッシュと一致。配布元の署名・無害性は未確認です。")
               .uiFont(.caption)
-              .foregroundStyle(.secondary)
+              .foregroundStyle(SuimyakuTheme.supportingText)
               .fixedSize(horizontal: false, vertical: true)
           }
         }
       }
     }
+  }
 
+  @ViewBuilder
+  private func activityCards(_ job: TransferJob) -> some View {
     if let series = queue.speeds[job.id], job.phase == .downloading || job.phase == .seeding {
       InspectorCard(title: "転送速度") {
         Picker("グラフの期間", selection: $graphSeconds) {
@@ -154,7 +230,7 @@ struct TransferInspectorView: View {
         SpeedGraph(series: series.visible(seconds: graphSeconds), seconds: graphSeconds).equatable()
         if job.phase == .downloading, let mean = series.averageDown {
           HStack {
-            Text("平均下り（最大30秒）").foregroundStyle(.secondary)
+            Text("平均下り（最大30秒）").foregroundStyle(SuimyakuTheme.supportingText)
             Spacer(minLength: 8)
             MetricText(value: UIFormat.rate(mean))
           }
@@ -175,23 +251,27 @@ struct TransferInspectorView: View {
         }
       }
     }
+  }
 
+  private func transferSummary(_ job: TransferJob) -> some View {
     InspectorCard(title: "転送サマリー") {
-      infoRow("完了 / 選択容量", UIFormat.byteProgress(job))
-      if let summary = UIFormat.selectionSummary(job) { infoRow("部分保存", summary) }
+      if job.phase != .complete {
+        infoRow("完了 / 選択容量", UIFormat.byteProgress(job))
+        if let summary = UIFormat.selectionSummary(job) { infoRow("部分保存", summary) }
+        infoRow("保存先", job.destinationName ?? "未選択")
+        if let name = job.outputName { infoRow("保存名", name) }
+      }
       if let last = job.lastReceivedAt {
         infoRow("最終受信", last.formatted(date: .numeric, time: .standard))
       }
       infoRow("受信合計", UIFormat.bytes(job.downloaded))
       infoRow("送信合計", UIFormat.bytes(job.uploaded))
-      infoRow("保存先", job.destinationName ?? "未選択")
-      if let name = job.outputName { infoRow("保存名", name) }
       let down = job.downLimit == 0 ? "全体設定" : "\(job.downLimit) KiB/s"
       let up = job.upLimit == 0 ? "全体設定" : "\(job.upLimit) KiB/s"
       HStack {
         Text("帯域上限")
           .uiFont(.caption)
-          .foregroundStyle(.secondary)
+          .foregroundStyle(SuimyakuTheme.supportingText)
         Spacer()
         Text(job.published ? "↑ \(up)" : "↓ \(down) · ↑ \(up)")
           .uiFont(.caption, monospacedDigit: true)
@@ -213,13 +293,15 @@ struct TransferInspectorView: View {
         .controlSize(.small)
       }
     }
+  }
 
+  private func hashCard(_ job: TransferJob) -> some View {
     InspectorCard(title: "InfoHash 照合") {
       VStack(alignment: .leading, spacing: 6) {
         HStack {
           Text(job.hash.utf8.count == 64 ? "v2 InfoHash" : "v1 InfoHash")
             .uiFont(.caption2, weight: .semibold)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(SuimyakuTheme.supportingText)
           Spacer()
           CopyFeedbackButton(title: "コピー", value: job.hash, compact: true)
         }
@@ -234,7 +316,7 @@ struct TransferInspectorView: View {
           HStack {
             Text("v2 InfoHash")
               .uiFont(.caption2, weight: .semibold)
-              .foregroundStyle(.secondary)
+              .foregroundStyle(SuimyakuTheme.supportingText)
             Spacer()
             CopyFeedbackButton(title: "コピー", value: v2, compact: true)
           }
@@ -243,7 +325,7 @@ struct TransferInspectorView: View {
             ? "hybrid · 受信中にv1とv2を検証します。"
             : "hybrid · ピース層がないためv1で受信し、保存前にv2も検証します。")
             .uiFont(.caption2)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(SuimyakuTheme.supportingText)
             .fixedSize(horizontal: false, vertical: true)
           Text(v2)
             .uiFont(.mono)
@@ -272,10 +354,6 @@ struct TransferInspectorView: View {
         }
       }
     }
-
-    if job.published {
-      checksumCard(for: job)
-    }
   }
 
   @ViewBuilder
@@ -300,7 +378,7 @@ struct TransferInspectorView: View {
   private func provenanceChip(_ text: String, symbol: String, color: Color) -> some View {
     Label(text, systemImage: symbol)
       .uiFont(.caption2, weight: .medium, monospacedDigit: true)
-      .foregroundStyle(color)
+      .foregroundStyle(.primary)
       .padding(.horizontal, 6)
       .padding(.vertical, 2.5)
       .background(color.opacity(0.11), in: Capsule())
@@ -315,7 +393,7 @@ struct TransferInspectorView: View {
             HStack {
               Text("保存時 SHA-256")
                 .uiFont(.caption2, weight: .semibold)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(SuimyakuTheme.supportingText)
               Spacer()
               CopyFeedbackButton(title: "コピー", value: entry.value, compact: true)
             }
@@ -329,7 +407,7 @@ struct TransferInspectorView: View {
             HStack {
               Text("\(receipt.digests.count)ファイルの SHA-256 を記録済")
                 .uiFont(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(SuimyakuTheme.supportingText)
               Spacer()
               Button("ファイル一覧で見る") { tab = .files }
                 .buttonStyle(.borderless)
@@ -360,7 +438,7 @@ struct TransferInspectorView: View {
             }
           Text("保存時の記録と照合します。現在のファイルの確認には「再ハッシュ」を使ってください。")
             .uiFont(.caption2)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(SuimyakuTheme.supportingText)
             .fixedSize(horizontal: false, vertical: true)
           if verifiedRequest == request {
             switch verification {
@@ -375,7 +453,7 @@ struct TransferInspectorView: View {
                 ForEach(hits.prefix(3)) { hit in
                   Text(hit.path)
                     .uiFont(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(SuimyakuTheme.supportingText)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 }
@@ -412,7 +490,7 @@ struct TransferInspectorView: View {
       } else {
         Text("保存時の検証記録を読み込めないため照合できません。")
           .uiFont(.caption)
-          .foregroundStyle(.secondary)
+          .foregroundStyle(SuimyakuTheme.supportingText)
       }
     }
   }
@@ -430,7 +508,7 @@ struct TransferInspectorView: View {
                 .foregroundStyle(chosen ? SuimyakuTheme.stream : .secondary.opacity(0.45))
               Image(systemName: UIFormat.fileSymbol(for: file.path))
                 .uiFont(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(SuimyakuTheme.supportingText)
               VStack(alignment: .leading, spacing: 1) {
                 Text(file.components.last ?? file.path)
                   .uiFont(.caption, weight: chosen ? .medium : .regular)
@@ -450,7 +528,7 @@ struct TransferInspectorView: View {
               }
               Text(UIFormat.bytes(file.length))
                 .uiFont(.caption2, monospacedDigit: true)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(SuimyakuTheme.supportingText)
             }
             .opacity(chosen ? 1 : 0.5)
             .overlay(alignment: .bottom) {
@@ -463,13 +541,13 @@ struct TransferInspectorView: View {
       InspectorCard(title: "ファイル一覧") {
         Text("Magnetからメタデータを取得すると、ここにファイル一覧が表示されます。")
           .uiFont(.caption)
-          .foregroundStyle(.secondary)
+          .foregroundStyle(SuimyakuTheme.supportingText)
       }
     } else if let metadataError {
       InspectorCard(title: "ファイル一覧を読み込めません") {
         Text(metadataError)
           .uiFont(.caption)
-          .foregroundStyle(.secondary)
+          .foregroundStyle(SuimyakuTheme.supportingText)
       }
     } else {
       ProgressView("メタデータを読み込み中…")
@@ -502,7 +580,7 @@ struct TransferInspectorView: View {
       if addresses.isEmpty {
         Text((m?.peers ?? 0) > 0 ? "ピアの情報を取得中です。" : (queue.isRunning(job.id) ? "接続中のピアはありません。" : "転送停止中"))
           .uiFont(.caption)
-          .foregroundStyle(.secondary)
+          .foregroundStyle(SuimyakuTheme.supportingText)
       } else {
         ForEach(addresses, id: \.self) { addr in
           Text(addr)
@@ -534,12 +612,12 @@ struct TransferInspectorView: View {
         if hosts.isEmpty {
           Text("指定トラッカーはありません。")
             .uiFont(.caption)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(SuimyakuTheme.supportingText)
         } else {
           ForEach(Array(hosts), id: \.self) { host in
             Text(host)
               .uiFont(.mono)
-              .foregroundStyle(.secondary)
+              .foregroundStyle(SuimyakuTheme.supportingText)
               .lineLimit(1)
               .truncationMode(.middle)
           }
@@ -547,7 +625,7 @@ struct TransferInspectorView: View {
       } else {
         Text("メタデータ読み込み後に表示されます。")
           .uiFont(.caption)
-          .foregroundStyle(.secondary)
+          .foregroundStyle(SuimyakuTheme.supportingText)
       }
     }
   }
@@ -562,13 +640,13 @@ struct TransferInspectorView: View {
             .foregroundStyle(.green)
           Text("記録されたエラー履歴はありません。")
             .uiFont(.caption)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(SuimyakuTheme.supportingText)
         }
       } else {
         HStack {
           Text("\(history.count)件の記録")
             .uiFont(.caption)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(SuimyakuTheme.supportingText)
           Spacer()
           CopyFeedbackButton(
             title: "すべてコピー",
@@ -597,7 +675,7 @@ struct TransferInspectorView: View {
     HStack(alignment: .firstTextBaseline) {
       Text(label)
         .uiFont(.caption)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(SuimyakuTheme.supportingText)
       Spacer(minLength: 8)
       Text(value)
         .uiFont(.caption, monospacedDigit: true)
@@ -615,7 +693,7 @@ struct TransferInspectorView: View {
         .frame(width: 14)
       Text(text)
         .uiFont(.caption)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(SuimyakuTheme.supportingText)
     }
   }
 }
@@ -628,7 +706,7 @@ private struct InspectorCard<Content: View>: View {
     VStack(alignment: .leading, spacing: 8) {
       Text(title)
         .uiFont(.caption, weight: .semibold)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(SuimyakuTheme.supportingText)
       VStack(alignment: .leading, spacing: 7) {
         content
       }
@@ -673,15 +751,15 @@ struct NetworkPerformanceCard: View {
             .accessibilityLabel("未検証枠の使用率")
             .help("検証前の受信済みブロックと、要求を出して応答を待つブロックの合計です。")
           Text("検証前 \(window.Dirty)　要求中 \(window.Requested)")
-          Text("必要なデータを持つピア").foregroundStyle(.secondary)
+          Text("必要なデータを持つピア").foregroundStyle(SuimyakuTheme.supportingText)
           Text("送信許可あり \(window.Ready)　許可待ち \(window.Choked)")
             .help("必要なデータを持つピアのうち、要求を許可している接続と許可待ちの接続です。許可されてもデータが届くとは限りません。")
           if window.Ready == 0 && window.Choked > 0 && window.Requested == 0 {
-            Text("接続先からの送信許可を待っています。").foregroundStyle(.secondary)
+            Text("接続先からの送信許可を待っています。").foregroundStyle(SuimyakuTheme.supportingText)
           }
         }
         Divider()
-        Text("表示中の累計").foregroundStyle(.secondary)
+        Text("表示中の累計").foregroundStyle(SuimyakuTheme.supportingText)
         Text("発信失敗 \(data.Failures)　宛先拒否 \(data.Denied)")
         Text("ポリシー経由の接続タイムアウト \(data.Timeouts)")
         if !seeding {

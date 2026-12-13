@@ -16,6 +16,8 @@ struct TransferRowView: View {
   @State private var hoveringAction = false
 
   private var accentColor: Color { SuimyakuTheme.tint(for: job.phase) }
+  private var detailColor: Color { isSelected ? .primary : SuimyakuTheme.supportingText }
+  private var rateColor: Color { isSelected ? .primary : SuimyakuTheme.streamText }
 
   private var iconBoxSize: CGFloat {
     (34 * (1 + (fontScale - 1) * 0.4)).rounded()
@@ -27,8 +29,6 @@ struct TransferRowView: View {
 
   private var progressFraction: Double {
     switch job.phase {
-    case .complete:
-      return 1
     case .verifying:
       return UIFormat.exportFraction(job, metrics)
     case .checking:
@@ -58,7 +58,6 @@ struct TransferRowView: View {
       var parts = [UIFormat.bytes(job.total)]
       if let saved = UIFormat.selectionSummary(job) { parts.insert(saved, at: 0) }
       if let dest = job.destinationName { parts.append("保存先: \(dest)") }
-      if job.stagingCleared == true && !job.partialSelection { parts.append("Staging整理済") }
       return parts.joined(separator: " · ")
     case .verifying:
       return metrics?.exportStage?.rawValue ?? "独立検証の準備中"
@@ -111,7 +110,7 @@ struct TransferRowView: View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
           if !job.published && job.queuePriority != .normal {
             Image(systemName: job.queuePriority == .high ? "chevron.up.2" : "chevron.down.2")
-              .foregroundStyle(job.queuePriority == .high ? SuimyakuTheme.stream : Color.secondary)
+              .foregroundStyle(job.queuePriority == .high ? rateColor : detailColor)
               .accessibilityLabel("開始の優先度 " + job.queuePriority.title)
               .help("開始の優先度 " + job.queuePriority.title)
           }
@@ -123,106 +122,116 @@ struct TransferRowView: View {
           PhaseBadge(job: job, metrics: metrics, isActive: isRunning)
         }
 
-        SlimProgressBar(
-          progress: progressFraction,
-          color: accentColor,
-          gradient: SuimyakuTheme.gradient(for: job.phase),
-          indeterminate: isIndeterminate
-        )
-
-        let summary = leftSummary
-        let detail = Text(summary)
-          .help(summary)
-          .uiFont(.caption, monospacedDigit: true)
-          .foregroundStyle(job.phase == .failed ? Color.red : Color.secondary)
-        if job.phase == .metadata, let m = metrics, let remaining = m.pendingLayers {
-          HStack(spacing: 8) {
-            Text("v2ピース層を取得中 · 残り\(remaining)件")
-            Spacer(minLength: 0)
-            Text("\(m.peers)ピア").fixedSize()
-          }
-          .help(summary)
-          .uiFont(.caption, monospacedDigit: true)
-          .foregroundStyle(.secondary)
-        } else if let m = metrics, let wait = UIFormat.waitSummary(job, m) {
-          HStack(spacing: 8) {
-            ViewThatFits(in: .horizontal) {
-              detail
-              Text("\(UIFormat.byteProgress(job)) · \(wait)")
-              VStack(alignment: .leading) {
-                Text(UIFormat.byteProgress(job))
-                Text(wait)
-              }
-            }
-            .lineLimit(1)
-            Spacer(minLength: 0)
-            if m.up > 0 { TransferRate(direction: .up, bytes: m.up).fixedSize() }
-            Text("\(m.peers)ピア").fixedSize()
-          }
-          .uiFont(.caption, monospacedDigit: true)
-          .foregroundStyle(.secondary)
-        } else if showsRates, let m = metrics {
-          let rates = HStack(spacing: 8) {
-            TransferRate(direction: .down, bytes: m.down)
-              .foregroundStyle(m.down > 0 ? SuimyakuTheme.stream : .secondary)
-            TransferRate(direction: .up, bytes: m.up)
-              .foregroundStyle(m.up > 0 ? Color.primary : Color.secondary)
-            MetricText(value: "\(m.peers)ピア", sample: "88ピア")
-              .foregroundStyle(.secondary)
-          }
-          .uiFont(.caption, monospacedDigit: true)
-          .lineLimit(1)
-          HStack(spacing: 4) {
-            if let speedSeries, speedSeries.samples.count >= 2, job.phase == .downloading {
-              let percent = UIFormat.percent(progressFraction)
-              let eta = UIFormat.receptionEstimate(job, series: speedSeries, compact: true)
-              let compact = eta.map { percent + " · 受信" + $0 } ?? percent
-              let sparkline = MiniSparkline(samples: speedSeries.samples).equatable()
-              ViewThatFits(in: .horizontal) {
-                HStack(spacing: 4) {
-                  Text(summary)
-                  Spacer(minLength: 0)
-                  sparkline
-                }
-                HStack(spacing: 4) {
-                  Text(compact)
-                  Spacer(minLength: 0)
-                  sparkline
-                }
-                Text(compact)
-                Text(percent).minimumScaleFactor(0.7)
-              }
-              .lineLimit(1)
-              .uiFont(.caption, monospacedDigit: true)
-              .foregroundStyle(.secondary)
-              .help(summary)
-            } else {
-              detail.lineLimit(1)
-            }
-            Spacer(minLength: 0)
-            rates.fixedSize(horizontal: true, vertical: false).layoutPriority(1)
-          }
-        } else {
-          HStack(spacing: 8) {
-            detail.lineLimit(1)
-            Spacer(minLength: 8)
-            if job.phase == .complete, let msg = job.message, !msg.isEmpty {
-              Text(msg)
-                .uiFont(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .help(msg)
-            }
-          }
+        if job.phase != .complete {
+          SlimProgressBar(
+            progress: progressFraction,
+            color: accentColor,
+            gradient: SuimyakuTheme.gradient(for: job.phase),
+            indeterminate: isIndeterminate
+          )
         }
+
+        details.frame(minHeight: 14, alignment: .leading)
       }
+      // Preserve the progress track and its extra stack spacing on completion.
+      .padding(.vertical, job.phase == .complete ? (5 + 6) / 2.0 : 0)
 
       quickAction
-        .frame(minWidth: showsRates ? actionCircleSize : (74 * (1 + (fontScale - 1) * 0.4)).rounded(), alignment: .trailing)
+        .frame(minWidth: actionCircleSize, alignment: .trailing)
     }
     .padding(.vertical, 8)
     .padding(.horizontal, 4)
     .contentShape(Rectangle())
+    .listRowSeparator(.hidden)
+  }
+
+  @ViewBuilder
+  private var details: some View {
+    let summary = leftSummary
+    let detail = Text(summary)
+      .help(summary)
+      .uiFont(.caption, monospacedDigit: true)
+      .foregroundStyle(job.phase == .failed ? Color.primary : detailColor)
+    if job.phase == .metadata, let m = metrics, let remaining = m.pendingLayers {
+      HStack(spacing: 8) {
+        Text("v2ピース層を取得中 · 残り\(remaining)件")
+        Spacer(minLength: 0)
+        Text("\(m.peers)ピア").fixedSize()
+      }
+      .help(summary)
+      .uiFont(.caption, monospacedDigit: true)
+      .foregroundStyle(detailColor)
+    } else if let m = metrics, let wait = UIFormat.waitSummary(job, m) {
+      HStack(spacing: 8) {
+        ViewThatFits(in: .horizontal) {
+          detail
+          Text("\(UIFormat.byteProgress(job)) · \(wait)")
+          VStack(alignment: .leading) {
+            Text(UIFormat.byteProgress(job))
+            Text(wait)
+          }
+        }
+        .lineLimit(1)
+        Spacer(minLength: 0)
+        if m.up > 0 { TransferRate(direction: .up, bytes: m.up).fixedSize() }
+        Text("\(m.peers)ピア").fixedSize()
+      }
+      .uiFont(.caption, monospacedDigit: true)
+      .foregroundStyle(detailColor)
+    } else if showsRates, let m = metrics {
+      let rates = HStack(spacing: 8) {
+        TransferRate(direction: .down, bytes: m.down)
+          .foregroundStyle(m.down > 0 ? rateColor : detailColor)
+        TransferRate(direction: .up, bytes: m.up)
+          .foregroundStyle(m.up > 0 ? Color.primary : detailColor)
+        MetricText(value: "\(m.peers)ピア", sample: "88ピア")
+          .foregroundStyle(detailColor)
+      }
+      .uiFont(.caption, monospacedDigit: true)
+      .lineLimit(1)
+      HStack(spacing: 4) {
+        if let speedSeries, speedSeries.samples.count >= 2, job.phase == .downloading {
+          let percent = UIFormat.percent(progressFraction)
+          let eta = UIFormat.receptionEstimate(job, series: speedSeries, compact: true)
+          let compact = eta.map { percent + " · 受信" + $0 } ?? percent
+          let sparkline = MiniSparkline(samples: speedSeries.samples).equatable()
+          ViewThatFits(in: .horizontal) {
+            HStack(spacing: 4) {
+              Text(summary)
+              Spacer(minLength: 0)
+              sparkline
+            }
+            HStack(spacing: 4) {
+              Text(compact)
+              Spacer(minLength: 0)
+              sparkline
+            }
+            Text(compact)
+            Text(percent).minimumScaleFactor(0.7)
+          }
+          .lineLimit(1)
+          .uiFont(.caption, monospacedDigit: true)
+          .foregroundStyle(detailColor)
+          .help(summary)
+        } else {
+          detail.lineLimit(1)
+        }
+        Spacer(minLength: 0)
+        rates.fixedSize(horizontal: true, vertical: false).layoutPriority(1)
+      }
+    } else {
+      HStack(spacing: 8) {
+        detail.lineLimit(1)
+        Spacer(minLength: 8)
+        if job.phase == .complete, let msg = job.message, !msg.isEmpty {
+          Text(msg)
+            .uiFont(.caption)
+            .foregroundStyle(detailColor)
+            .lineLimit(1)
+            .help(msg)
+        }
+      }
+    }
   }
 
   @ViewBuilder
@@ -261,7 +270,7 @@ struct TransferRowView: View {
           .controlSize(.small)
         Text(job.phase == .verifying ? "保存中" : "整理中")
           .uiFont(.caption2, weight: .medium)
-          .foregroundStyle(SuimyakuTheme.verify)
+          .foregroundStyle(detailColor)
       }
     } else if job.canPause || (job.canStart && !isRunning) {
       let isOn = job.canPause
@@ -284,7 +293,7 @@ struct TransferRowView: View {
             )
           Image(systemName: isOn ? "pause.fill" : "play.fill")
             .uiFont(size: 11, weight: .semibold)
-            .foregroundStyle(isOn ? SuimyakuTheme.stream : Color.primary)
+            .foregroundStyle(isOn ? rateColor : Color.primary)
             .offset(x: isOn ? 0 : 0.5)
         }
         .frame(width: actionCircleSize, height: actionCircleSize)

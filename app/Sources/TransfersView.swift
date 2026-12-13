@@ -34,6 +34,7 @@ struct TransfersView: View {
   @AppStorage(AppCommandsState.suggestClipboardKey) private var suggestClipboardMagnet = false
   @State private var filter: TransferFilter = .all
   @State private var searchText = ""
+  @State private var position = SearchPosition()
   @FocusState private var searchFocused: Bool
   @State private var setup: TransferJob?
   @State private var seedTarget: TransferJob?
@@ -198,10 +199,12 @@ struct TransfersView: View {
     .toolbar { toolbarContent }
     .onAppear {
       mainViewVisible = true
+      commands.dockBadge.viewingTransfers = windowState == .key
       queue.setPresentation(visible: windowVisible, peerDetail: requestedPeers)
       if windowState == .key { refreshClipboardMagnet() }
     }
     .onChange(of: windowState) { _, state in
+      commands.dockBadge.viewingTransfers = mainViewVisible && state == .key
       if mainViewVisible && state == .key { refreshClipboardMagnet() }
     }
     .onChange(of: suggestClipboardMagnet) {
@@ -215,6 +218,7 @@ struct TransfersView: View {
     }
     .onDisappear {
       mainViewVisible = false
+      commands.dockBadge.viewingTransfers = false
       queue.setPresentation(visible: false, peerDetail: nil)
       clipboardMagnet = nil
       pendingMagnetSetup = nil
@@ -238,6 +242,7 @@ struct TransfersView: View {
           comparingHash: $comparingHash,
           comparingChecksum: $comparingChecksum,
           onConfigure: configure,
+          onSeed: { seedTarget = $0 },
           onOpenBandwidth: { bandwidth = $0 }
         )
       }
@@ -299,10 +304,10 @@ struct TransfersView: View {
       .fileImporter(
         isPresented: $commands.showTorrentPicker,
         allowedContentTypes: [UTType(filenameExtension: "torrent") ?? .data],
-        allowsMultipleSelection: true
+        allowsMultipleSelection: commands.torrentPickerTarget == nil
       ) { result in
         switch result {
-        case .success(let urls): openURLs(urls)
+        case .success(let urls): openURLs(urls, forMagnet: commands.torrentPickerTarget)
         case .failure(let error):
           if (error as NSError).code != NSUserCancelledError { queue.notice = error.localizedDescription }
         }
@@ -429,6 +434,7 @@ struct TransfersView: View {
         let count = queue.jobs.count(where: item.matches)
         let active = filter == item
         Button {
+          if item != filter { position.restore = nil }
           filter = item
         } label: {
           HStack(spacing: 4) {
@@ -436,15 +442,15 @@ struct TransfersView: View {
             if count > 0 || item == .all {
               Text("\(count)")
                 .uiFont(.caption2, monospacedDigit: true)
-                .foregroundStyle(active ? Color.white.opacity(0.85) : Color.secondary)
+                .foregroundStyle(active ? SuimyakuTheme.onStream : Color.secondary)
             }
           }
           .uiFont(.caption, weight: active ? .semibold : .regular)
-          .foregroundStyle(active ? Color.white : Color.primary)
+          .foregroundStyle(active ? SuimyakuTheme.onStream : Color.primary)
           .padding(.horizontal, 9)
           .padding(.vertical, 4)
           .background(
-            active ? SuimyakuTheme.stream : Color.primary.opacity(0.06),
+            active ? SuimyakuTheme.streamText : Color.primary.opacity(0.06),
             in: Capsule()
           )
         }
@@ -480,7 +486,13 @@ struct TransfersView: View {
         Image(systemName: "magnifyingglass")
           .uiFont(.caption)
           .foregroundStyle(.secondary)
-        TextField("検索 (⌘F)", text: $searchText)
+        TextField("検索 (⌘F)", text: Binding(
+          get: { searchText },
+          set: { query in
+            if searchText.isEmpty, !query.isEmpty { position.capture(in: filteredJobs) }
+            searchText = query
+          }
+        ))
           .textFieldStyle(.plain)
           .uiFont(.callout)
           .focused($searchFocused)
@@ -588,8 +600,12 @@ struct TransfersView: View {
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
     } else {
+      let rows = filteredJobs
+      let restoreIndex = searchText.isEmpty ? position.restore.flatMap { anchor in
+        rows.firstIndex { $0.id == anchor.id }
+      } : nil
       List(selection: $commands.selectedJobIDs) {
-        ForEach(filteredJobs) { row in
+        ForEach(rows) { row in
           TransferRowView(
             job: row,
             metrics: queue.metrics[row.id],
@@ -600,6 +616,11 @@ struct TransfersView: View {
             onConfigure: { configure(row) },
             onReveal: { queue.revealInFinder(row.id) }
           )
+          .background {
+            if searchText.isEmpty && (position.table == nil || position.restore != nil) {
+              ListProbe(position: position, restoreIndex: restoreIndex)
+            }
+          }
           .tag(row.id)
           .simultaneousGesture(
             TapGesture(count: 2).onEnded {
@@ -610,10 +631,10 @@ struct TransfersView: View {
         }
         .onMove(perform: canReorder ? { queue.move(fromOffsets: $0, toOffset: $1) } : nil)
       }
+      .listStyle(.inset)
       // AppKit can reenter the table delegate when filter changes move a
       // selected row. Give each query its own table, never each progress tick.
       .id(searchText)
-      .listStyle(.inset(alternatesRowBackgrounds: true))
       .onKeyPress(.space) {
         guard !searchFocused, let job = selectedJob else { return .ignored }
         toggleRunState(job)
@@ -643,7 +664,7 @@ struct TransfersView: View {
 
       HStack(spacing: 10) {
         Button {
-          commands.showTorrentPicker = true
+          commands.openTorrentPicker()
         } label: {
           Label("Torrentを開く", systemImage: "plus")
             .uiFont(.callout, weight: .medium)
@@ -675,6 +696,12 @@ struct TransfersView: View {
     }
     .padding(32)
     .frame(maxWidth: .infinity, maxHeight: .infinity)
+  }
+
+  private func continueMagnet(_ row: TransferJob) -> some View {
+    Button("Torrentで続行…") { commands.openTorrentPicker(forMagnet: row.id) }
+      .controlSize(.small)
+      .help("同じ配布の.torrentファイルを選び、保存先を引き継いでファイルを選択します。")
   }
 
   @ViewBuilder
@@ -711,6 +738,7 @@ struct TransfersView: View {
           Button("再ハッシュ") { queue.rehash(row.id) }
             .controlSize(.small)
         }
+        if row.magnet != nil { continueMagnet(row) }
         if !row.published && !row.canRenameAfterConflict && !queue.isRunning(row.id) {
           Button(row.magnet == nil ? "保存先を選び直す…" : "Magnetの設定…") { editTransfer(row) }
             .controlSize(.small)
@@ -737,7 +765,7 @@ struct TransfersView: View {
         VStack(alignment: .leading, spacing: 2) {
           if let date = row.magnetRetryAt {
             Text(UIFormat.magnetRetrySummary(date)).uiFont(.caption, weight: .medium)
-            Text("空き枠で順番に再検索します。一時停止で検索を止められます。同じ配布のTorrentファイルでも続行できます。")
+            Text("一時停止すると再検索を止められます。")
               .uiFont(.caption).foregroundStyle(.secondary)
           } else {
             Text(row.phase == .paused ? "メタデータ取得を一時停止中" :
@@ -759,6 +787,7 @@ struct TransfersView: View {
             queue.start(row.id)
           }.controlSize(.small)
         }
+        continueMagnet(row)
         Button("Magnetの設定…") { editTransfer(row) }.controlSize(.small)
       }
       .padding(.horizontal, 14).padding(.vertical, 8)
@@ -779,16 +808,10 @@ struct TransfersView: View {
       .padding(.horizontal, 14)
       .padding(.vertical, 8)
       .background(SuimyakuTheme.stream.opacity(0.08))
-    } else if row.phase == .complete, let saved = UIFormat.selectionSummary(row) {
-      Label("\(saved)。シードには全ファイルの保存が必要です。", systemImage: "info.circle")
-        .uiFont(.caption)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 14).padding(.vertical, 8)
-        .background(SuimyakuTheme.stream.opacity(0.07))
-    } else if row.canSeed || row.phase == .seeding {
+    } else if row.phase == .seeding {
       HStack(spacing: 8) {
         Image(systemName: "arrow.up.circle").foregroundStyle(SuimyakuTheme.stream)
-        if row.phase == .seeding, let session = queue.seedSessions[row.id] {
+        if let session = queue.seedSessions[row.id] {
           let sent = max(0, row.uploaded - session.initial)
           let ratio = Double(sent) / Double(max(1, row.total))
           let minutes = queue.metrics[row.id]?.seedMinutes ?? 0
@@ -797,15 +820,10 @@ struct TransfersView: View {
           Spacer()
           Text(session.limit.rawValue).foregroundStyle(.secondary)
           Button("シードを停止") { queue.pause(row.id) }
-        } else if row.phase == .seeding {
+        } else {
           Text("シード前の照合中 \(UIFormat.percent(queue.metrics[row.id]?.verification ?? 0))")
           Spacer()
           Button("中止") { queue.pause(row.id) }
-        } else {
-          Text(row.message ?? "全ファイルを保存したジョブはシードできます。")
-            .lineLimit(2).help(row.message ?? "")
-          Spacer()
-          Button("シードを開始…") { seedTarget = row }.disabled(queue.isRunning(row.id))
         }
       }
       .uiFont(.caption)
@@ -859,47 +877,41 @@ struct TransfersView: View {
 
   private var statusBar: some View {
     HStack(spacing: 12) {
-      HStack(spacing: 8) {
-        Label("Sandbox隔離 · UPnPオフ", systemImage: "shield.lefthalf.filled")
-          .foregroundStyle(SuimyakuTheme.stream)
-          .help("通信ワーカーには担当ジョブで許可した受信ファイルだけを渡します。UPnP・LPD・Webseedは無効です。")
-        Text("·").foregroundStyle(.tertiary)
-        Button {
-          openSettings()
-        } label: {
-          HStack(spacing: 4) {
-            Image(systemName: queue.settings.socks5Enabled ? "lock.shield" : "network")
-            Text(queue.settings.socks5Enabled ? "SOCKS5（実験）" : "通常接続（IP公開）")
-          }
-          .foregroundStyle(queue.settings.socks5Enabled ? SuimyakuTheme.stream : .secondary)
-          .padding(.horizontal, 7)
-          .padding(.vertical, 2)
-          .background(
-            queue.settings.socks5Enabled
-              ? SuimyakuTheme.stream.opacity(0.11)
-              : Color.primary.opacity(0.05),
-            in: Capsule()
-          )
+      Button {
+        openSettings()
+      } label: {
+        HStack(spacing: 4) {
+          Image(systemName: queue.settings.socks5Enabled ? "lock.shield" : "network")
+          Text(queue.settings.socks5Enabled ? "SOCKS5（実験）" : "通常接続（IP公開）")
         }
-        .buttonStyle(.plain)
-        .help(
+        .foregroundStyle(queue.settings.socks5Enabled ? SuimyakuTheme.streamText : .secondary)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2)
+        .background(
           queue.settings.socks5Enabled
-            ? "SOCKS5経由の発信TCPのみ。プロキシ障害時は直接接続しません。匿名性は保証されません。（クリックして設定を開く）"
-            : "通常接続のため接続先には自分のIPアドレスが公開されます。（クリックして設定を開く）"
+            ? SuimyakuTheme.stream.opacity(0.11)
+            : Color.primary.opacity(0.05),
+          in: Capsule()
         )
       }
+      .buttonStyle(.plain)
+      .help(
+        queue.settings.socks5Enabled
+          ? "SOCKS5経由の発信TCPのみ。プロキシ障害時は直接接続しません。匿名性は保証されません。（クリックして設定を開く）"
+          : "通常接続のため接続先には自分のIPアドレスが公開されます。（クリックして設定を開く）"
+      )
 
       Spacer()
 
       Label("稼働 \(queue.activeWorkerCount) / \(queue.settings.slots) 枠", systemImage: "bolt.horizontal.circle")
-        .foregroundStyle(queue.activeWorkerCount > 0 ? SuimyakuTheme.stream : .secondary)
+        .foregroundStyle(queue.activeWorkerCount > 0 ? SuimyakuTheme.streamText : .secondary)
         .monospacedDigit()
       Text("·").foregroundStyle(.tertiary)
 
       if queue.hasWorkers {
         HStack(spacing: 10) {
           TransferRate(direction: .down, bytes: queue.totalDownRate)
-            .foregroundStyle(queue.totalDownRate > 0 ? SuimyakuTheme.stream : .secondary)
+            .foregroundStyle(queue.totalDownRate > 0 ? SuimyakuTheme.streamText : .secondary)
           TransferRate(direction: .up, bytes: queue.totalUpRate)
             .foregroundStyle(.secondary)
         }
@@ -939,7 +951,7 @@ struct TransfersView: View {
     let content = VStack(spacing: 10) {
       Image(systemName: "arrow.down.doc.fill")
         .font(.system(size: 38))
-        .foregroundStyle(SuimyakuTheme.stream)
+        .foregroundStyle(SuimyakuTheme.streamText)
         .symbolEffect(.bounce, value: reduceMotion ? false : dropTargeted)
       Text("ここにドロップしてTorrentを追加")
         .uiFont(.title3)
@@ -961,7 +973,7 @@ struct TransfersView: View {
   private var toolbarContent: some ToolbarContent {
     ToolbarItemGroup(placement: .primaryAction) {
       Button {
-        commands.showTorrentPicker = true
+        commands.openTorrentPicker()
       } label: {
         Label("Torrentを追加", systemImage: "plus")
       }
@@ -1146,7 +1158,7 @@ struct TransfersView: View {
     }
   }
 
-  private func openURLs(_ urls: [URL]) {
+  private func openURLs(_ urls: [URL], forMagnet target: UUID? = nil) {
     if let magnetURL = urls.first(where: { $0.scheme?.lowercased() == "magnet" }) {
       if !mainViewVisible { commands.openMainWindow?() }
       commands.openMagnetSheet(prefill: magnetURL.absoluteString)
@@ -1156,10 +1168,13 @@ struct TransfersView: View {
     Task {
       for url in fileURLs {
         do {
-          let id = try await queue.importTorrent(url)
+          let id = try await queue.importTorrent(url, forMagnet: target)
           guard mainViewVisible else { continue }
           selectImported(id)
-          if setup == nil, let j = queue.job(id), j.phase == .configure {
+          if target != nil {
+            searchFocused = false
+            pendingMagnetSetup = id
+          } else if setup == nil, let j = queue.job(id), j.phase == .configure {
             configure(j)
           }
         } catch {
@@ -1175,6 +1190,7 @@ struct TransfersView: View {
 
   private func selectImported(_ id: UUID) {
     if !filteredJobs.contains(where: { $0.id == id }) {
+      position.restore = nil
       filter = .all
       searchText = ""
     }
@@ -1269,4 +1285,47 @@ private struct WindowVisibility: NSViewRepresentable {
       visible.wrappedValue = window?.occlusionState.contains(.visible) == true
     }
   }
+}
+
+// A rebuilt List estimates offscreen row heights, so restoring a raw pixel
+// offset can land several jobs away. Keep the original job and its inset.
+@MainActor private final class SearchPosition {
+  weak var table: NSTableView?
+  var restore: (id: UUID, inset: CGFloat)?
+
+  func capture(in rows: [TransferJob]) {
+    restore = nil
+    guard let table else { return }
+    self.table = nil
+    let top = table.rows(in: table.visibleRect).location
+    guard rows.indices.contains(top), top > 0 else { return }
+    restore = (rows[top].id, table.visibleRect.minY - table.rect(ofRow: top).minY)
+  }
+
+  func attach(_ table: NSTableView, index: Int?) {
+    self.table = table
+    guard let restore else { return }
+    self.restore = nil
+    guard let index, index < table.numberOfRows else { return }
+    table.scrollRowToVisible(index)
+    table.layoutSubtreeIfNeeded()
+    table.scroll(NSPoint(x: 0, y: table.rect(ofRow: index).minY + restore.inset))
+  }
+}
+
+private struct ListProbe: NSViewRepresentable {
+  let position: SearchPosition
+  let restoreIndex: Int?
+
+  func makeNSView(context: Context) -> NSView {
+    let view = NSView()
+    DispatchQueue.main.async { [weak view] in
+      guard let table = view?.enclosingScrollView?.documentView as? NSTableView,
+        table !== position.table else { return }
+      position.attach(table, index: restoreIndex)
+    }
+    return view
+  }
+
+  func updateNSView(_ view: NSView, context: Context) {}
 }

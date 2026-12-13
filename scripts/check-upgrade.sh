@@ -4,7 +4,6 @@ cd "$(dirname "$0")/.."
 mkdir -p .build
 root=$(mktemp -d "$PWD/.build/upgrade.XXXXXXXX")
 trap 'rm -rf "$root"' EXIT
-git archive refs/tags/v0.9.8 app | tar -x -C "$root"
 compile_trial() {
     local source=$1 target=$2 file
     shift 2
@@ -16,8 +15,14 @@ compile_trial() {
     xcrun swiftc -swift-version 6 -parse-as-library -import-objc-header "$source/app/Config/Filesystem.h" \
         -target "$(uname -m)-apple-macos26.0" "$@" "${files[@]}" tests/upgrade/Journal.swift -o "$target"
 }
-compile_trial "$root" "$root/old" -D WRITE_LEGACY
 compile_trial "$PWD" "$root/current"
-"$root/old" "$root/queue"
-"$root/current" "$root/queue"
-"$root/current" "$root/queue"
+for version in v0.9.8 v0.9.9; do
+    trial="$root/$version"
+    mkdir "$trial"
+    git archive "refs/tags/$version" app | tar -x -C "$trial"
+    compile_trial "$trial" "$trial/old" -D WRITE_LEGACY
+    echo "Checking upgrade from $version"
+    "$trial/old" "$trial/queue"
+    "$root/current" "$trial/queue"
+    "$root/current" "$trial/queue"
+done

@@ -53,8 +53,24 @@ extension TransferChecks {
     queue.start(id)
     try await wait(queue, id: id) { $0.magnetRetryAt != nil && !queue.hasWorkers }
     let replacement = root.appendingPathComponent("retry.torrent")
+    let unrelated = encoded("unrelated", [("c", Data([3]))])
+    try unrelated.write(to: replacement)
+    do {
+      _ = try await queue.importTorrent(replacement, forMagnet: fallback)
+      throw TransferError("accepted unrelated torrent")
+    } catch let error as TransferError where error.message.contains("InfoHash") {}
     try other.write(to: replacement)
-    try require(try await queue.importTorrent(replacement) == fallback, "retry fallback duplicated job")
+    do {
+      _ = try await queue.importTorrent(replacement, forMagnet: id)
+      throw TransferError("redirected fallback to a different pending Magnet")
+    } catch let error as TransferError where error.message.contains("InfoHash") {}
+    try require(queue.jobs.count == 2 && queue.job(fallback)?.magnetRetryAt != nil
+      && queue.job(id)?.magnetRetryAt != nil, "rejected fallback changed pending jobs")
+    try require(try await queue.importTorrent(replacement, forMagnet: fallback) == fallback, "retry fallback duplicated job")
+    do {
+      _ = try await queue.importTorrent(replacement, forMagnet: fallback)
+      throw TransferError("accepted stale Magnet picker")
+    } catch let error as TransferError where error.message.contains("取得待ち") {}
     try require(queue.job(fallback)?.magnetRetryAt == nil && queue.job(fallback)?.phase == .configure
       && queue.job(fallback)?.bookmark != nil, "fallback kept retry or lost destination")
     queue.prepareToQuit()

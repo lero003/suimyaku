@@ -578,7 +578,7 @@ final class TransferQueue {
     }
     usageRevision += 1
   }
-  func importTorrent(_ url: URL) async throws -> UUID {
+  func importTorrent(_ url: URL, forMagnet target: UUID? = nil) async throws -> UUID {
     let access = url.startAccessingSecurityScopedResource()
     defer { if access { url.stopAccessingSecurityScopedResource() } }
     guard loaded else { throw TransferError("キューが使用できません。") }
@@ -595,6 +595,15 @@ final class TransferQueue {
     try Task.checkCancellation()
     let canonical = jobs.firstIndex { $0.hash == m.hash }
     let pendingV2 = jobs.firstIndex { m.v2Hash != nil && $0.v2Identity == m.v2Hash }
+    // The picker may have stayed open while metadata arrived or the job was removed.
+    if let target {
+      guard let item = job(target), item.magnet != nil else {
+        throw TransferError("このMagnetの取得待ちは終了しました。一覧で転送状況を確認してください。")
+      }
+      guard let match = canonical ?? pendingV2, jobs[match].id == target else {
+        throw TransferError("選択したMagnetとInfoHashが一致しません。同じ配布のTorrentファイルを選んでください。")
+      }
+    }
     if let i = canonical ?? pendingV2 {
       let id = jobs[i].id
       if let pending = jobs[i].magnet {
