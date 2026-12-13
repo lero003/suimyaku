@@ -148,7 +148,7 @@ struct FileSelectionSheet: View {
           if !model.tree.launchablePathIDs.isEmpty {
             HStack(spacing: 4) {
               FileNameWarning().accessibilityHidden(true)
-              Text("元のパスにアプリなどの拡張子があるファイル \(model.tree.launchablePathIDs.count)件（選択中 \(model.selection.selectedWarnings)件）")
+              Text("アプリなどの拡張子を含む項目 \(model.tree.launchablePathIDs.count)件（選択中 \(model.selection.selectedWarnings)件）")
                 .fixedSize(horizontal: false, vertical: true)
               if model.tree.launchablePathIDs.count < realFiles.count {
                 Toggle("注意項目のみ", isOn: $fileFilter.warningsOnly)
@@ -158,7 +158,9 @@ struct FileSelectionSheet: View {
               }
             }
             .uiFont(.caption)
-            .help("名前だけを確認しています。開く前に配布元を確認してください。")
+            Text("元のパスの拡張子だけを確認しています。マークがなくても安全とは限りません。")
+              .uiFont(.caption).foregroundStyle(.secondary)
+              .fixedSize(horizontal: false, vertical: true)
           }
         }
         Spacer()
@@ -199,16 +201,14 @@ struct FileSelectionSheet: View {
           .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
 
           Button(filtered == nil ? "すべて選択" : "表示分を選択") {
-            model.setAllVisible(true)
-            refreshCount += 1
+            if model.setAllVisible(true) { refreshCount += 1 }
           }
-          .disabled(fileFilter != appliedFilter || visibleFiles.isEmpty)
+          .disabled(fileFilter != appliedFilter || !model.canSetAllVisible(true))
           .controlSize(.small)
           Button(filtered == nil ? "解除" : "表示分を解除") {
-            model.setAllVisible(false)
-            refreshCount += 1
+            if model.setAllVisible(false) { refreshCount += 1 }
           }
-          .disabled(fileFilter != appliedFilter || visibleFiles.isEmpty)
+          .disabled(fileFilter != appliedFilter || !model.canSetAllVisible(false))
           .controlSize(.small)
         }
         filterSummary
@@ -216,9 +216,18 @@ struct FileSelectionSheet: View {
 
       Group {
         if filtered == nil {
-          FileTreeList(model: model, change: change)
+          FileTreeList(model: model, change: change) { row in
+            guard fileFilter == appliedFilter else { return }
+            model.toggleFolder(row)
+            refreshCount += 1
+          }
         } else if visibleFiles.isEmpty {
-          ContentUnavailableView.search(text: appliedFilter.text)
+          if appliedFilter.warningsOnly {
+            ContentUnavailableView("一致する注意項目がありません", systemImage: "line.3.horizontal.decrease",
+              description: Text("「注意項目のみ」をオフにすると、すべての項目から検索できます。"))
+          } else {
+            ContentUnavailableView.search(text: appliedFilter.text)
+          }
         } else {
           List(visibleFiles) { file in
             Toggle(
@@ -387,10 +396,11 @@ struct FileSelectionSheet: View {
           }
         }
         if model.hiddenSelected > 0 && !visibleFiles.isEmpty {
-          Button("検索結果だけを選択") {
+          Button("表示分だけを選択") {
             model.selectOnlyMatches()
             refreshCount += 1
           }
+          .help("表示中の項目をすべて選択し、非表示の項目の選択を解除します。")
         }
       }
       .controlSize(.small)

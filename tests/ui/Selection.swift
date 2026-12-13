@@ -282,8 +282,8 @@ import SwiftUI
     try show(" MANUAL ", true)
     guard model.filtered?.map(\.id) == [0], model.hiddenSelected == 2 else { exit(51) }
     try show("", true)
-    model.setAllVisible(false)
-    model.setAllVisible(false)
+    guard !model.canSetAllVisible(true), model.setAllVisible(false), !model.setAllVisible(false),
+      !model.canSetAllVisible(false) else { exit(52) }
     guard model.selection.ids == [2], model.selection.bytes == 3, model.selection.selectedWarnings == 0,
       model.hiddenSelected == 1, model.canUndoReplacement else { exit(52) }
     try show("Manual", false)
@@ -291,12 +291,19 @@ import SwiftUI
     guard model.selection.ids == [0, 1, 2], model.selection.selectedWarnings == 2,
       model.selection.bytes == 6, model.hiddenSelected == 1 else { exit(53) }
     try show("tar", true)
-    model.setAllVisible(true)
-    guard model.filtered?.isEmpty == true, model.hiddenSelected == 3 else { exit(54) }
+    guard !model.setAllVisible(true), model.filtered?.isEmpty == true, model.hiddenSelected == 3 else { exit(54) }
     try show(" ", false)
-    model.setAllVisible(true)
+    guard model.setAllVisible(true), !model.setAllVisible(true),
+      model.replacementSummary == "すべて選択しました。" else { exit(55) }
     model.undoReplacement()
     guard model.filtered == nil, model.selection.ids == [0, 1, 2], model.hiddenSelected == 0 else { exit(55) }
+    let folder = model.rows.first { if case .folder = $0.id { true } else { false } }!
+    model.toggleFolder(folder)
+    guard model.selection.ids == [1, 2], model.selection.selectedWarnings == 1 else { exit(56) }
+    try show("tar", false)
+    model.undoReplacement()
+    guard model.selection.ids == [0, 1, 2], model.hiddenSelected == 3,
+      model.selection.count(in: folder) == 1, model.selection.selectedWarnings == 2 else { exit(57) }
     print("OK: name warning filter with text, hidden selections, undo and empty results")
   }
 
@@ -309,6 +316,21 @@ import SwiftUI
     let all = Set(files.map(\.id))
     let rows = try tree.rows(expanded: [])
     let model = FileTreeModel(tree: tree, selection: FileTree.Selection(tree: tree, selected: all), rows: rows)
+    var usage = rusage()
+    getrusage(RUSAGE_SELF, &usage)
+    let before = usage.ru_maxrss
+    let startClear = ContinuousClock.now
+    guard model.setAllVisible(false), model.selection.ids.isEmpty else { exit(58) }
+    let clear = startClear.duration(to: .now)
+    let startAll = ContinuousClock.now
+    guard model.setAllVisible(true) else { exit(59) }
+    let select = startAll.duration(to: .now)
+    let startUndo = ContinuousClock.now
+    model.undoReplacement()
+    let undoAll = startUndo.duration(to: .now)
+    guard model.selection.ids.isEmpty, model.setAllVisible(true), model.selection.ids == all else { exit(60) }
+    getrusage(RUSAGE_SELF, &usage)
+    print("OK: MainActor 50k clear \(clear), select \(select), undo \(undoAll), peak RSS bytes \(before) -> \(usage.ru_maxrss)")
     let matches = files.filter { $0.path.localizedCaseInsensitiveContains(".VTT") }
     model.showMatches(matches)
     model.setVisible(matches[...], false)

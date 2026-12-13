@@ -37,17 +37,32 @@ final class FileTreeModel {
     selection.set(files, on)
   }
 
-  func setAllVisible(_ on: Bool) {
-    let visible = filtered ?? tree.files
+  func canSetAllVisible(_ on: Bool) -> Bool {
     let selected = selection.ids.count - hiddenSelected
-    guard on ? selected < visible.count : selected > 0 else { return }
-    beforeReplacement = (selection, hiddenSelected, on ? "表示分を選択しました。" : "表示分を解除しました。")
-    selection.set(visible[...], on)
+    return on ? selected < (filtered ?? tree.files).count : selected > 0
+  }
+
+  func setAllVisible(_ on: Bool) -> Bool {
+    guard canSetAllVisible(on) else { return false }
+    let summary = filtered == nil
+      ? (on ? "すべて選択しました。" : "すべて解除しました。")
+      : (on ? "表示分を選択しました。" : "表示分を解除しました。")
+    beforeReplacement = (selection, hiddenSelected, summary)
+    if let filtered { selection.set(filtered[...], on) }
+    else { selection = FileTree.Selection(tree: tree, matching: on ? tree.files : []) }
+    return true
+  }
+
+  func toggleFolder(_ row: FileTree.Row) {
+    guard filtered == nil, case .folder = row.id else { return }
+    let on = selection.count(in: row) != row.files.count
+    beforeReplacement = (selection, 0, on ? "フォルダ内を選択しました。" : "フォルダ内を解除しました。")
+    selection.set(row.files, on)
   }
 
   func selectOnlyMatches() {
     guard let filtered, !filtered.isEmpty, hiddenSelected > 0 else { return }
-    beforeReplacement = (selection, hiddenSelected, "検索結果だけを選択しました。")
+    beforeReplacement = (selection, hiddenSelected, "表示分だけを選択しました。")
     selection = FileTree.Selection(tree: tree, matching: filtered)
     hiddenSelected = 0
   }
@@ -90,6 +105,7 @@ struct FileNameWarning: View {
 struct FileTreeList: View {
   let model: FileTreeModel
   let change: (ArraySlice<TorrentFile>, Bool) -> Void
+  let toggleFolder: (FileTree.Row) -> Void
 
   var body: some View {
     List(model.rows) { row in
@@ -107,7 +123,7 @@ struct FileTreeList: View {
           .accessibilityLabel("\(row.name)を\(open ? "閉じる" : "開く")")
           let count = model.selection.count(in: row)
           let all = count == row.files.count
-          Button { change(row.files, !all) } label: {
+          Button { toggleFolder(row) } label: {
             HStack(spacing: 6) {
               Image(systemName: all ? "checkmark.square.fill" : count == 0 ? "square" : "minus.square.fill")
                 .foregroundStyle(count > 0 ? SuimyakuTheme.stream : .secondary)
