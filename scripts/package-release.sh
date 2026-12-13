@@ -49,11 +49,12 @@ worker="$helper/Contents/Helpers/suimyaku-worker"
 
 [[ $(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist") == dev.suimyaku.app ]] || fail "Unexpected application identifier."
 [[ $(plutil -extract CFBundleShortVersionString raw "$helper/Contents/Info.plist") == "$version" ]] || fail "Helper version differs from app version."
+[[ $(plutil -extract CFBundleVersion raw "$helper/Contents/Info.plist") == $(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist") ]] || fail "Helper build differs from app build."
 for binary in "$app/Contents/MacOS/Suimyaku" "$helper/Contents/MacOS/WorkerLauncher" "$worker"; do
     [[ $(lipo -archs "$binary") == arm64 ]] || fail "Unexpected architecture in $binary."
 done
 [[ -s "$app/Contents/Resources/ThirdPartyNotices.txt" ]] || fail "Missing third-party notices."
-unzip -tq "$app/Contents/Resources/TorrentSource.zip" '*/LICENSE' '*/suimyaku_window.go' >/dev/null || fail "Missing or invalid modified engine source."
+unzip -tq "$app/Contents/Resources/TorrentSource.zip" '*/LICENSE' '*/suimyaku_window.go' '*/suimyaku_hybrid.go' >/dev/null || fail "Missing or invalid modified engine source."
 codesign --force --sign "$identity" --timestamp --options runtime --entitlements app/Config/Inherit.entitlements "$worker"
 # Derive the macOS group from the actual Developer ID signature.
 team=$(codesign -dv "$worker" 2>&1 | sed -n 's/^TeamIdentifier=//p')
