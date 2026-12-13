@@ -2,6 +2,8 @@
 
 この文書は公開版v0.9.7を対象とする。[前版v0.9.6の設計](https://github.com/lero003/suimyaku/blob/v0.9.6/docs/architecture.md)も参照できる。メインとヘルパーの最低対応OSはmacOS 26。
 
+開発中のv0.9.8で加わる探索経路の引き継ぎ、hybridの二重検証、Magnetの制限は[設計と試験記録](hybrid-0.9.8.md)にまとめた。
+
 ## プロセスと永続化
 
 ![メインアプリが3件の転送ワーカーに承認済みのファイル記述子を渡す例](../assets/transfer-flow.png)

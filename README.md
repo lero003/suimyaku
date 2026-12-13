@@ -384,7 +384,7 @@ make run
 
 転送エンジンには [anacrolix/torrent](https://github.com/anacrolix/torrent) を使い、未検証データの量やピアへの要求を Suimyaku 向けに調整しています。改変したエンジンには MPL-2.0 が適用されます。[ライセンス本文と改変後のソースの確認方法](THIRD_PARTY_NOTICES.md)を参照してください。
 
-ワーカーのビルドと検査には make を使います。[ビルドスクリプト](scripts/worker-go.py)が [go.mod](worker/go.mod) の指定と取得したモジュールのチェックサム、変更対象のファイルを照合し、一時コピーに[追加コード](scripts/torrent-window.go)を組み込みます。共有のGoモジュールキャッシュには変更を加えません。直接の `go build` や `go test` ではこの処理を通らないため、個別の検査には `python3 scripts/worker-go.py go test -tags nowebtorrent ./...` を使ってください。エンジンのバージョン変更時は差分の再確認が必要です。
+ワーカーのビルドと検査には make を使います。[ビルドスクリプト](scripts/worker-go.py)が [go.mod](worker/go.mod) の指定と取得したモジュールのチェックサム、変更対象のファイルを照合し、一時コピーに[受信枠の管理](scripts/torrent-window.go)と[hybridの検証](scripts/torrent-hybrid.go)を組み込みます。共有のGoモジュールキャッシュには変更を加えません。直接の `go build` や `go test` ではこの処理を通らないため、個別の検査には `python3 scripts/worker-go.py go test -tags nowebtorrent ./...` を使ってください。エンジンのバージョン変更時は差分の再確認が必要です。
 
 以下は開発者向けのコマンドです。ソースコードのルートディレクトリで実行します。依存モジュールを更新しても、DMGからインストールしたアプリには反映されません。
 
