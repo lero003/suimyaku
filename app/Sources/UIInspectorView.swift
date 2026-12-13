@@ -261,8 +261,8 @@ struct TransferInspectorView: View {
         let trimmed = comparingHash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !trimmed.isEmpty {
           let v1Match = job.hash.utf8.count == 40 && trimmed == job.hash
-          let v2Match = (job.hash.utf8.count == 64 && trimmed == job.hash)
-            || (metadata?.hash == job.hash && metadata?.v2Hash == trimmed)
+          let v2Match = job.v2Identity == trimmed
+            || (job.v2Identity == nil && metadata?.hash == job.hash && metadata?.v2Hash == trimmed)
           HStack(spacing: 5) {
             Image(systemName: (v1Match || v2Match) ? "checkmark.circle.fill" : "xmark.circle.fill")
             Text(v1Match ? "v1 InfoHash と一致" : (v2Match ? "v2 InfoHash と一致" : "一致しません"))

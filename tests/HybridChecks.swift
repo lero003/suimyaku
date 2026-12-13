@@ -108,6 +108,101 @@ extension TransferChecks {
     }
   #endif
 
+  #if SUIMYAKU_CHECKS
+    @MainActor private static func checkPending(_ root: URL, v1: String, v2: String, both: String,
+      metadata: TorrentMetadata) async throws {
+      for (i, pair) in [(v2, both), (both, v2), (v1, both), (both, v1)].enumerated() {
+        let dir = root.appendingPathComponent("pending-\(i)")
+        let queue = TransferQueue(root: dir)
+        try queue.applySettings(QueueSettings(discovery: false))
+        queue.simulateMetadataTimeout = true
+        let suffix = "&tr=https%3A%2F%2Fexample.invalid%2Ftrack%3Fk%3D1&dn=original"
+        let id = try await queue.importMagnet(pair.0 + suffix, folder: root, autoReceiveAll: true)
+        queue.pause(id)
+        try await wait(queue, id: id) { $0.phase == .paused && !queue.hasWorkers }
+        let bookmark = queue.job(id)?.bookmark
+        try require(try await queue.importMagnet(pair.1, publicDiscovery: true) == id, "duplicate pending link")
+        guard let pending = queue.job(id), let saved = pending.magnet else { throw TransferError("lost pending link") }
+        try MagnetInput(saved).validate(metadata)
+        try require(queue.jobs.count == 1 && pending.hash == metadata.hash && pending.hybridV2Hash == metadata.v2Hash
+          && pending.phase == .paused && !queue.hasWorkers && saved.contains(suffix)
+          && pending.bookmark == bookmark && pending.publicMagnet != true && pending.autoReceiveAll == true,
+          "pending alias lost pins, tracker, pause or destination")
+        for bad in [both.replacingOccurrences(of: metadata.hash, with: String(repeating: "f", count: 40)),
+                    v1 + "&xt=urn:btmh:1220" + String(repeating: "0", count: 64)] {
+          do {
+            _ = try await queue.importMagnet(bad)
+            throw TransferError("accepted conflicting pin")
+          } catch let error as TransferError where error.message.contains("InfoHash") {}
+        }
+        try require(queue.jobs.count == 1 && queue.job(id)?.magnet == saved && !queue.hasWorkers, "mutated pins")
+        let input = dir.appendingPathComponent("pending.torrent")
+        try (Data("d4:info".utf8) + metadata.rawInfo + Data("e".utf8)).write(to: input)
+        // A layerless hybrid supplied manually must still be rejected.
+        do {
+          _ = try await queue.importTorrent(input)
+          throw TransferError("imported missing layers")
+        } catch let error as TransferError where error.message.contains("ピース層") {}
+        try await queue.remove(id, staging: true)
+      }
+      print("OK: pending Magnet pins in four orders, rejected conflicts and preserved settings")
+    }
+  #endif
+
+  @MainActor private static func checkV2Boundaries(_ root: URL) async throws {
+    func text(_ s: String) -> Data { Data(s.utf8) }
+    func leaf(_ s: String) -> Data {
+      if s.isEmpty { return text("d0:d6:lengthi0eee") }
+      return text("d0:d6:lengthi\(s.utf8.count)e11:pieces root32:")
+        + Data(SHA256.hash(data: text(s))) + text("ee")
+    }
+    let mixed = text("1:a") + leaf("") + text("1:b") + leaf("abc") + text("1:c") + leaf("")
+      + text("1:d") + leaf("xy") + text("1:e") + leaf("")
+    for (name, tree) in [("nested", text("3:subd1:b") + leaf("abc") + text("e")), ("mixed", mixed)] {
+      let raw = text("d4:infod9:file treed") + tree
+        + text("e12:meta versioni2e4:name4:Test12:piece lengthi16384ee12:piece layersdee")
+      let m = try TorrentMetadata(raw)
+      let nested = name == "nested"
+      let paths = nested ? ["sub/b"] : ["Test/a", "Test/b", "Test/c", "Test/d", "Test/e"]
+      try require(m.multi && m.files.map(\.path) == paths, "v2 path mismatch")
+      let id = UUID()
+      let stage = try TransferSession.shared.appendingPathComponent(id.uuidString.lowercased())
+      let payload = stage.appendingPathComponent("payload")
+      let out = root.appendingPathComponent(name)
+      let journal = root.appendingPathComponent(name + "-receipts")
+      let fm = FileManager.default
+      for dir in [payload, out, journal] { try fm.createDirectory(at: dir, withIntermediateDirectories: true) }
+      defer { try? fm.removeItem(at: stage) }
+      for file in m.files where file.length > 0 {
+        try text(file.length == 3 ? "abc" : "xy").write(to: payload.appendingPathComponent(file.storageName))
+      }
+      let all = Set(m.files.indices)
+      let plan = WorkerPlan(hash: m.hash, magnet: "", selected: m.files.map(\.storageName),
+        downBPS: 0, upBPS: 0, listenPort: 0, discovery: false, publicMagnet: false, peerEncryption: .required)
+      try await TransferSession.receive(id: id, input: raw, metadata: m, selection: all,
+        plan: plan, rehash: true) { status in
+          if status.result == "checking" { return true }
+          try require(status.result == "checked" && status.Completed == m.selectableBytes, "boundary rehash")
+          return false
+      }
+      try VerifiedExport.run(metadata: m, selected: all, staging: stage, privateRoot: journal,
+        destination: out, id: id) { _ in }
+      for file in m.files {
+        let contents = try Data(contentsOf: out.appendingPathComponent(file.path))
+        try require(contents.count == file.length, "wrong v2 output size")
+      }
+      guard let receipt = try ExportReceipt.read(ExportReceipt.location(journal, id)) else {
+        throw TransferError("missing boundary receipt")
+      }
+      let source = try SavedSeedSource(m, receipt: receipt, directory: out)
+      #if SUIMYAKU_CHECKS || FD_CHECKS
+        try require(try source.read(piece: 0, offset: 0, count: 3) == text("abc"), "first v2 seed")
+        if !nested { try require(try source.read(piece: 1, offset: 0, count: 2) == text("xy"), "second v2 seed") }
+      #endif
+    }
+    print("OK: v2 single nested file and leading, middle, trailing empty files via IPC, export and seed")
+  }
+
   @MainActor private static func checkV2(_ root: URL, hybrid: Data, data: Data) async throws {
     var raw = hybrid
     guard let start = raw.range(of: Data("5:files".utf8)),
@@ -224,6 +319,16 @@ extension TransferChecks {
     let data = Data((0..<65546).map { UInt8(truncatingIfNeeded: $0 / 17) })
     let raw = alignedHybrid(data)
     try await checkV2(root, hybrid: raw, data: data)
+    try await checkV2Boundaries(root)
+    let frame = #"{"version":1,"jobID":"job","result":"retryTracker","Completed":0,"Uploaded":0,"Downloaded":0,"Peers":0}"#
+    func validate(_ json: String) throws {
+      let reply = try JSONDecoder().decode(WorkerStatus.self, from: Data(json.utf8))
+      _ = try reply.expectedBytes(job: "job", magnet: true)
+    }
+    try validate(frame)
+    let stale = String(frame.dropLast()) + #","pendingLayers":3}"#
+    try expectError("accepted old tracker layer count") { try validate(stale) }
+    try validate(stale.replacingOccurrences(of: "retryTracker", with: "metadata"))
     let m = try TorrentMetadata(raw)
     try require(m.hasV2PieceHashes && m.selectableFiles.map(\.id) == [0, 2, 3], "hybrid layout")
     let missing = alignedHybrid(data, layers: false)
@@ -289,6 +394,17 @@ extension TransferChecks {
     } catch where VerifiedExport.requiresStagingRecheck(error) {}
     try data.write(to: source)
     try require(wrong.hashes == m.hashes, "conflict must pass v1")
+    let tail = Data(data.suffix(10))
+    try SavedSeedSource.verifyHashes(tail, metadata: m, piece: 3, firstFile: 2)
+    try SavedSeedSource.verifyHashes(tail, metadata: fallback, piece: 3, firstFile: 2)
+    try expectError("hybrid seed accepted only v1") {
+      try SavedSeedSource.verifyHashes(tail, metadata: wrong, piece: 3, firstFile: 2)
+    }
+    let badV1 = try TorrentMetadata(reverse)
+    try expectError("hybrid seed accepted only v2") {
+      try SavedSeedSource.verifyHashes(tail, metadata: badV1, piece: 3, firstFile: 2)
+    }
+    print("OK: cached seed admission checks both hybrid hashes when layers exist")
     do {
       try VerifiedExport.run(metadata: wrong, selected: [2], staging: stage, privateRoot: journal,
         destination: output) { _ in }
@@ -354,6 +470,7 @@ extension TransferChecks {
       try queue.applySettings(QueueSettings(discovery: false))
       let onlyV2 = "magnet:?xt=urn:btmh:1220" + v2
       queue.magnetFixture = raw
+      try await checkPending(root, v1: link, v2: onlyV2, both: link + topic, metadata: m)
       let viaV2 = try await queue.importMagnet(onlyV2)
       try await wait(queue, id: viaV2) { $0.phase == .configure && !queue.hasWorkers }
       try require(queue.job(viaV2)?.hash == m.hash && queue.job(viaV2)?.hybridV2Hash == v2,

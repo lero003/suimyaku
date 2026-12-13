@@ -19,7 +19,8 @@ import Foundation
     raw += sha1 + Data("e12:piece layersdee".utf8)
     let meta = try TorrentMetadata(raw)
     let magnetHash = String(repeating: "e", count: 40)
-    let link = "magnet:?xt=urn:btih:" + magnetHash
+    let v2Link = "magnet:?xt=urn:btmh:1220" + String(repeating: "a", count: 64)
+    let link = "magnet:?xt=urn:btih:" + magnetHash + "&" + v2Link.dropFirst(8)
     #if WRITE_LEGACY
       try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
       var paused = TransferJob(id: id, hash: meta.hash, title: meta.name)
@@ -46,12 +47,18 @@ import Foundation
         paused.bookmark == Data("opaque-test-bookmark".utf8), paused.outputName == "Selected",
         paused.downLimit == 128, paused.upLimit == 32, paused.selected == [0], paused.partialSelection,
         queue.job(mID)?.phase == .paused, queue.job(mID)?.magnet == link,
+        queue.job(mID)?.hybridV2Hash == String(repeating: "a", count: 64),
+        try await queue.importMagnet(v2Link) == mID, queue.job(mID)?.phase == .paused,
         try await queue.metadata(id).v2Hash == meta.v2Hash,
         queue.job(id)?.hybridV2Hash == meta.v2Hash, let alias = meta.v2Hash,
         try await queue.importMagnet("magnet:?xt=urn:btmh:1220" + alias) == id,
         try await queue.importTorrent(queue.inputURL(id)) == id,
         queue.job(id)?.phase == .paused, !queue.hasWorkers
       else { throw TransferError("legacy state changed") }
+      let journal = try JSONDecoder().decode(Journal.self,
+        from: Data(contentsOf: root.appendingPathComponent("queue.json")))
+      guard journal.jobs.first(where: { $0.id == id })?.hybridV2Hash == alias
+      else { throw TransferError("legacy alias not saved before checkpoint") }
       queue.checkpoint()
       guard queue.notice == nil else { throw TransferError("checkpoint failed") }
       print("OK: paused states, IDs, selection, limits, bookmark bytes, hashes and duplicate import")

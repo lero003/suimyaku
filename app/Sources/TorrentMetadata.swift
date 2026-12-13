@@ -124,7 +124,7 @@ struct TorrentMetadata: Sendable {
   let pieceLength: Int64
   let hashes: Data
   var isV2Only: Bool { hashes.isEmpty }
-  // Only v2-only seeding needs random access to the authenticated piece layer.
+  // Seed reads need random access to authenticated layers, including hybrid.
   private let seedLayers: [Data: Data]
   let files: [TorrentFile]
   let selectableFiles: [TorrentFile]
@@ -347,7 +347,7 @@ struct TorrentMetadata: Sendable {
     } else {
       hasV2PieceHashes = false
     }
-    seedLayers = pure ? (root["piece layers"]?.fields ?? [:]).compactMapValues { layer in
+    seedLayers = hasV2PieceHashes ? (root["piece layers"]?.fields ?? [:]).compactMapValues { layer in
       layer.bytes.map { data.subdata(in: $0) }
     } : [:]
     if let layers = root["piece layers"] {

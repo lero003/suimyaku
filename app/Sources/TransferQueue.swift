@@ -27,8 +27,10 @@ struct TransferJob: Identifiable, Codable, Sendable {
   var magnetRetryAt: Date?
   var magnetRetryMinutes: Int?
 
-  func matchesHash(_ candidate: String) -> Bool {
-    hash == candidate || hybridV2Hash == candidate
+  var v2Identity: String? { hash.utf8.count == 64 ? hash : hybridV2Hash }
+
+  func overlaps(_ magnet: MagnetInput) -> Bool {
+    hash == magnet.hash || (magnet.v2Hash != nil && v2Identity == magnet.v2Hash)
   }
 
   mutating func adoptIdentity(_ metadata: TorrentMetadata) {
@@ -376,6 +378,10 @@ final class TransferQueue {
         pendingRemovals = (state.pendingRemovals ?? []).filter { !liveIDs.contains($0.id) }
         for i in jobs.indices {
           let id = jobs[i].id
+          // Pre-0.9.9 journals only kept a pending hybrid's v2 pin in its URI.
+          if let raw = jobs[i].magnet, let link = try? MagnetInput(raw), link.hash == jobs[i].hash {
+            jobs[i].hybridV2Hash = link.hybridV2Hash
+          }
           if jobs[i].interruptIfActive(state.active?.first { $0.id == id }) {
             interrupted += 1
             continue
@@ -453,6 +459,19 @@ final class TransferQueue {
   private func index(_ id: UUID) -> Int? { jobs.firstIndex { $0.id == id } }
   func job(_ id: UUID?) -> TransferJob? { jobs.first { $0.id == id } }
   func inputURL(_ id: UUID) -> URL { root.appendingPathComponent(id.uuidString + ".torrent") }
+  // Both the inspector and the worker preparation path already parsed and
+  // authenticated info. Persist a newly learned alias on the journal FIFO.
+  private func learnMetadata(_ metadata: TorrentMetadata, at i: Int) async throws {
+    if jobs[i].selectableCount == nil { jobs[i].selectableCount = metadata.selectableFiles.count }
+    guard jobs[i].magnet == nil, jobs[i].hybridV2Hash == nil, !metadata.isV2Only,
+      let alias = metadata.v2Hash else { return }
+    let id = jobs[i].id
+    jobs[i].hybridV2Hash = alias
+    await saveProgress()
+    try Task.checkCancellation()
+    guard job(id)?.hybridV2Hash == alias else { throw CancellationError() }
+  }
+
   func metadata(_ id: UUID) async throws -> TorrentMetadata {
     guard let expected = job(id)?.hash else { throw TransferError("ジョブが見つかりません。") }
     let url = inputURL(id)
@@ -466,13 +485,7 @@ final class TransferQueue {
       current.hybridV2Hash == nil || current.hybridV2Hash == metadata.v2Hash else {
       throw TransferError("保存されたメタデータが一致しません。")
     }
-    if let i = index(id) {
-      if jobs[i].selectableCount == nil { jobs[i].selectableCount = metadata.selectableFiles.count }
-      // Learn aliases for legacy jobs lazily, without reading every torrent at launch.
-      if current.magnet == nil, current.hybridV2Hash == nil, !metadata.isV2Only, let alias = metadata.v2Hash {
-        jobs[i].hybridV2Hash = alias
-      }
-    }
+    if let i = index(id) { try await learnMetadata(metadata, at: i) }
     return metadata
   }
   func exportReceipt(_ id: UUID) async throws -> ExportReceipt? {
@@ -572,7 +585,7 @@ final class TransferQueue {
     }
     try Task.checkCancellation()
     let canonical = jobs.firstIndex { $0.hash == m.hash }
-    let pendingV2 = jobs.firstIndex { $0.magnet != nil && $0.hash == m.v2Hash }
+    let pendingV2 = jobs.firstIndex { m.v2Hash != nil && $0.v2Identity == m.v2Hash }
     if let i = canonical ?? pendingV2 {
       let id = jobs[i].id
       if let pending = jobs[i].magnet {
@@ -661,7 +674,7 @@ final class TransferQueue {
       if magnet.v2Hash != nil { try magnet.validate(await metadata(id)) }
       return id
     }
-    if let known = jobs.first(where: { $0.matchesHash(magnet.hash) && $0.magnet == nil }) {
+    if let known = jobs.first(where: { $0.overlaps(magnet) && $0.magnet == nil }) {
       return try await existingID(known.id)
     }
     var destination: (Data, FileIdentity, String?)?
@@ -679,14 +692,40 @@ final class TransferQueue {
       }
       try Task.checkCancellation()
     }
-    let existing = jobs.firstIndex { $0.matchesHash(magnet.hash) }
+    // Recheck both topics after resolving a destination. A combined link
+    // cannot choose between two previously independent jobs and their settings.
+    let matches = jobs.indices.filter { jobs[$0].overlaps(magnet) }
+    guard matches.count <= 1 else {
+      throw TransferError("両方のInfoHashに別々のジョブがあります。追加済みのジョブを確認してください。")
+    }
+    let existing = matches.first
     if let existing {
-      guard let old = jobs[existing].magnet else { return try await existingID(jobs[existing].id) }
-      if let pinned = try MagnetInput(old).v2Hash, pinned != magnet.v2Hash {
+      let previous = jobs[existing]
+      guard let old = previous.magnet else { return try await existingID(previous.id) }
+      let pinned = try MagnetInput(old)
+      if let a = pinned.v1Hash, let b = magnet.v1Hash, a != b {
+        throw TransferError("追加済みのMagnetとv1のInfoHashが一致しません。")
+      }
+      if let a = pinned.v2Hash, let b = magnet.v2Hash, a != b {
         throw TransferError("追加済みのMagnetとv2のInfoHashが一致しません。")
+      }
+      // A subset must never replace a stronger link. For a new second
+      // pin, retain the original trackers, permissions and paused state.
+      if pinned.hybridV2Hash != magnet.hybridV2Hash {
+        guard let alias = magnet.hybridV2Hash else { return previous.id }
+        let combined = try magnet.addMissingTopic(to: old, previous: pinned)
+        jobs[existing].magnet = combined
+        jobs[existing].hash = magnet.hash
+        jobs[existing].hybridV2Hash = alias
+        if previous.phase == .metadata { jobs[existing].phase = .queued }
+        do { try persist() } catch { jobs[existing] = previous; throw error }
+        running[previous.id]?.cancel()
+        schedule()
+        return previous.id
       }
     }
     var item = existing.map { jobs[$0] } ?? TransferJob(hash: magnet.hash, title: magnet.name)
+    item.hybridV2Hash = magnet.hybridV2Hash
     if let destination, let folder {
       item.bookmark = destination.0
       item.destinationName = folder.lastPathComponent
@@ -1400,9 +1439,7 @@ final class TransferQueue {
         return (data, metadata, names)
       }
       try Task.checkCancellation()
-      if let m, let i = index(job.id), jobs[i].selectableCount == nil {
-        jobs[i].selectableCount = m.selectableFiles.count
-      }
+      if let m, let i = index(job.id) { try await learnMetadata(m, at: i) }
       if job.magnet == nil, let bookmark = job.bookmark, !checkOnly || job.published {
         let (directory, identity, mount, refreshed) = try await BlockingIO.run { _ in
           let (folder, stale) = try DestinationVolume.resolve(bookmark, expected: job.destinationIdentity)

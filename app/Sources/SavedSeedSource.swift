@@ -151,18 +151,30 @@ struct SavedSeedSource: Sendable {
         }
       }
     }
-    if meta.isV2Only {
-      guard low < meta.files.count, let expected = meta.v2PieceHash(piece, file: meta.files[low])
-      else { throw Self.mismatch }
-      var tree = HybridMerkle()
-      tree.update(bytes)
-      let minimum = meta.files[low].length > meta.pieceLength ? meta.pieceLength : 0
-      guard tree.matches(expected, minimumLength: minimum) else { throw Self.mismatch }
-      return bytes
-    }
-    guard Insecure.SHA1.hash(data: bytes).elementsEqual(meta.hashes[piece * 20 ..< (piece + 1) * 20])
-    else { throw Self.mismatch }
+    try Self.verifyHashes(bytes, metadata: meta, piece: piece, firstFile: low)
     return bytes
+  }
+
+  static func verifyHashes(_ bytes: Data, metadata meta: TorrentMetadata, piece: Int, firstFile low: Int) throws {
+    guard meta.pieceSize(piece) == bytes.count else { throw mismatch }
+    if !meta.isV2Only {
+      guard Insecure.SHA1.hash(data: bytes).elementsEqual(meta.hashes[piece * 20 ..< (piece + 1) * 20])
+      else { throw Self.mismatch }
+    }
+    if meta.hasV2PieceHashes {
+      guard meta.files.indices.contains(low), let expected = meta.v2PieceHash(piece, file: meta.files[low])
+      else { throw Self.mismatch }
+      let file = meta.files[low]
+      // v1 hashes include explicit zero padding. BEP 52 hashes only the
+      // real bytes of the aligned file and pads the tree with zero hashes.
+      let start = Int64(piece) * meta.pieceLength
+      let real = min(Int64(bytes.count), file.offset + file.length - start)
+      guard file.offset <= start, real > 0 else { throw Self.mismatch }
+      var tree = HybridMerkle()
+      tree.update(bytes.prefix(Int(real)))
+      let minimum = file.length > meta.pieceLength ? meta.pieceLength : 0
+      guard tree.matches(expected, minimumLength: minimum) else { throw Self.mismatch }
+    }
   }
 
   #if SUIMYAKU_CHECKS || FD_CHECKS

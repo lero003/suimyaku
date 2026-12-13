@@ -243,9 +243,23 @@ enum TransferSession {
   }
 }
 
-struct MagnetInput {
+struct MagnetInput: Equatable {
   let hash, name: String
   let v2Hash: String?
+
+  var v1Hash: String? { hash == v2Hash ? nil : hash }
+  var hybridV2Hash: String? { v1Hash == nil ? nil : v2Hash }
+
+  func addMissingTopic(to raw: String, previous: MagnetInput) throws -> String {
+    guard let v1Hash, let v2Hash, var parts = URLComponents(string: raw),
+      let query = parts.percentEncodedQuery else { throw TransferError("Magnetの識別子を追加できません。") }
+    let topic = previous.v1Hash == nil ? "btih:" + v1Hash : "btmh:1220" + v2Hash
+    parts.percentEncodedQuery = query + "&xt=urn:" + topic
+    guard let combined = parts.string, combined.utf8.count <= 16 * 1024 else {
+      throw TransferError("識別子を追加するとMagnetが16 KiBを超えます。")
+    }
+    return combined
+  }
 
   func validate(_ metadata: TorrentMetadata) throws {
     // A btmh-only link can resolve to a hybrid. Never weaken a btih pin

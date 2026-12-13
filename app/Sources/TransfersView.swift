@@ -61,8 +61,9 @@ struct TransfersView: View {
   @State private var dismissedClipboardHash: String?
 
   private struct ClipboardMagnet: Equatable {
-    let hash: String
-    let name: String
+    let input: MagnetInput
+    var hash: String { input.hash }
+    var name: String { input.name }
     let raw: String
   }
 
@@ -207,11 +208,10 @@ struct TransfersView: View {
       if !suggestClipboardMagnet { clipboardMagnet = nil }
       else if mainViewVisible && windowState == .key { refreshClipboardMagnet() }
     }
-    .onChange(of: queue.jobs.map(\.hash)) { _, hashes in
-      if let candidate = clipboardMagnet,
-        hashes.contains(candidate.hash) || queue.jobs.contains(where: { $0.hybridV2Hash == candidate.hash }) {
-        clipboardMagnet = nil
-      }
+    .onChange(of: clipboardMagnet.map { candidate in
+      queue.jobs.contains { $0.overlaps(candidate.input) }
+    }) { _, duplicate in
+      if duplicate == true { clipboardMagnet = nil }
     }
     .onDisappear {
       mainViewVisible = false
@@ -1227,12 +1227,12 @@ struct TransfersView: View {
       return
     }
     guard parsed.hash != dismissedClipboardHash,
-      !queue.jobs.contains(where: { $0.matchesHash(parsed.hash) })
+      !queue.jobs.contains(where: { $0.overlaps(parsed) })
     else {
       clipboardMagnet = nil
       return
     }
-    clipboardMagnet = ClipboardMagnet(hash: parsed.hash, name: parsed.name, raw: raw)
+    clipboardMagnet = ClipboardMagnet(input: parsed, raw: raw)
   }
 }
 
