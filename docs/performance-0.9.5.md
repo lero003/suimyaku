@@ -111,6 +111,8 @@ done
 
 ### 初回要求の再現手順
 
+`current` は作業ツリーを使う。今回の比較には、転送処理と試験コードを収録した [`4590974`](https://github.com/lero003/suimyaku/commit/45909748f7a3e2ab88f5ab11ca4337a2b6874f97) または公開タグ `v0.9.5` の変更がない作業ツリーを使う。
+
 ```sh
 export GOPROXY=off GOTOOLCHAIN=local
 before=$(python3 -B scripts/benchmark/build.py 4d6063b --limits)
