@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -68,15 +69,15 @@ func TestLibtorrent(t *testing.T) {
 			defer tracker.Close()
 			mi.AnnounceList = nil
 			mi.Announce = tracker.URL + "/announce"
-			if !info.HasV1() {
-				t.Run("magnet", func(t *testing.T) {
-					plan := downloadPlan{Socks5Port: new(uint16), Hash: identity, PeerEncryption: encryptionRequired, Magnet: "magnet:?xt=urn:btmh:1220" + identity + "&tr=" + url.QueryEscape(mi.Announce)}
-					resolved := interopTransfer(t, plan, nil, nil)
-					if !bytes.Equal(mi.InfoBytes, resolved.InfoBytes) || !maps.Equal(mi.PieceLayers, resolved.PieceLayers) {
-						t.Fatal("incorrect metadata or layers")
-					}
-				})
-			}
+			t.Run("magnet", func(t *testing.T) {
+				v2 := hex.EncodeToString(sum[:])
+				plan := downloadPlan{Socks5Port: new(uint16), Hash: v2, PeerEncryption: encryptionRequired,
+					Magnet: "magnet:?xt=urn:btmh:1220" + v2 + "&tr=" + url.QueryEscape(mi.Announce)}
+				resolved := interopTransfer(t, plan, nil, nil)
+				if !bytes.Equal(mi.InfoBytes, resolved.InfoBytes) || !maps.Equal(mi.PieceLayers, resolved.PieceLayers) {
+					t.Fatal("incorrect metadata or layers")
+				}
+			})
 			t.Run("partial-resume", func(t *testing.T) {
 				var raw bytes.Buffer
 				if err := mi.Write(&raw); err != nil {
@@ -90,13 +91,13 @@ func TestLibtorrent(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer file.Close()
+				t.Cleanup(func() { file.Close() })
 				if _, err := file.Write(expected[:32768]); err != nil {
 					t.Fatal(err)
 				}
 				var files []*os.File
 				for f := range storageFiles(&info) {
-					if f.Length == int64(len(expected)) {
+					if strings.Join(f.PathComponents(&info), "/") == kind+"/b" {
 						files = append(files, file)
 					} else {
 						files = append(files, nil)

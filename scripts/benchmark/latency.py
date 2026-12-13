@@ -86,7 +86,7 @@ if __name__ == "__main__":
     parser.add_argument("--high", action="store_true")
     parser.add_argument("--delay-ms", type=int, default=50, choices=range(0, 151), metavar="MS")
     parser.add_argument("--rate", type=int, default=48, choices=range(4, 257), metavar="MIB/S")
-    parser.add_argument("--sources", type=int, default=1, choices=(1, 2, 4, 16))
+    parser.add_argument("--sources", type=int, default=1, choices=(1, 2, 4, 16, 32, 64))
     parser.add_argument("--jobs", type=int, choices=(1, 3, 8), default=1,
                         help="concurrent 192 MiB downloads, each with its own sources")
     parser.add_argument("--window", action="store_true",

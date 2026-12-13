@@ -44,7 +44,7 @@ def single_peer_engine(work, engine):
         # archive and temporary replace identical. Omit only the engine edits.
         script = work / "scripts/worker-go.py"
         text = script.read_text()
-        start = text.index('        patch(engine / "config.go"')
+        start = text.index('        patch(engine / "misc.go"')
         end = text.index('        if command == "source":', start)
         script.write_text(text[:start] + text[end:])
         notices = work / "scripts/release-notices.py"
@@ -54,7 +54,7 @@ def single_peer_engine(work, engine):
         notices.write_text(text[:start] + text[end:])
 
 
-def build(which, limits=False, io=False, engine=None, inspector=False):
+def build(which, limits=False, io=False, engine=None, inspector=False, interop=False):
     if engine and (which != "current" or not limits):
         raise SystemExit("--engine requires current --limits")
     if which not in BUILDS:
@@ -71,7 +71,11 @@ def build(which, limits=False, io=False, engine=None, inspector=False):
         subprocess.run(["tar", "-xf", "src.tar"], cwd=work, check=True)
         (work / "src.tar").unlink()
     src = work / "app/Sources"
-    if limits:
+    if interop:
+        if which != "current":
+            raise SystemExit("Interop trial requires current")
+        shutil.copy(Path(__file__).with_name("Interop.swift"), src / "SuimyakuApp.swift")
+    elif limits:
         if which not in LOAD_BUILDS:
             raise SystemExit("Limits trial requires one of " + ", ".join(LOAD_BUILDS))
         shutil.copy(Path(__file__).with_name("LimitsTrial.swift"), src / "SuimyakuApp.swift")
@@ -103,6 +107,8 @@ def build(which, limits=False, io=False, engine=None, inspector=False):
             replace(src / "Trial.swift", 'settings.reduceUpdates = reduced', 'if reduced { throw ProbeError.request }')
     makefile = work / "Makefile"
     bundle = "dev.suimyaku.seedbench" if which == "seed" else "dev.suimyaku.localbench"
+    if interop:
+        bundle = "dev.suimyaku.interopbench"
     if limits:
         bundle = "dev.suimyaku.limitsbench"
     makefile.write_text(makefile.read_text().replace("dev.suimyaku.review", bundle))
@@ -207,7 +213,13 @@ import ("context"; "net"; "net/netip"; "github.com/anacrolix/torrent/iplist")
 ''' + fixture)
     replace(go / "download.go", "policy, err := newPolicy()\n\tif err != nil {\n\t\treturn err\n\t}",
             "policy := fixtureNetwork{}")
-    replace(go / "download.go", "if restricted {\n\t\tfor _, tier", """if !private || plan.Discovery || *plan.Socks5Port != 0 { return failed("invalid") }
+    if interop:
+        # Force the same tracker-only route even on public fixtures. No DNS,
+        # public discovery, listener or non-loopback connections in this build.
+        replace(go / "download.go", "restricted := !checkOnly && (policy.proxyOnly()",
+                "restricted := !checkOnly && (!plan.Discovery || policy.proxyOnly()")
+    reject = "plan.PublicMagnet" if interop else "!private"
+    replace(go / "download.go", "if restricted {\n\t\tfor _, tier", "if " + reject + """ || plan.Discovery || *plan.Socks5Port != 0 { return failed("invalid") }
     if restricted {
         for _, tier""")
     exe = shutil.which("go") or str(ROOT / ".build/dev-go/go/bin/go")
@@ -225,8 +237,9 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--limits", action="store_true")
     mode.add_argument("--io", action="store_true")
+    mode.add_argument("--interop", action="store_true")
     mode.add_argument("--inspector", action="store_true")
     parser.add_argument("--engine", choices=("upstream", "patched"),
                         help="Single-peer engine comparison only (current --limits, window.py all or wide)")
     args = parser.parse_args()
-    build(args.which, args.limits, args.io, args.engine, args.inspector)
+    build(args.which, args.limits, args.io, args.engine, args.inspector, args.interop)
