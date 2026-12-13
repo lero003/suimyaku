@@ -261,7 +261,10 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 			return failed("invalid")
 		}
 		if pure {
-			if !m.InfoHash.IsZero() || !m.InfoHashV2.Ok {
+			// The plan selects one lookup swarm. A later btih pin must
+			// not change that route. Swift verifies both full topics before
+			// accepting the returned metadata in resolveMagnet.
+			if !m.InfoHashV2.Ok {
 				return failed("invalid")
 			}
 			spec.InfoHashV2 = m.InfoHashV2

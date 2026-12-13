@@ -1,6 +1,8 @@
 """Optional offline interop check. Supply libtorrent's Python bindings separately."""
 import argparse
 import base64
+import hashlib
+from urllib.parse import unquote_to_bytes
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import os
 import plistlib
@@ -21,9 +23,20 @@ def run_app(app, root, port):
         if plistlib.load(info)["CFBundleIdentifier"] != "dev.suimyaku.interopbench":
             raise ValueError("Use only the disposable interop build")
 
+    hybrid = lt.bdecode((root / "hybrid.torrent").read_bytes())[b"info"]
+    v2 = hashlib.sha256(lt.bencode(hybrid)).digest()[:20]
+    lookups = []
+
     class Tracker(BaseHTTPRequestHandler):
         def do_GET(self):
             peer = socket.inet_aton("127.0.0.1") + struct.pack(">H", port)
+            path, _, query = self.path.partition("?")
+            if path == "/announce/v2-only":
+                hashes = [unquote_to_bytes(item[10:].replace("+", " ")) for item in query.split("&")
+                          if item.startswith("info_hash=")]
+                lookups.append(hashes)
+                if hashes != [v2]:
+                    peer = b""
             self.send_response(200)
             self.end_headers()
             self.wfile.write(lt.bencode({b"interval": 60, b"peers": peer}))
@@ -44,6 +57,8 @@ def run_app(app, root, port):
         finally:
             tracker.shutdown()
             thread.join()
+        if not hybrid.get(b"private") and (len(lookups) < 2 or any(h != [v2] for h in lookups)):
+            raise RuntimeError("merged Magnet did not keep v2-only discovery")
 
 
 def run(app, private=False):

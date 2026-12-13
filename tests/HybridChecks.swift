@@ -124,6 +124,11 @@ extension TransferChecks {
         try require(try await queue.importMagnet(pair.1, publicDiscovery: true) == id, "duplicate pending link")
         guard let pending = queue.job(id), let saved = pending.magnet else { throw TransferError("lost pending link") }
         try MagnetInput(saved).validate(metadata)
+        let restored = try JSONDecoder().decode(TransferJob.self, from: JSONEncoder().encode(pending))
+        try require(restored.workerHash == MagnetInput(pair.0).hash, "pending lookup route changed")
+        var resolved = restored
+        resolved.adoptIdentity(metadata)
+        try require(resolved.workerHash == metadata.hash && resolved.keepV2Lookup == nil, "stale lookup route")
         try require(queue.jobs.count == 1 && pending.hash == metadata.hash && pending.hybridV2Hash == metadata.v2Hash
           && pending.phase == .paused && !queue.hasWorkers && saved.contains(suffix)
           && pending.bookmark == bookmark && pending.publicMagnet != true && pending.autoReceiveAll == true,

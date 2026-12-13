@@ -24,6 +24,14 @@ struct TransferJob: Identifiable, Codable, Sendable {
   var hybridV2Hash: String?
   var title: String
   var magnet: String?
+  // Adding btih to a pending btmh must not switch the original swarm.
+  // New dual-topic and legacy links keep their v1 lookup by default.
+  var keepV2Lookup: Bool?
+  var workerHash: String {
+    if magnet != nil, keepV2Lookup == true, let hybridV2Hash { return hybridV2Hash }
+    return hash
+  }
+
   var magnetRetryAt: Date?
   var magnetRetryMinutes: Int?
 
@@ -34,6 +42,7 @@ struct TransferJob: Identifiable, Codable, Sendable {
   }
 
   mutating func adoptIdentity(_ metadata: TorrentMetadata) {
+    keepV2Lookup = nil
     hash = metadata.hash
     hybridV2Hash = metadata.isV2Only ? nil : metadata.v2Hash
   }
@@ -714,6 +723,7 @@ final class TransferQueue {
       if pinned.hybridV2Hash != magnet.hybridV2Hash {
         guard let alias = magnet.hybridV2Hash else { return previous.id }
         let combined = try magnet.addMissingTopic(to: old, previous: pinned)
+        jobs[existing].keepV2Lookup = pinned.v1Hash == nil ? true : nil
         jobs[existing].magnet = combined
         jobs[existing].hash = magnet.hash
         jobs[existing].hybridV2Hash = alias
@@ -1515,7 +1525,7 @@ final class TransferQueue {
         let poll = checkOnly ? nil : WorkerPoll()
         polls[job.id] = poll
         let plan = WorkerPlan(
-          hash: job.hash, magnet: job.magnet ?? "", selected: names,
+          hash: job.workerHash, magnet: job.magnet ?? "", selected: names,
           downBPS: rates.down, upBPS: rates.up,
           listenPort: port, discovery: settings.allowDiscovery,
           publicMagnet: settings.allowDiscovery && job.publicMagnet == true,

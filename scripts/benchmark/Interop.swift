@@ -36,7 +36,31 @@ import AppKit
       guard let v2 = meta.v2Hash, let tracker = meta.trackers.first?.first,
         tracker.hasPrefix("http://127.0.0.1:"), meta.name == (meta.isV2Only ? "v2" : "hybrid")
       else { throw ProbeError.request }
-      let id = try await queue.importMagnet("magnet:?xt=urn:btmh:1220" + v2 + "&tr=" + tracker)
+      let link = "magnet:?xt=urn:btmh:1220" + v2 + "&tr=" + tracker
+      if !meta.isV2Only && !meta.isPrivate {
+        // This tracker returns a peer only for the original v2 swarm.
+        for pin in [String(repeating: "f", count: 40), meta.hash] {
+          let pending = try await queue.importMagnet(link + "/v2-only")
+          queue.pause(pending)
+          try await wait(pending, for: .paused)
+          let both = "magnet:?xt=urn:btih:" + pin + "&xt=urn:btmh:1220" + v2
+          guard try await queue.importMagnet(both) == pending, queue.job(pending)?.phase == .paused
+          else { throw ProbeError.content }
+          queue.start(pending)
+          if pin == meta.hash {
+            try await wait(pending, for: .configure)
+            let result = try await queue.metadata(pending)
+            guard result.hash == pin, result.v2Hash == v2, result.hasV2PieceHashes else { throw ProbeError.content }
+          } else {
+            try await wait(pending, for: .failed)
+            guard queue.job(pending)?.message?.contains("InfoHash") == true,
+              !fm.fileExists(atPath: queue.inputURL(pending).path) else { throw ProbeError.content }
+          }
+          try await queue.remove(pending, staging: true)
+        }
+        print("OK: merged btmh keeps v2 lookup, wrong btih rejected before publication")
+      }
+      let id = try await queue.importMagnet(link)
       let input = root.appendingPathComponent("input.torrent")
       try raw.write(to: input)
       if meta.isPrivate {
