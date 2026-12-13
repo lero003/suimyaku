@@ -66,9 +66,56 @@ def main():
         (work / f"{MODULE}@{VERSION}").rename(engine)
         patch(engine / "config.go", "9e3d4809ff869304e610f3781e969366977899d93adda8a31669e9d476616148",
               "MaxUnverifiedBytes int64",
-              "MaxUnverifiedBytes int64\n\tSuimyakuPipeline bool\n\tSuimyakuIdle chan<- struct{}")
+              "MaxUnverifiedBytes int64\n\tSuimyakuPipeline bool\n\tSuimyakuIdle chan<- struct{}\n\tSuimyakuV1Only bool\n\tSuimyakuHybridMismatch func()")
+        # Retain the swarm of origin through the existing dial path, including
+        # MSE retries. No extra dials, peers, discovery sources or address cache.
+        patch(engine / "peer-info.go", "cdc255a5e713c27e090812ac089cca8ca38b67e242ce1390e596f93396e9f0f4",
+              "type PeerInfo struct {", "type PeerInfo struct {\n\tsuimyakuV2 bool")
+        patch(engine / "client-tracker-announcer.go", "a180b04f51423eac0772ac4a34cbc2a98b8effaa741e0219cc664e55d6c42e05",
+              "res.t.addPeers(peerInfos(nil).AppendFromTracker(res.resp.Peers))",
+              """peers := peerInfos(nil).AppendFromTracker(res.resp.Peers)
+	if res.t.isTruncatedV2Infohash(res.key.ShortInfohash) {
+		for i := range peers {
+			peers[i].suimyakuV2 = true
+		}
+	}
+	res.t.addPeers(peers)""")
+        patch(engine / "client.go", "c731c3f8d1f754a1ccab72e8882961c5b272da94b2d54f516923cded87aeff91",
+              "type newConnectionOpts struct {", "type newConnectionOpts struct {\n\tsuimyakuV2 bool",
+              ("addr PeerRemoteAddr,\n\tdr DialResult,", "peer PeerInfo,\n\tdr DialResult,"),
+              ("nc := dr.Conn\n\taddrIpPort", "nc := dr.Conn\n\taddr := peer.Addr\n\taddrIpPort"),
+              ("outgoing:   true,\n\t\t\tremoteAddr: addr,", "outgoing:   true,\n\t\t\tsuimyakuV2: peer.suimyakuV2,\n\t\t\tremoteAddr: addr,"),
+              ("addr,\n\t\tfirstDialResult,", "opts.peerInfo,\n\t\tfirstDialResult,"),
+              ("addr,\n\t\tsecondDialResult,", "opts.peerInfo,\n\t\tsecondDialResult,"),
+              ("cl.initiateHandshakes(ctx, c, t)", "cl.initiateHandshakes(ctx, c, t, newConnOpts.suimyakuV2)"),
+              ("initiateHandshakes(ctx context.Context, c *PeerConn, t *Torrent)",
+               "initiateHandshakes(ctx context.Context, c *PeerConn, t *Torrent, useV2 bool)"),
+              ("ih := t.outgoingHandshakeInfohash()", """ih := t.outgoingHandshakeInfohash()
+	if useV2 && ih.v2Short.Ok {
+		ih.sent = ih.v2Short.Value
+	}"""))
         patch(engine / "torrent.go", "ea6aeddee3aea25f1130b57ccdb60f158e78f4e0504f4ab1bf8848ed550fa80d",
-              "t.onPieceCompleted(piece)", "t.onPieceCompleted(piece)\n\t\tt.suimyakuNotifyIdle()")
+              "t.onPieceCompleted(piece)", "t.onPieceCompleted(piece)\n\t\tt.suimyakuNotifyIdle()",
+              ("consumeDhtAnnouncePeers(pvs <-chan dht.PeersValues)", "consumeDhtAnnouncePeers(pvs <-chan dht.PeersValues, ih [20]byte)"),
+              ("cl.lock()\n\t\t\tt.addPeers(peerInfos)", """cl.lock()
+			if t.isTruncatedV2Infohash(ih) {
+				for i := range peerInfos {
+					peerInfos[i].suimyakuV2 = true
+				}
+			}
+			t.addPeers(peerInfos)"""),
+              ("t.dhtAnnounceConsumer(ctx, ann)", "t.dhtAnnounceConsumer(ctx, ann, ih)"),
+              ("ps DhtAnnounce,\n", "ps DhtAnnounce, ih [20]byte,\n"),
+              ("t.consumeDhtAnnouncePeers(ps.Peers())", "t.consumeDhtAnnouncePeers(ps.Peers(), ih)"),
+              ("if info.HasV2() {\n\t\t\t\tt.infoHashV2.Set(v2Hash)",
+               "if info.HasV2() && !cl.config.SuimyakuV1Only {\n\t\t\t\tt.infoHashV2.Set(v2Hash)"),
+              ("hashPieceWithSpecificHash(piece pieceIndex, hw *hashWriter)",
+               "hashPieceWithSpecificHash(piece pieceIndex, hw io.Writer)"),
+              ("// Does the backend want to do its own hashing?", """if t.cl.config.SuimyakuHybridMismatch != nil && t.info.HasV2() {
+			return t.suimyakuHashHybrid(p)
+		}
+		// Does the backend want to do its own hashing?"""))
+        shutil.copyfile(ROOT / "scripts/torrent-hybrid.go", engine / "suimyaku_hybrid.go")
         patch(engine / "peerconn.go", "9755ce4e6889097f7ccf0c9b419e36207b095180f3ad76e16ccb1b07a73a0841",
               'if c.isLowOnRequests() {\n\t\t\t\tc.onNeedUpdateRequests("Peer.receiveChunk deleted request")',
               'if c.isLowOnRequests() || (requested && c.suimyakuRefill()) {\n\t\t\t\tc.onNeedUpdateRequests("Peer.receiveChunk deleted request")')

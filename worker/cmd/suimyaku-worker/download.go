@@ -209,7 +209,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		return failed("invalid")
 	}
 	var spec torrent.TorrentSpec
-	private := false
+	private, dual := false, false
 	metadataOnly := plan.Magnet != ""
 	if input.seed && (metadataOnly || checkOnly || plan.Resume || input.broker == nil || plan.DownBPS != 0) {
 		return failed("invalid")
@@ -234,6 +234,21 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		info, err := mi.UnmarshalInfo()
 		if err != nil || !info.HasV1() || info.PieceLength <= 0 || !compatibleLayout(&info) {
 			return failed("invalid")
+		}
+		if info.HasV2() {
+			// BEP 9 may supply only the info dictionary. Never mix swarms
+			// until every required layer can be authenticated by the engine.
+			dual = true
+			for file := range info.UpvertedFilesIter() {
+				if file.Length > info.PieceLength {
+					if _, ok := mi.PieceLayers[string(file.PiecesRoot.Value[:])]; !ok {
+						if len(mi.PieceLayers) != 0 {
+							return failed("invalid")
+						}
+						dual = false
+					}
+				}
+			}
 		}
 		if input.seed {
 			remaining := make(map[string]bool)
@@ -292,6 +307,11 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		status.TrackerHost = u.Hostname()
 	}
 	cfg := torrent.NewDefaultClientConfig()
+	var mismatch atomic.Bool
+	cfg.SuimyakuV1Only = !dual
+	if dual {
+		cfg.SuimyakuHybridMismatch = func() { mismatch.Store(true) }
+	}
 	if !plan.PeerEncryption.configure(cfg) {
 		return failed("invalid")
 	}
@@ -393,7 +413,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		return failed("invalid")
 	}
 	cfg.ListenPort = plan.ListenPort
-	if probeBuild && input.seed && !restricted {
+	if probeBuild && !restricted && (input.seed || policy.allowed(netip.MustParseAddr("127.0.0.1"))) {
 		// Public-mode tests must bind only to loopback, with no public discovery.
 		cfg.SetListenAddr("127.0.0.1:0")
 		cfg.DisableIPv6, cfg.DisableUTP = true, true
@@ -642,6 +662,9 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		updatePeers(stats)
 		status.Uploaded = stats.BytesWrittenData.Int64()
 		status.Downloaded = stats.BytesReadUsefulData.Int64()
+		if mismatch.Load() {
+			return failed("hybridMismatch")
+		}
 		status.Completed = 0
 		var incomplete *torrent.File
 		done := true
@@ -674,6 +697,9 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 			case err := <-verified:
 				if err != nil {
 					return failed("storage")
+				}
+				if mismatch.Load() {
+					return failed("hybridMismatch")
 				}
 				verified = nil
 				if !checkOnly {

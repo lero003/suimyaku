@@ -79,7 +79,7 @@ $(ICON): assets/Suimyaku.png
 	iconutil -c icns .build/Suimyaku.iconset -o "$@"
 	rm -rf .build/Suimyaku.iconset
 
-$(WORKER): $(GO_SRC) worker/go.mod worker/go.sum scripts/worker-go.py scripts/torrent-window.go Makefile
+$(WORKER): $(GO_SRC) worker/go.mod worker/go.sum scripts/worker-go.py scripts/torrent-window.go scripts/torrent-hybrid.go Makefile
 	mkdir -p "$(@D)"
 	python3 scripts/worker-go.py "$(GO)" build -trimpath -tags "$(GO_TAGS)" -o "$(abspath $@)" ./cmd/suimyaku-worker
 

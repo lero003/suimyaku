@@ -34,6 +34,11 @@ def single_peer_engine(work, engine):
         replace(perf, "torrent.SuimyakuSources", "trialSources")
     replace(go / "download.go", "t.SuimyakuAvailable", "trialAvailable(t)")
     shutil.copy(Path(__file__).with_name("SinglePeer.go"), go / "single_peer.go")
+    # This benchmark uses a v1-only fixture. The unmodified engine has no
+    # hybrid verification callbacks. Keep the same restriction on both arms.
+    replace(go / "download.go", "cfg.SuimyakuV1Only = !dual", "")
+    replace(go / "download.go", "cfg.SuimyakuHybridMismatch = func() { mismatch.Store(true) }",
+            'return failed("invalid")')
     if engine == "upstream":
         # Keep module version, checksum verification, build flags, source
         # archive and temporary replace identical. Omit only the engine edits.

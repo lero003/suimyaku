@@ -1,0 +1,296 @@
+//go:build suimyaku_probe && darwin
+
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/anacrolix/dht/v2"
+	"github.com/anacrolix/torrent"
+	"github.com/anacrolix/torrent/bencode"
+	"github.com/anacrolix/torrent/metainfo"
+	pp "github.com/anacrolix/torrent/peer_protocol"
+)
+
+// A tracker result alone doesn't prove that the client actually speaks to
+// the corresponding swarm. This peer rejects a wrong initial wire hash.
+func TestHybridSwarm(t *testing.T) {
+	for _, route := range []string{"v1", "v2", "both", "upgrade", "no-layers", "conflict"} {
+		t.Run(route, func(t *testing.T) { checkHybridSwarm(t, route) })
+	}
+}
+
+func checkHybridSwarm(t *testing.T, route string) {
+	payload := append(bytes.Repeat([]byte("Suimyaku"), 8192), []byte("short tail")...)
+	file := filepath.Join(t.TempDir(), fixtureName)
+	if err := os.WriteFile(file, payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	info := metainfo.Info{PieceLength: 32768}
+	layers, err := info.BuildHybridFromFilePath(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if route == "no-layers" {
+		layers = nil
+	}
+	if route == "conflict" {
+		// Valid v1 payload and valid v2 layer, describing different bytes.
+		other := bytes.Clone(payload)
+		other[len(other)-1] ^= 1
+		if err := os.WriteFile(file, other, 0600); err != nil {
+			t.Fatal(err)
+		}
+		wrong := metainfo.Info{PieceLength: info.PieceLength}
+		layers, err = wrong.BuildHybridFromFilePath(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info.FileTree = wrong.FileTree
+	}
+	raw, err := bencode.Marshal(&info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mi := metainfo.MetaInfo{InfoBytes: raw, PieceLayers: layers}
+	sha := sha256.Sum256(raw)
+	v1, v2 := string(mi.HashInfoBytes().Bytes()), string(sha[:20])
+	l, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	peer := []byte{127, 0, 0, 1, 0, 0}
+	binary.BigEndian.PutUint16(peer[4:], uint16(l.Addr().(*net.TCPAddr).Port))
+	var one, two atomic.Bool
+	tr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ih := r.URL.Query().Get("info_hash")
+		switch ih {
+		case v1:
+			one.Store(true)
+		case v2:
+			two.Store(true)
+		default:
+			t.Error("unknown hash")
+			return
+		}
+		var peers string
+		if route == "both" || (ih == v2) == (route == "v2" || route == "conflict") {
+			peers = string(peer)
+		}
+		reply, _ := bencode.Marshal(map[string]any{"interval": 60, "peers": peers})
+		w.Write(reply)
+	}))
+	defer tr.Close()
+	mi.AnnounceList = [][]string{{tr.URL + "/announce"}}
+	var encoded bytes.Buffer
+	if err := mi.Write(&encoded); err != nil {
+		t.Fatal(err)
+	}
+	name := keyedPath(fixtureName)
+	plan := downloadPlan{Socks5Port: new(uint16), PeerEncryption: encryptionDisabled, Hash: mi.HashInfoBytes().HexString(), Selected: []string{name}, Resume: true}
+	planBytes, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := t.TempDir()
+	out, err := os.Create(filepath.Join(job, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { out.Close() }) // after the FD broker has drained
+	// Only the final piece is missing. No other source exists.
+	if _, err := out.Write(payload[:65536]); err != nil {
+		t.Fatal(err)
+	}
+	broker := startFDStore(t, 1, []*os.File{out}, 2)
+	input := transferInput{plan: planBytes, torrent: encoded.Bytes(), broker: broker.socket}
+	server, ctrl := net.Pipe()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ops := make(chan request)
+	done := make(chan error, 1)
+	go func() {
+		defer server.Close()
+		done <- runTransfer(ctx, "job", job, ops, server, false, fixtureNetwork{}, input)
+	}()
+	defer func() { cancel(); ctrl.Close(); <-done }()
+	ctrl.SetReadDeadline(time.Now().Add(11 * time.Second))
+	reader := bufio.NewReader(ctrl)
+	var sent bool
+	for {
+		line, err := reader.ReadBytes('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		var status jobStatus
+		if err := json.Unmarshal(line, &status); err != nil {
+			t.Fatal(err)
+		}
+		if status.Result == "ready" || status.Result == "hybridMismatch" {
+			if !sent || (status.Result == "hybridMismatch") != (route == "conflict") {
+				t.Fatal(status.Result)
+			}
+			data, err := os.ReadFile(out.Name())
+			if err != nil || !bytes.Equal(data, payload) || status.Downloaded != int64(len(payload)-65536) {
+				t.Fatal("mismatch", err, status.Downloaded)
+			}
+			if !one.Load() || two.Load() != (route != "no-layers") {
+				t.Fatal("unexpected announcements", one.Load(), two.Load())
+			}
+			return
+		}
+		if status.Result != "receiving" && status.Result != "checking" {
+			t.Fatal(status.Result)
+		}
+		if !sent && status.Result == "receiving" {
+			l.SetDeadline(time.Now().Add(4 * time.Second))
+			c, err := l.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			c.SetDeadline(time.Now().Add(5 * time.Second))
+			var hello [68]byte
+			if _, err := io.ReadFull(c, hello[:]); err != nil {
+				t.Fatal(err)
+			}
+			ih := string(hello[28:48])
+			if !(ih == v1 && (route == "both" || route == "v1" || route == "upgrade" || route == "no-layers") || ih == v2 && (route == "both" || route == "v2" || route == "conflict")) {
+				t.Fatal("wrong handshake")
+			}
+			upgrade := hello[27]&0x10 != 0
+			if upgrade != (ih == v1 && route != "no-layers") {
+				t.Fatal("unexpected v2 upgrade bit")
+			}
+			if route == "upgrade" {
+				copy(hello[28:48], v2)
+			}
+			clear(hello[20:28])
+			copy(hello[48:], bytes.Repeat([]byte{7}, 20))
+			if _, err = c.Write(hello[:]); err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range []pp.Message{{Type: pp.Bitfield, Bitfield: []bool{false, false, true}}, {Type: pp.Unchoke}} {
+				if _, err = c.Write(m.MustMarshalBinary()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			decoder := pp.Decoder{R: bufio.NewReader(c), MaxLength: 1 << 20}
+			for {
+				var m pp.Message
+				if err := decoder.Decode(&m); err != nil {
+					t.Fatal(err)
+				}
+				if m.Type != pp.Request {
+					continue
+				}
+				if m.Index != 2 || m.Begin != 0 || int(m.Length) != len(payload)-65536 {
+					t.Fatal(m)
+				}
+				_, err = c.Write((pp.Message{Type: pp.Piece, Index: 2, Piece: payload[65536:]}).MustMarshalBinary())
+				if err != nil {
+					t.Fatal(err)
+				}
+				sent = true
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			t.Fatal("timeout", status.Downloaded)
+		case ops <- request{JobID: "job", Op: "status"}:
+		}
+	}
+}
+
+// Supply the DHT result in memory. Only a real TCP handshake goes on the wire.
+type hybridDHT struct {
+	torrent.DhtServer
+	want [20]byte
+	addr *net.TCPAddr
+}
+
+type hybridAnnounce chan dht.PeersValues
+
+func (a hybridAnnounce) Peers() <-chan dht.PeersValues { return a }
+func (a hybridAnnounce) Close()                        {}
+
+func (s hybridDHT) Announce(ih [20]byte, _ int, _ bool) (torrent.DhtAnnounce, error) {
+	a := make(hybridAnnounce, 1)
+	if ih == s.want {
+		a <- dht.PeersValues{Peers: []dht.Peer{{IP: s.addr.IP, Port: s.addr.Port}}}
+	}
+	close(a)
+	return a, nil
+}
+
+func TestHybridDHT(t *testing.T) {
+	file := filepath.Join(t.TempDir(), fixtureName)
+	if err := os.WriteFile(file, []byte("test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info := metainfo.Info{PieceLength: 16384}
+	layers, err := info.BuildHybridFromFilePath(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := bencode.Marshal(&info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mi := metainfo.MetaInfo{InfoBytes: raw, PieceLayers: layers}
+	v2 := sha256.Sum256(raw)
+	for _, ih := range [][20]byte{mi.HashInfoBytes(), [20]byte(v2[:20])} {
+		func() {
+			cfg := fixtureConfig(t.TempDir(), false)
+			cfg.IPBlocklist = fixtureNetwork{}
+			encryptionDisabled.configure(cfg)
+			cl, err := torrent.NewClient(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cl.Close()
+			tr, err := cl.AddTorrent(&mi)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tr.DownloadAll()
+			l, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			_, stop, err := tr.AnnounceToDht(hybridDHT{want: ih, addr: l.Addr().(*net.TCPAddr)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stop()
+			l.SetDeadline(time.Now().Add(4 * time.Second))
+			c, err := l.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			c.SetReadDeadline(time.Now().Add(4 * time.Second))
+			var hello [68]byte
+			if _, err := io.ReadFull(c, hello[:]); err != nil || !bytes.Equal(hello[28:48], ih[:]) {
+				t.Fatal("DHT handshake", err)
+			}
+		}()
+	}
+}
