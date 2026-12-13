@@ -60,6 +60,8 @@ import SwiftUI
     _ = LocalApp.shared
     NSApp.setActivationPolicy(.prohibited)
     try checkWaiting()
+    try checkReviewFilter()
+    try checkReceiveWindow()
     try checkRatePlots()
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
@@ -252,6 +254,50 @@ import SwiftUI
       throw TransferError("sparkline no longer fits the transfer row")
     }
     print("OK: vector speed paths, irregular sampling, accessible series and inline graph size")
+  }
+
+  @MainActor static func checkReceiveWindow() throws {
+    let json = Data(#"{"Slots":4096,"Dirty":80,"Requested":16,"Ready":2,"Choked":1}"#.utf8)
+    typealias Window = WorkerPerformance.ReceiveWindow
+    let value = try JSONDecoder().decode(Window.self, from: json)
+    guard value.used == 96, value.Ready == 2, value.Choked == 1,
+      Window(Slots: 0, Dirty: 0, Requested: 0, Ready: 0, Choked: 0).used == nil,
+      Window(Slots: .max, Dirty: .max, Requested: 1, Ready: 0, Choked: 0).used == nil,
+      Window(Slots: 8, Dirty: 5, Requested: 3, Ready: 0, Choked: -1).used == nil
+    else { throw TransferError("invalid receive window") }
+    print("OK: receive window counts, capacity and overflow checks")
+  }
+
+  @MainActor static func checkReviewFilter() throws {
+    let paths = [["Manual.app", "Info.plist"], ["Lecture.mp4.command"], ["Manual.txt"], ["Links.tar.gz"]]
+    let files = paths.enumerated().map { i, parts in
+      TorrentFile(id: i, components: ["Set"] + parts, offset: 0, length: Int64(i + 1), padding: false)
+    }
+    let tree = try FileTree(files)
+    let model = FileTreeModel(tree: tree, selection: .init(tree: tree, selected: [0, 1, 2]), rows: try tree.rows(expanded: []))
+    func show(_ text: String, _ warnings: Bool) throws {
+      let filter = FileTree.Filter(text: text, warningsOnly: warnings)
+      model.showMatches(try filter.matches(in: files, warnings: tree.launchablePathIDs))
+    }
+    try show(" MANUAL ", true)
+    guard model.filtered?.map(\.id) == [0], model.hiddenSelected == 2 else { exit(51) }
+    try show("", true)
+    model.setAllVisible(false)
+    model.setAllVisible(false)
+    guard model.selection.ids == [2], model.selection.bytes == 3, model.selection.selectedWarnings == 0,
+      model.hiddenSelected == 1, model.canUndoReplacement else { exit(52) }
+    try show("Manual", false)
+    model.undoReplacement()
+    guard model.selection.ids == [0, 1, 2], model.selection.selectedWarnings == 2,
+      model.selection.bytes == 6, model.hiddenSelected == 1 else { exit(53) }
+    try show("tar", true)
+    model.setAllVisible(true)
+    guard model.filtered?.isEmpty == true, model.hiddenSelected == 3 else { exit(54) }
+    try show(" ", false)
+    model.setAllVisible(true)
+    model.undoReplacement()
+    guard model.filtered == nil, model.selection.ids == [0, 1, 2], model.hiddenSelected == 0 else { exit(55) }
+    print("OK: name warning filter with text, hidden selections, undo and empty results")
   }
 
   @MainActor static func checkLargeSelection() throws {

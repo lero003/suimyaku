@@ -67,12 +67,12 @@ struct FileSelectionSheet: View {
   @State private var saving = false
   @State private var up: String
   @State private var down: String
-  @State private var filterText = ""
+  @State private var fileFilter = FileTree.Filter()
   @State private var showLimits: Bool
   @State private var error: String?
 
   private var realFiles: [TorrentFile] { metadata.selectableFiles }
-  @State private var appliedFilter = ""
+  @State private var appliedFilter = FileTree.Filter()
   private var filtered: [TorrentFile]? { model.filtered }
 
   init(queue: TransferQueue, job: TransferJob, metadata: TorrentMetadata, model: FileTreeModel) {
@@ -90,25 +90,23 @@ struct FileSelectionSheet: View {
   private var retryingSave: Bool { job.canRenameAfterConflict && selection == job.selected }
 
   private func change(_ files: ArraySlice<TorrentFile>, _ on: Bool) {
-    guard filterText == appliedFilter else { return }
+    guard fileFilter == appliedFilter else { return }
     model.setVisible(files, on)
     refreshCount += 1
   }
 
-  private func filterFiles(_ text: String) async {
-    let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !q.isEmpty else { model.showMatches(nil); appliedFilter = text; return }
-    let files = realFiles
+  private func filterFiles(_ filter: FileTree.Filter) async {
+    guard filter != appliedFilter else { return }
+    let files = realFiles, warnings = model.tree.launchablePathIDs
     do {
-      try await Task.sleep(for: .milliseconds(150))
-      let matches = try await BlockingIO.run { check in
-        try files.filter { file in
-          if file.id.isMultiple(of: 128) { try check() }
-          return file.path.localizedCaseInsensitiveContains(q)
-        }
+      if filter.text != appliedFilter.text && !filter.text.isEmpty {
+        try await Task.sleep(for: .milliseconds(150))
       }
-      guard !Task.isCancelled, text == filterText else { return }
-      appliedFilter = text
+      let matches = try await BlockingIO.run { check in
+        try filter.matches(in: files, warnings: warnings, check: check)
+      }
+      guard !Task.isCancelled, filter == fileFilter else { return }
+      appliedFilter = filter
       model.showMatches(matches)
     } catch {}
   }
@@ -123,7 +121,7 @@ struct FileSelectionSheet: View {
   }
 
   private var readyToStart: Bool {
-    guard !saving, filterText == appliedFilter, TorrentMetadata.isValidComponent(outputName), !selection.isEmpty, folder != nil,
+    guard !saving, fileFilter == appliedFilter, TorrentMetadata.isValidComponent(outputName), !selection.isEmpty, folder != nil,
       parseBandwidth(down) != nil, parseBandwidth(up) != nil,
       forecastError == nil, forecastFor == forecastRequest, let forecast else { return false }
     return forecast.volumes.allSatisfy { $0.shortfall == 0 }
@@ -152,6 +150,12 @@ struct FileSelectionSheet: View {
               FileNameWarning().accessibilityHidden(true)
               Text("元のパスにアプリなどの拡張子があるファイル \(model.tree.launchablePathIDs.count)件（選択中 \(model.selection.selectedWarnings)件）")
                 .fixedSize(horizontal: false, vertical: true)
+              if model.tree.launchablePathIDs.count < realFiles.count {
+                Toggle("注意項目のみ", isOn: $fileFilter.warningsOnly)
+                  .toggleStyle(.button)
+                  .controlSize(.small)
+                  .help("注意マークがあるファイルだけを表示します。選択は変わりません。")
+              }
             }
             .uiFont(.caption)
             .help("名前だけを確認しています。開く前に配布元を確認してください。")
@@ -176,12 +180,12 @@ struct FileSelectionSheet: View {
             Image(systemName: "magnifyingglass")
               .foregroundStyle(.secondary)
               .uiFont(.caption)
-            TextField("ファイル名・フォルダ名で絞り込み", text: $filterText)
+            TextField("ファイル名・フォルダ名で絞り込み", text: $fileFilter.text)
               .textFieldStyle(.plain)
               .uiFont(.callout)
-            if !filterText.isEmpty {
+            if !fileFilter.text.isEmpty {
               Button {
-                filterText = ""
+                fileFilter.text = ""
               } label: {
                 Image(systemName: "xmark.circle.fill")
                   .foregroundStyle(.secondary)
@@ -195,14 +199,16 @@ struct FileSelectionSheet: View {
           .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
 
           Button(filtered == nil ? "すべて選択" : "表示分を選択") {
-            change(visibleFiles[...], true)
+            model.setAllVisible(true)
+            refreshCount += 1
           }
-          .disabled(filterText != appliedFilter || visibleFiles.isEmpty)
+          .disabled(fileFilter != appliedFilter || visibleFiles.isEmpty)
           .controlSize(.small)
           Button(filtered == nil ? "解除" : "表示分を解除") {
-            change(visibleFiles[...], false)
+            model.setAllVisible(false)
+            refreshCount += 1
           }
-          .disabled(filterText != appliedFilter || visibleFiles.isEmpty)
+          .disabled(fileFilter != appliedFilter || visibleFiles.isEmpty)
           .controlSize(.small)
         }
         filterSummary
@@ -212,7 +218,7 @@ struct FileSelectionSheet: View {
         if filtered == nil {
           FileTreeList(model: model, change: change)
         } else if visibleFiles.isEmpty {
-          ContentUnavailableView.search(text: appliedFilter)
+          ContentUnavailableView.search(text: appliedFilter.text)
         } else {
           List(visibleFiles) { file in
             Toggle(
@@ -250,7 +256,7 @@ struct FileSelectionSheet: View {
           }
         }
       }
-      .disabled(filterText != appliedFilter)
+      .disabled(fileFilter != appliedFilter)
       .listStyle(.bordered)
       .frame(minHeight: compact ? 96 : 140, maxHeight: 240)
 
@@ -355,14 +361,14 @@ struct FileSelectionSheet: View {
     .disabled(saving)
     .interactiveDismissDisabled(saving)
     .task(id: model.expanded) { await model.updateRows() }
-    .task(id: filterText) { await filterFiles(filterText) }
+    .task(id: fileFilter) { await filterFiles(fileFilter) }
     .task(id: forecastRequest) { await refreshForecast(forecastRequest) }
     .task(id: saving) { if saving { await startTransfer() } }
   }
 
   @ViewBuilder
   private var filterSummary: some View {
-    if filterText != appliedFilter {
+    if fileFilter != appliedFilter {
       Text("絞り込み中…").uiFont(.caption).foregroundStyle(.secondary)
     } else if filtered != nil || model.canUndoReplacement {
       HStack(spacing: 8) {
@@ -371,7 +377,7 @@ struct FileSelectionSheet: View {
           Text("選択 \(selection.count)件（非表示 \(model.hiddenSelected)件）")
             .foregroundStyle(model.hiddenSelected > 0 ? Color.primary : Color.secondary)
         } else {
-          Text("検索結果だけを選択しました。")
+          Text(model.replacementSummary ?? "")
         }
         Spacer(minLength: 0)
         if model.canUndoReplacement {

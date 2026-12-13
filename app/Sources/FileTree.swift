@@ -3,6 +3,23 @@ import Foundation
 /// Group only expanded levels. Each folder holds a slice of the sorted files,
 /// so deep paths do not require a second full path tree in memory.
 struct FileTree: Sendable {
+  struct Filter: Equatable, Sendable {
+    var text = ""
+    var warningsOnly = false
+
+    func matches(in files: [TorrentFile], warnings: Set<Int>, check: () throws -> Void = {}) throws -> [TorrentFile]? {
+      let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard warningsOnly || !query.isEmpty else { return nil }
+      var results: [TorrentFile] = []
+      for (i, file) in files.enumerated() {
+        if i.isMultiple(of: 128) { try check() }
+        if warningsOnly && !warnings.contains(file.id) { continue }
+        if query.isEmpty || file.path.localizedCaseInsensitiveContains(query) { results.append(file) }
+      }
+      return results
+    }
+  }
+
   struct Row: Identifiable, Sendable {
     enum ID: Hashable { case folder(String), file(Int) }
     let id: ID

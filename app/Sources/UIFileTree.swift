@@ -6,7 +6,8 @@ final class FileTreeModel {
   private(set) var selection: FileTree.Selection
   private(set) var filtered: [TorrentFile]?
   private(set) var hiddenSelected = 0
-  private var beforeReplacement: (selection: FileTree.Selection, hidden: Int?)?
+  private var beforeReplacement: (selection: FileTree.Selection, hidden: Int?, summary: String)?
+  var replacementSummary: String? { beforeReplacement?.summary }
   var canUndoReplacement: Bool { beforeReplacement != nil }
   var rows: [FileTree.Row]
   private var displayed: Set<String> = []
@@ -36,9 +37,17 @@ final class FileTreeModel {
     selection.set(files, on)
   }
 
+  func setAllVisible(_ on: Bool) {
+    let visible = filtered ?? tree.files
+    let selected = selection.ids.count - hiddenSelected
+    guard on ? selected < visible.count : selected > 0 else { return }
+    beforeReplacement = (selection, hiddenSelected, on ? "表示分を選択しました。" : "表示分を解除しました。")
+    selection.set(visible[...], on)
+  }
+
   func selectOnlyMatches() {
     guard let filtered, !filtered.isEmpty, hiddenSelected > 0 else { return }
-    beforeReplacement = (selection, hiddenSelected)
+    beforeReplacement = (selection, hiddenSelected, "検索結果だけを選択しました。")
     selection = FileTree.Selection(tree: tree, matching: filtered)
     hiddenSelected = 0
   }
