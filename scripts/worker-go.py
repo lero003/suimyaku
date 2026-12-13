@@ -68,17 +68,13 @@ def main():
               "MaxUnverifiedBytes int64",
               "MaxUnverifiedBytes int64\n\tSuimyakuPipeline bool\n\tSuimyakuIdle chan<- struct{}\n\tSuimyakuV1Only bool\n\tSuimyakuHybridMismatch func()")
         # Retain the swarm of origin through the existing dial path, including
-        # MSE retries. No extra dials, peers, discovery sources or address cache.
+        # MSE retries. Merge alternate routes only for actual tracker/DHT sightings.
         patch(engine / "peer-info.go", "cdc255a5e713c27e090812ac089cca8ca38b67e242ce1390e596f93396e9f0f4",
-              "type PeerInfo struct {", "type PeerInfo struct {\n\tsuimyakuV2 bool")
+              "type PeerInfo struct {", "type PeerInfo struct {\n\tsuimyakuV2, suimyakuDiscovered, suimyakuAlternate bool")
         patch(engine / "client-tracker-announcer.go", "a180b04f51423eac0772ac4a34cbc2a98b8effaa741e0219cc664e55d6c42e05",
               "res.t.addPeers(peerInfos(nil).AppendFromTracker(res.resp.Peers))",
               """peers := peerInfos(nil).AppendFromTracker(res.resp.Peers)
-	if res.t.isTruncatedV2Infohash(res.key.ShortInfohash) {
-		for i := range peers {
-			peers[i].suimyakuV2 = true
-		}
-	}
+	res.t.suimyakuMarkRoute(peers, res.t.isTruncatedV2Infohash(res.key.ShortInfohash))
 	res.t.addPeers(peers)""")
         patch(engine / "client.go", "c731c3f8d1f754a1ccab72e8882961c5b272da94b2d54f516923cded87aeff91",
               "type newConnectionOpts struct {", "type newConnectionOpts struct {\n\tsuimyakuV2 bool",
@@ -90,19 +86,29 @@ def main():
               ("cl.initiateHandshakes(ctx, c, t)", "cl.initiateHandshakes(ctx, c, t, newConnOpts.suimyakuV2)"),
               ("initiateHandshakes(ctx context.Context, c *PeerConn, t *Torrent)",
                "initiateHandshakes(ctx context.Context, c *PeerConn, t *Torrent, useV2 bool)"),
+              ("cl.noLongerHalfOpen(opts.t, opts.peerInfo.Addr.String(), attemptKey)", """cl.noLongerHalfOpen(opts.t, opts.peerInfo.Addr.String(), attemptKey)
+	if err != nil && c != nil && attemptKey.suimyakuAlternate {
+		opts.t.suimyakuRetryPeer(*attemptKey)
+	}"""),
               ("ih := t.outgoingHandshakeInfohash()", """ih := t.outgoingHandshakeInfohash()
 	if useV2 && ih.v2Short.Ok {
 		ih.sent = ih.v2Short.Value
 	}"""))
         patch(engine / "torrent.go", "ea6aeddee3aea25f1130b57ccdb60f158e78f4e0504f4ab1bf8848ed550fa80d",
               "t.onPieceCompleted(piece)", "t.onPieceCompleted(piece)\n\t\tt.suimyakuNotifyIdle()",
+              ("if replaced, ok := t.peers.AddReturningReplacedPeer(p); ok {", """if t.suimyakuMergeDial(p) {
+		return false
+	}
+	if replaced, ok := t.peers.AddReturningReplacedPeer(p); ok {
+		if p.suimyakuDiscovered && replaced.suimyakuDiscovered &&
+			(replaced.suimyakuAlternate || p.suimyakuV2 != replaced.suimyakuV2) &&
+			p.Addr.String() == replaced.Addr.String() {
+			replaced.suimyakuAlternate = true
+			t.peers.AddReturningReplacedPeer(replaced)
+		}"""),
               ("consumeDhtAnnouncePeers(pvs <-chan dht.PeersValues)", "consumeDhtAnnouncePeers(pvs <-chan dht.PeersValues, ih [20]byte)"),
               ("cl.lock()\n\t\t\tt.addPeers(peerInfos)", """cl.lock()
-			if t.isTruncatedV2Infohash(ih) {
-				for i := range peerInfos {
-					peerInfos[i].suimyakuV2 = true
-				}
-			}
+			t.suimyakuMarkRoute(peerInfos, t.isTruncatedV2Infohash(ih))
 			t.addPeers(peerInfos)"""),
               ("t.dhtAnnounceConsumer(ctx, ann)", "t.dhtAnnounceConsumer(ctx, ann, ih)"),
               ("ps DhtAnnounce,\n", "ps DhtAnnounce, ih [20]byte,\n"),

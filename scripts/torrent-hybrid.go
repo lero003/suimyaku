@@ -59,3 +59,37 @@ func (t *Torrent) SuimyakuLayersReady() bool {
 	}
 	return true
 }
+
+// All three operations run under the client lock. The other route belongs
+// only to an existing candidate or half-open attempt, never an address cache.
+func (t *Torrent) suimyakuMarkRoute(peers []PeerInfo, v2 bool) {
+	both := t.infoHash.Ok && t.infoHashV2.Ok && t.cl.config.SuimyakuHybridMismatch != nil
+	for i := range peers {
+		peers[i].suimyakuV2 = v2
+		peers[i].suimyakuDiscovered = both
+	}
+}
+
+func (t *Torrent) suimyakuMergeDial(p PeerInfo) bool {
+	if !p.suimyakuDiscovered {
+		return false
+	}
+	for _, pending := range t.halfOpen[p.Addr.String()] {
+		if pending.suimyakuDiscovered && pending.suimyakuV2 != p.suimyakuV2 {
+			pending.suimyakuAlternate = true
+			return true
+		}
+	}
+	return false
+}
+
+// Only after a connected socket fails protocol negotiation, re-enter the
+// regular dial queue once. Preserve encryption requirements and rate limits.
+func (t *Torrent) suimyakuRetryPeer(p PeerInfo) {
+	if t.closed.IsSet() || t.hasPeerConnForAddr(p.Addr) || t.connectingToPeerAddr(p.Addr.String()) {
+		return
+	}
+	p.suimyakuAlternate, p.suimyakuDiscovered = false, false
+	p.suimyakuV2 = !p.suimyakuV2
+	t.addPeer(p)
+}

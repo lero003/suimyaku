@@ -42,6 +42,12 @@ func TestV2Swarm(t *testing.T) {
 	}
 }
 
+func TestHybridAlternate(t *testing.T) {
+	for _, route := range []string{"v1-first", "v2-first", "mse-first", "both-reject", "single-reject"} {
+		t.Run(route, func(t *testing.T) { checkHybridSwarm(t, route) })
+	}
+}
+
 func checkHybridSwarm(t *testing.T, route string) {
 	payload := append(bytes.Repeat([]byte("Suimyaku"), 8192), []byte("short tail")...)
 	file := filepath.Join(t.TempDir(), fixtureName)
@@ -63,7 +69,7 @@ func checkHybridSwarm(t *testing.T, route string) {
 	conflict := route == "conflict" || route == "reverse"
 	encryption := encryptionDisabled
 	switch route {
-	case "mse-required", "pure-mse":
+	case "mse-required", "pure-mse", "mse-first":
 		encryption = encryptionRequired
 	case "mse-enabled":
 		encryption = encryptionEnabled
@@ -71,7 +77,9 @@ func checkHybridSwarm(t *testing.T, route string) {
 		// The v2 root and piece layer still match, but v1 contradicts them.
 		info.Pieces[len(info.Pieces)-1] ^= 1
 	}
-	v2Only := pure || route == "v2" || conflict || encryption != encryptionDisabled
+	alternate := route == "v1-first" || route == "v2-first" || route == "mse-first" || route == "both-reject"
+	reject := route == "both-reject" || route == "single-reject"
+	v2Only := pure || route == "v1-first" || route == "both-reject" || route == "v2" || conflict || encryption != encryptionDisabled
 	if route == "conflict" {
 		// Valid v1 payload and valid v2 layer, describing different bytes.
 		other := bytes.Clone(payload)
@@ -101,6 +109,7 @@ func checkHybridSwarm(t *testing.T, route string) {
 	peer := []byte{127, 0, 0, 1, 0, 0}
 	binary.BigEndian.PutUint16(peer[4:], uint16(l.Addr().(*net.TCPAddr).Port))
 	var one, two atomic.Bool
+	firstConnected, secondAnnounced := make(chan struct{}), make(chan struct{})
 	tr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ih := r.URL.Query().Get("info_hash")
 		switch ih {
@@ -113,7 +122,17 @@ func checkHybridSwarm(t *testing.T, route string) {
 			return
 		}
 		var peers string
-		if route == "both" || (ih == v2) == v2Only {
+		if alternate && (ih == v2) == v2Only {
+			// Report the other route while the initial handshake is outstanding.
+			select {
+			case <-firstConnected:
+			case <-time.After(3 * time.Second):
+				t.Error("initial tracker response did not lead to a connection")
+				return
+			}
+			defer close(secondAnnounced)
+		}
+		if alternate || route == "both" || (ih == v2) == v2Only {
 			peers = string(peer)
 		}
 		reply, _ := bencode.Marshal(map[string]any{"interval": 60, "peers": peers})
@@ -183,6 +202,15 @@ func checkHybridSwarm(t *testing.T, route string) {
 			if err != nil || !bytes.Equal(data, payload) || status.Downloaded != int64(len(payload)-65536) {
 				t.Fatal("mismatch", err, status.Downloaded)
 			}
+			if route == "both" || alternate {
+				l.SetDeadline(time.Now().Add(100 * time.Millisecond))
+				if extra, err := l.Accept(); err == nil {
+					extra.Close()
+					t.Fatal("extra connection after success")
+				} else if !os.IsTimeout(err) {
+					t.Fatal(err)
+				}
+			}
 			if one.Load() == pure || two.Load() != (route != "no-layers") {
 				t.Fatal("unexpected announcements", one.Load(), two.Load())
 			}
@@ -196,6 +224,54 @@ func checkHybridSwarm(t *testing.T, route string) {
 			c, err := l.Accept()
 			if err != nil {
 				t.Fatal(err)
+			}
+			if alternate || reject {
+				c.SetDeadline(time.Now().Add(3 * time.Second))
+				var first [68]byte
+				if _, err := io.ReadFull(c, first[:]); err != nil {
+					t.Fatal(err)
+				}
+				wantFirst := v1
+				if route == "v2-first" {
+					wantFirst = v2
+				}
+				if encryption == encryptionDisabled && string(first[28:48]) != wantFirst {
+					t.Fatal("did not start with the first discovery route")
+				}
+				close(firstConnected)
+				if alternate {
+					select {
+					case <-secondAnnounced:
+					case <-ctx.Done():
+						t.Fatal(ctx.Err())
+					}
+					time.Sleep(100 * time.Millisecond)
+				}
+				c.Close()
+				if alternate {
+					l.SetDeadline(time.Now().Add(time.Second))
+					c, err = l.Accept()
+					if err != nil {
+						t.Fatal("alternate route not tried", err)
+					}
+				}
+				if reject {
+					if alternate {
+						c.SetDeadline(time.Now().Add(time.Second))
+						if _, err := io.ReadFull(c, first[:]); err != nil || string(first[28:48]) != v2 {
+							t.Fatal("wrong alternate")
+						}
+						c.Close()
+					}
+					l.SetDeadline(time.Now().Add(250 * time.Millisecond))
+					if extra, err := l.Accept(); err == nil {
+						extra.Close()
+						t.Fatal("extra connection after rejection")
+					} else if !os.IsTimeout(err) {
+						t.Fatal(err)
+					}
+					return
+				}
 			}
 			defer c.Close()
 			c.SetDeadline(time.Now().Add(5 * time.Second))
