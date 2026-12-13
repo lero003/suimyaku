@@ -1,0 +1,60 @@
+import CryptoKit
+import Foundation
+
+// Compile once with the old tag and once with current sources. Never launch
+// the installed application, create a download worker, or open its container.
+@main struct UpgradeTrial {
+  @MainActor static func main() async throws {
+    let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+    let id = UUID(uuidString: "01100000-0010-0000-0000-000000000099")!
+    let mID = UUID(uuidString: "02200000-0020-0000-0000-000000000099")!
+    let queue = TransferQueue(root: root)
+    let bytes = Data("abc".utf8)
+    let sha1 = Data(Insecure.SHA1.hash(data: bytes))
+    let rootHash = Data(SHA256.hash(data: bytes))
+    var raw = Data("d4:infod9:file treed1:ad0:d6:lengthi3e11:pieces root32:".utf8)
+    raw += rootHash + Data("ee1:bd0:d6:lengthi0eeee".utf8)
+    raw += Data("5:filesld6:lengthi3e4:pathl1:aeed6:lengthi0e4:pathl1:beee".utf8)
+    raw += Data("12:meta versioni2e4:name5:Trial12:piece lengthi16384e6:pieces20:".utf8)
+    raw += sha1 + Data("e12:piece layersdee".utf8)
+    let meta = try TorrentMetadata(raw)
+    let magnetHash = String(repeating: "e", count: 40)
+    let link = "magnet:?xt=urn:btih:" + magnetHash
+    #if WRITE_LEGACY
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+      var paused = TransferJob(id: id, hash: meta.hash, title: meta.name)
+      paused.phase = .paused
+      paused.selected = [0]
+      paused.selectableCount = 2
+      paused.total = 3
+      paused.downLimit = 128
+      paused.upLimit = 32
+      paused.bookmark = Data("opaque-test-bookmark".utf8)
+      paused.outputName = "Selected"
+      var pending = TransferJob(id: mID, hash: magnetHash, title: "Magnet")
+      pending.magnet = link
+      pending.phase = .paused
+      try raw.write(to: queue.inputURL(id), options: .withoutOverwriting)
+      try JournalWriter(root: root).commit(Journal(jobs: [paused, pending],
+        settings: QueueSettings(discovery: false), pendingRemovals: nil, active: nil,
+        privateStaging: true, history: nil))
+      print("OK: legacy paused hybrid and Magnet journal written")
+    #else
+      queue.load()
+      guard !queue.hasWorkers, !queue.settings.discovery, queue.jobs.count == 2,
+        let paused = queue.job(id), paused.phase == .paused, paused.hash == meta.hash,
+        paused.bookmark == Data("opaque-test-bookmark".utf8), paused.outputName == "Selected",
+        paused.downLimit == 128, paused.upLimit == 32, paused.selected == [0], paused.partialSelection,
+        queue.job(mID)?.phase == .paused, queue.job(mID)?.magnet == link,
+        try await queue.metadata(id).v2Hash == meta.v2Hash,
+        queue.job(id)?.hybridV2Hash == meta.v2Hash, let alias = meta.v2Hash,
+        try await queue.importMagnet("magnet:?xt=urn:btmh:1220" + alias) == id,
+        try await queue.importTorrent(queue.inputURL(id)) == id,
+        queue.job(id)?.phase == .paused, !queue.hasWorkers
+      else { throw TransferError("legacy state changed") }
+      queue.checkpoint()
+      guard queue.notice == nil else { throw TransferError("checkpoint failed") }
+      print("OK: paused states, IDs, selection, limits, bookmark bytes, hashes and duplicate import")
+    #endif
+  }
+}
