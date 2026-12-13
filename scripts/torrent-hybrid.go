@@ -93,6 +93,21 @@ func (t *Torrent) suimyakuMergeDial(p PeerInfo) bool {
 	return false
 }
 
+// Keep the first tracker or DHT route across a PEX refresh.
+// PEX contributes peer attributes, never evidence for another swarm.
+func (p *PeerInfo) suimyakuMergeQueued(old PeerInfo) bool {
+	if !old.suimyakuDiscovered || old.Addr.String() != p.Addr.String() {
+		return false
+	}
+	if !p.suimyakuDiscovered && p.Source != PeerSourcePex {
+		return false
+	}
+	p.suimyakuAlternate = old.suimyakuAlternate || (p.suimyakuDiscovered && p.suimyakuV2 != old.suimyakuV2)
+	p.suimyakuDiscovered = true
+	p.suimyakuV2 = old.suimyakuV2
+	return true
+}
+
 // Only after a connected socket fails protocol negotiation, re-enter the
 // regular dial queue once. Preserve encryption requirements and rate limits.
 func (t *Torrent) suimyakuRetryPeer(p PeerInfo) {

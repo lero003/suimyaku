@@ -359,12 +359,29 @@ func TestSOCKS5DestinationPolicy(t *testing.T) {
 	}
 }
 
+// Repeat the failure paths with a full v2-only pin. Public discovery
+// requested by the caller must still yield to the proxy-only policy.
+func proxyMagnetCases(t *testing.T, check func(*testing.T, string, string)) {
+	t.Helper()
+	for _, tc := range []struct{ name, topic, hash string }{
+		{"v1", "btih:", strings.Repeat("01", 20)},
+		{"v2", "btmh:1220", strings.Repeat("02", 32)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check(t, tc.hash, "magnet:?xt=urn:"+tc.topic+tc.hash)
+		})
+	}
+}
+
 func TestSOCKS5NoHTTPTracker(t *testing.T) {
+	proxyMagnetCases(t, checkNoHTTPTracker)
+}
+
+func checkNoHTTPTracker(t *testing.T, hash, magnet string) {
 	trapLocalDNS(t)
 	p := newTestRelay(t).network(t)
-	hash := "0123456789012345678901234567890123456789"
 	for _, suffix := range []string{"", "&tr=udp%3A%2F%2Funused.test%3A80"} {
-		plan, err := json.Marshal(downloadPlan{Socks5Port: new(uint16), Hash: hash, Magnet: "magnet:?xt=urn:btih:" + hash + suffix, PublicMagnet: true, Discovery: true, PeerEncryption: encryptionEnabled})
+		plan, err := json.Marshal(downloadPlan{Socks5Port: new(uint16), Hash: hash, Magnet: magnet + suffix, PublicMagnet: true, Discovery: true, PeerEncryption: encryptionEnabled})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -517,12 +534,15 @@ func TestSOCKS5IPv6AndTLS(t *testing.T) {
 }
 
 func TestSOCKS5WorkerPlan(t *testing.T) {
+	proxyMagnetCases(t, checkSOCKS5WorkerPlan)
+}
+
+func checkSOCKS5WorkerPlan(t *testing.T, hash, magnet string) {
 	trapLocalDNS(t)
 	r := newTestRelay(t)
 	port := r.listener.Addr().(*net.TCPAddr).AddrPort().Port()
-	hash := "0123456789012345678901234567890123456789"
 	for _, proxyPort := range []*uint16{nil, &port} {
-		plan, err := json.Marshal(downloadPlan{Socks5Port: proxyPort, Hash: hash, Magnet: "magnet:?xt=urn:btih:" + hash + "&tr=http%3A%2F%2Ftracker.example.net%2Fannounce", PublicMagnet: true, Discovery: true, PeerEncryption: encryptionEnabled})
+		plan, err := json.Marshal(downloadPlan{Socks5Port: proxyPort, Hash: hash, Magnet: magnet + "&tr=http%3A%2F%2Ftracker.example.net%2Fannounce", PublicMagnet: true, Discovery: true, PeerEncryption: encryptionEnabled})
 		if err != nil {
 			t.Fatal(err)
 		}

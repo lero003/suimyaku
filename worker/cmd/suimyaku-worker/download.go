@@ -56,6 +56,34 @@ type jobStatus struct {
 	TorrentBytes                    int    `json:"torrentBytes,omitempty"`
 }
 
+// A layer count only describes an active metadata reply. Do not leak
+// the previous poll's value into tracker rotation or terminal failures.
+func (s jobStatus) frame() ([]byte, error) {
+	if s.Result != "metadata" {
+		s.PendingLayers = 0
+	}
+	return json.Marshal(s)
+}
+
+// GotInfo remains closed while hash replies are pending. Do not let that
+// permanently ready channel compete with cancellation or tracker rotation.
+func metadataReady(ctx context.Context, announceDone, gotInfo <-chan struct{}) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	select {
+	case <-announceDone:
+		return false, errRotateTracker
+	default:
+	}
+	select {
+	case <-gotInfo:
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
 func keyedPath(s string) string { sum := sha256.Sum256([]byte(s)); return hex.EncodeToString(sum[:]) }
 func httpTracker(raw string) bool {
 	u, err := url.Parse(raw)
@@ -194,7 +222,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 			}
 		}
 		conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		line, err := json.Marshal(status)
+		line, err := status.frame()
 		if err != nil || len(line) >= maxFrame {
 			return errProtocol
 		}
@@ -542,26 +570,25 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		var pendingLayers func() int
 		for {
 			updatePeers(t.Stats())
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-announceDone:
+			ready, err := metadataReady(ctx, announceDone, t.GotInfo())
+			if err == errRotateTracker {
 				return rotate()
-			case <-t.GotInfo():
-				// BEP 9 supplies only info. Keep the existing metadata timeout
-				// and network policy until BEP 52 hash replies authenticate all layers.
-				if pure {
-					if pendingLayers == nil {
-						if !t.Info().HasV2() {
-							return failed("invalid")
-						}
-						pendingLayers = t.SuimyakuPendingLayers()
+			}
+			if err != nil {
+				return err
+			}
+			// BEP 9 supplies only info. Keep the existing metadata timeout
+			// and network policy until BEP 52 hash replies authenticate all layers.
+			if ready && pure {
+				if pendingLayers == nil {
+					if !t.Info().HasV2() {
+						return failed("invalid")
 					}
-					status.PendingLayers = pendingLayers()
-					if status.PendingLayers > 0 {
-						break
-					}
+					pendingLayers = t.SuimyakuPendingLayers()
 				}
+				status.PendingLayers = pendingLayers()
+			}
+			if ready && status.PendingLayers == 0 {
 				var output bytes.Buffer
 				mi := t.Metainfo()
 				mi.AnnounceList = allTrackers
@@ -574,9 +601,8 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 					return err
 				}
 				conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
-				_, err := output.WriteTo(conn)
+				_, err = output.WriteTo(conn)
 				return err
-			default:
 			}
 			if err := send(); err != nil {
 				return err

@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -20,6 +22,41 @@ const ipcID = "2eea7ca8-f48f-4f66-9db3-668248f972b8"
 
 func ipcHeader(op string, plan, torrent int) string {
 	return fmt.Sprintf(`{"version":1,"op":%q,"jobID":%q,"planBytes":%d,"torrentBytes":%d}`+"\n", op, ipcID, plan, torrent)
+}
+
+func TestLayerTrackerRotation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	got, done := make(chan struct{}), make(chan struct{})
+	close(got)
+	if ready, err := metadataReady(ctx, done, got); !ready || err != nil {
+		t.Fatal("metadata not ready", err)
+	}
+	s := jobStatus{Version: 1, JobID: ipcID, Result: "metadata", PendingLayers: 3}
+	check := func(result string, pending bool) {
+		t.Helper()
+		s.Result = result
+		line, err := s.frame()
+		var response map[string]any
+		if err != nil || json.Unmarshal(line, &response) != nil || response["result"] != result {
+			t.Fatal("bad frame", err)
+		}
+		if count, ok := response["pendingLayers"]; ok != pending || (ok && count != float64(3)) {
+			t.Fatalf("unexpected layer state: %s", line)
+		}
+	}
+	check("metadata", true)
+	close(done)
+	if ready, err := metadataReady(ctx, done, got); ready || err != errRotateTracker {
+		t.Fatal("missed rotation during layer wait", err)
+	}
+	for _, result := range []string{"retryTracker", "trackerFailed", "invalid", "resolved"} {
+		check(result, false)
+	}
+	cancel()
+	if ready, err := metadataReady(ctx, done, got); ready || err != context.Canceled {
+		t.Fatal("missed cancellation", err)
+	}
 }
 
 func TestTransferFrames(t *testing.T) {

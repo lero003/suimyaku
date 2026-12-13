@@ -64,14 +64,31 @@ def main():
             archive.extractall(work)
         engine = work / "torrent"
         (work / f"{MODULE}@{VERSION}").rename(engine)
-        # Limit v2-only Magnet allocations before setInfo creates piece state.
-        # Mirrors the controller even when many files reference the same layer.
+        # Reject oversized Magnet metadata before setInfo allocates piece
+        # state. Keep upstream's relative tree limit as well as our absolute
+        # limits. Count each expanded file path, even for shared roots.
         patch(engine / "misc.go", "40d8364b3db144955fa69db8edc41135e1f68aee97d156d3eb2855c56397e182",
-              "if numPieces > maxInfoPieces {", """if !info.HasV1() && numPieces > 1<<20 {
+              "const maxPieceLength = 1 << 30", "const maxPieceLength = 64 << 20",
+              ("var v1Total int64", """if len(info.Files) > 50_000 {
+		return errors.New("too many v1 files")
+	}
+	var v1Total int64"""),
+              ("var numPieces, nodesCost, filePathsCost int64", """var fileCount, expandedBytes int
+		var numPieces, nodesCost, filePathsCost int64"""),
+              ("filePathsCost += fileTreePathComponentCost + int64(len(name))\n\t\t\t}",
+               """filePathsCost += fileTreePathComponentCost + int64(len(name))
+				expandedBytes += len(name) + 1
+			}
+			fileCount++
+			if fileCount > 50_000 || expandedBytes > 32<<20 {
+				err = errors.New("v2 file count or expanded paths exceed controller limit")
+				return
+			}"""),
+              ("if numPieces > maxInfoPieces {", """if !info.HasV1() && numPieces > 1<<20 {
 				err = fmt.Errorf("v2 piece count exceeds controller limit")
 				return
 			}
-			if numPieces > maxInfoPieces {""")
+			if numPieces > maxInfoPieces {"""))
         patch(engine / "config.go", "9e3d4809ff869304e610f3781e969366977899d93adda8a31669e9d476616148",
               "MaxUnverifiedBytes int64",
               "MaxUnverifiedBytes int64\n\tSuimyakuPipeline bool\n\tSuimyakuIdle chan<- struct{}\n\tSuimyakuV1Only bool\n\tSuimyakuHybridMismatch func()")
@@ -108,11 +125,8 @@ def main():
 		return false
 	}
 	if replaced, ok := t.peers.AddReturningReplacedPeer(p); ok {
-		if p.suimyakuDiscovered && replaced.suimyakuDiscovered &&
-			(replaced.suimyakuAlternate || p.suimyakuV2 != replaced.suimyakuV2) &&
-			p.Addr.String() == replaced.Addr.String() {
-			replaced.suimyakuAlternate = true
-			t.peers.AddReturningReplacedPeer(replaced)
+		if p.suimyakuMergeQueued(replaced) {
+			t.peers.AddReturningReplacedPeer(p)
 		}"""),
               ("consumeDhtAnnouncePeers(pvs <-chan dht.PeersValues)", "consumeDhtAnnouncePeers(pvs <-chan dht.PeersValues, ih [20]byte)"),
               ("cl.lock()\n\t\t\tt.addPeers(peerInfos)", """cl.lock()
@@ -170,6 +184,9 @@ def main():
         if command == "source":
             export_source(engine, args[0])
             return
+        if command in ("test", "vet"):
+            # Test-only access to internal validation and queue decisions.
+            shutil.copyfile(ROOT / "scripts/torrent-probe.go", engine / "suimyaku_probe.go")
         worker = shutil.copytree(source, work / "worker")
         with (worker / "go.mod").open("a") as f:
             f.write(f"\nreplace {MODULE} {VERSION} => ../torrent\n")
