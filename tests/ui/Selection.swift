@@ -156,6 +156,30 @@ import SwiftUI
         editor.selectAll(nil)
         if text.isEmpty { editor.deleteBackward(nil) } else { editor.insertText(text) }
       }
+      // Keep the original field editor through every table rebuild. Never
+      // restore focus between keystrokes, including the space in the query.
+      guard let field = searchField(view), window.makeFirstResponder(field),
+        let editor = field.currentEditor() else { exit(59) }
+      editor.selectAll(nil)
+      var prefix = ""
+      for character in "Sample 3" {
+        prefix.append(character)
+        editor.insertText(String(character))
+        pump(0.08)
+        guard window.firstResponder === editor, field.currentEditor() === editor,
+          editor.string == prefix else { exit(60) }
+      }
+      guard table.numberOfRows == 1 else { exit(61) }
+      editor.moveLeft(nil)
+      editor.moveRight(nil)
+      editor.deleteBackward(nil)
+      pump(0.1)
+      guard editor.string == "Sample ", window.firstResponder === editor, table.numberOfRows == 5
+      else { exit(62) }
+      search("")
+      pump(0.1)
+      print("OK: incremental query retains the field editor through spaces, caret moves and deletion")
+
       var lost = 0, wrong = 0, unsafe = 0
       let selected = Set([rows[1].id, rows[3].id])
       for round in 0..<120 {
