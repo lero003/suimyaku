@@ -33,3 +33,6 @@ func (s recoverySource) SuimyakuReadySources() trialSources {
 	_, sources := trialAvailable(s.Torrent)()
 	return sources
 }
+
+// Neither arm of this engine-only comparison tests recovery after a choke.
+func (s recoverySource) SuimyakuCanResume(int64) bool { return false }

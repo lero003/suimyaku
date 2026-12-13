@@ -21,6 +21,17 @@ struct WorkerPlan: Codable, Sendable {
 
 // Numeric, transient and scoped to the network inspector.
 struct WorkerPerformance: Decodable, Equatable, Sendable {
+  struct ReceiveWindow: Decodable, Equatable, Sendable {
+    let Slots, Dirty, Requested, Ready, Choked: Int
+
+    var used: Int? {
+      guard Slots > 0, Dirty >= 0, Requested >= 0, Ready >= 0, Choked >= 0,
+        Dirty <= Slots, Requested <= Slots - Dirty else { return nil }
+      return Dirty + Requested
+    }
+  }
+
+  var Window: ReceiveWindow?
   let Down, Up: Int64
   let Pending, Dialing, Sending, TCP, UTP: Int
   let Tracker, DHT, PEX, Incoming, Other: Int

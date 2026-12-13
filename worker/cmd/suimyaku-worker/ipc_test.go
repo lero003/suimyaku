@@ -230,10 +230,13 @@ func TestPerWorkerConnectionLoad(t *testing.T) {
 }
 
 type recoveryPieces struct {
+	canResume                               bool
 	probes                                  int
 	seen, cancelled, wanted, high, restored []int
 	state                                   func(int) torrent.PieceState
 }
+
+func (p *recoveryPieces) SuimyakuCanResume(int64) bool { return p.canResume }
 
 func (p *recoveryPieces) SuimyakuReadySources() torrent.SuimyakuSources {
 	p.probes++
@@ -490,3 +493,47 @@ type gapPieces struct {
 }
 
 func (p *gapPieces) skipVerified(i, end int) int { return p.source.skipVerified(i, end) }
+
+func TestPostProgressWindowGuards(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		idle      bool
+		limit     int
+		available int
+		ready     bool
+		want      int
+	}{
+		{"idle-gap", true, 0, 64, true, 64},
+		{"busy", false, 0, 64, true, 0},
+		{"capped", true, 32 << 10, 64, true, 0},
+		{"small-gap", true, 0, 65, true, 0},
+		{"choked", true, 0, 64, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := requestRecovery{earlyMax: 64}
+			p := &recoveryPieces{canResume: tc.idle}
+			reads := 0
+			at := func(ms int) int {
+				return r.poll(time.UnixMilli(int64(ms)), 1, tc.limit, 0, []pieceSpan{{0, 128}}, p,
+					func() (*roaring.Bitmap, torrent.SuimyakuSources) {
+						reads++
+						h := roaring.New()
+						h.AddRange(uint64(128-tc.available), 128)
+						if tc.ready {
+							return h, fixedSource()
+						}
+						return h, nil
+					})
+			}
+			if at(0)+at(749) != 0 || reads != 0 || at(750) != tc.want || at(5999) != 0 {
+				t.Fatal("unexpected early recovery", r.attempts, reads)
+			}
+			if (!tc.idle || tc.limit > 0) && reads != 0 {
+				t.Fatal("merged bitmaps without an idle window")
+			}
+			if tc.want == 0 && (r.attempts != 0 || at(6000) != tc.available) {
+				t.Fatal("normal recovery was postponed")
+			}
+		})
+	}
+}

@@ -639,7 +639,7 @@ private struct InspectorCard<Content: View>: View {
   }
 }
 
-private struct NetworkPerformanceCard: View {
+struct NetworkPerformanceCard: View {
   let data: WorkerPerformance
   let seeding: Bool
 
@@ -657,6 +657,20 @@ private struct NetworkPerformanceCard: View {
         Text("トラッカー \(data.Tracker)　DHT \(data.DHT)　PEX \(data.PEX)")
         Text("着信 \(data.Incoming)　その他 \(data.Other)")
         Text("検証中 \(data.Hashing)　検証待ち \(data.HashQueue)")
+        if !seeding, let window = data.Window, let used = window.used {
+          Divider()
+          Text("未検証枠　\(used) / \(window.Slots) ブロック")
+          ProgressView(value: Double(used), total: Double(window.Slots))
+            .tint(SuimyakuTheme.stream)
+            .accessibilityLabel("未検証枠の使用率")
+            .help("検証前の受信済みブロックと、要求を出して応答を待つブロックの合計です。")
+          Text("検証前 \(window.Dirty)　要求中 \(window.Requested)")
+          Text("必要なデータを持つピア").foregroundStyle(.secondary)
+          Text("送信許可あり \(window.Ready)　許可待ち \(window.Choked)")
+          if window.Ready == 0 && window.Choked > 0 && window.Requested == 0 {
+            Text("接続先からの送信許可を待っています。").foregroundStyle(.secondary)
+          }
+        }
         Divider()
         Text("表示中の累計").foregroundStyle(.secondary)
         Text("発信失敗 \(data.Failures)　宛先拒否 \(data.Denied)")

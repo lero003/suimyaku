@@ -8,7 +8,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 # 10b7ffb predates idle notifications. 4d6063b predates the availability scan.
-IDLE_BUILDS = ("v0.9.4", "10b7ffb", "4d6063b", "v0.9.5", "current")
+IDLE_BUILDS = ("v0.9.4", "10b7ffb", "4d6063b", "v0.9.5", "v0.9.6", "current")
 LOAD_BUILDS = ("v0.9.1", "v0.9.2", "v0.9.3", *IDLE_BUILDS)
 BUILDS = ("v0.6.0", "v0.8.0", "v0.9.0", *LOAD_BUILDS, "seed")
 
@@ -27,6 +27,7 @@ def single_peer_engine(work, engine):
             'guard ["--all", "--wide"].contains(mode), Bundle.main.bundleIdentifier')
     go = work / "worker/cmd/suimyaku-worker"
     perf = go / "performance.go"
+    replace(perf, "t.SuimyakuWindow()", "0, 0, 0, 0, 0")
     for line in ("cfg.SuimyakuPipeline = true", "cfg.SuimyakuIdle = r.signal", "t.SuimyakuRefreshIdle()"):
         replace(perf, line, "")
     for _ in range(3):

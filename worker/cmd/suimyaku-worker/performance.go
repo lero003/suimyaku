@@ -24,6 +24,7 @@ type ioCounters struct {
 }
 
 type performance struct {
+	Window                                  *receiveWindow `json:"Window,omitempty"`
 	Down, Up                                int
 	Pending, Dialing, Sending, TCP, UTP     int
 	Tracker, DHT, PEX, Incoming, Other      int
@@ -31,6 +32,20 @@ type performance struct {
 	Failures, Timeouts, Denied              int64
 	Hits, Misses, LockUS, QueueUS, BrokerUS int64
 	ReadBytes, WriteBytes, ReadUS, WriteUS  int64
+}
+
+type receiveWindow struct {
+	Slots, Dirty, Requested int64
+	Ready, Choked           int
+}
+
+func windowSnapshot(t *torrent.Torrent) *receiveWindow {
+	var w receiveWindow
+	w.Slots, w.Dirty, w.Requested, w.Ready, w.Choked = t.SuimyakuWindow()
+	if w.Slots == 0 {
+		return nil
+	}
+	return &w
 }
 
 func (c *ioCounters) report(out *performance) {
@@ -249,6 +264,7 @@ type requestRecovery struct {
 }
 
 type pieceRequests interface {
+	SuimyakuCanResume(int64) bool
 	SuimyakuReadySources() torrent.SuimyakuSources
 	PieceState(int) torrent.PieceState
 	CancelPieces(int, int)
@@ -322,7 +338,7 @@ func (r *requestRecovery) poll(now time.Time, bytes int64, limit, first int, spa
 		r.lastBytes, r.attempts, r.next = bytes, 0, now.Add(stall)
 		r.probe = time.Time{}
 		r.exhausted, r.sources = nil, nil
-		r.early = bytes == 0 && r.earlyMax > 0
+		r.early = r.earlyMax > 0 && (bytes == 0 || (limit == 0 && len(r.boosted) == 0))
 		if r.early {
 			r.next = now.Add(page)
 		} else if r.batchComplete(t) {
@@ -349,6 +365,17 @@ func (r *requestRecovery) poll(now time.Time, bytes int64, limit, first int, spa
 		}
 	}
 	r.probe = time.Time{}
+	// After progress, inspect a blocked window at most once before the
+	// normal stall deadline. Never postpone recovery on a late poll.
+	if r.early && bytes > 0 {
+		deadline := r.next.Add(stall - page)
+		if !now.Before(deadline) {
+			r.early = false
+		} else if limit != 0 || !t.SuimyakuCanResume(bytes) {
+			r.early, r.next = false, deadline
+			return 0
+		}
+	}
 	r.restore(t)
 	if len(spans) == 0 {
 		return 0
@@ -374,7 +401,7 @@ func (r *requestRecovery) poll(now time.Time, bytes int64, limit, first int, spa
 	}
 	if r.early {
 		r.early = false
-		if have == nil || have.IsEmpty() || int(have.GetCardinality()) > r.earlyMax {
+		if have == nil || have.IsEmpty() || int(have.GetCardinality()) > r.earlyMax || (bytes > 0 && len(sources) == 0) {
 			r.next = r.next.Add(stall - page)
 			return 0
 		}

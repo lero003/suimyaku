@@ -40,7 +40,7 @@ func (c *PeerConn) suimyakuRefill() bool {
 // A normal reply removes its request before acceptChunk adds the dirty bit
 // in the same turn. A steal transfers the existing slot. Dirty bits cover
 // writes in progress and remain set through piece verification.
-func (t *Torrent) suimyakuFreeBlocks() int64 {
+func (t *Torrent) suimyakuSlots() int64 {
 	limit := t.cl.config.MaxUnverifiedBytes
 	if limit == 0 {
 		return 1 << 62
@@ -48,8 +48,51 @@ func (t *Torrent) suimyakuFreeBlocks() int64 {
 	// Charge a complete block even for a short last block. As in the
 	// original policy, always allow at least one full piece to be verified.
 	block := min(int64(t.chunkSize), t.info.PieceLength)
-	slots := max(limit/block, int64(t.chunksPerRegularPiece()))
-	return slots - int64(t.dirtyChunks.GetCardinality()) - int64(len(t.requestState))
+	return max(limit/block, int64(t.chunksPerRegularPiece()))
+}
+
+func (t *Torrent) suimyakuFreeBlocks() int64 {
+	return t.suimyakuSlots() - int64(t.dirtyChunks.GetCardinality()) - int64(len(t.requestState))
+}
+
+// One coherent snapshot for the visible inspector. Count connections
+// advertising wanted pieces without copying their bitfields or identities.
+func (t *Torrent) SuimyakuWindow() (slots, dirty, requested int64, ready, choked int) {
+	t.rLockDomain()
+	defer t.rUnlockDomain()
+	if t.closed.IsSet() || !t.haveInfo() || t.cl.config.MaxUnverifiedBytes == 0 {
+		return
+	}
+	slots, dirty, requested = t.suimyakuSlots(), int64(t.dirtyChunks.GetCardinality()), int64(len(t.requestState))
+	for c := range t.conns {
+		if c.wireState == nil || !c.peerHasWantedPieces() {
+			continue
+		}
+		if c.wireState.PeerChoking() {
+			choked++
+		} else {
+			ready++
+		}
+	}
+	return
+}
+
+// Called once on the first quiet poll after progress, never per block.
+// Reject a stale worker sample or an active pipeline before merging bitmaps.
+func (t *Torrent) SuimyakuCanResume(sample int64) bool {
+	t.rLockDomain()
+	defer t.rUnlockDomain()
+	if t.cl.config.SuimyakuIdle == nil || t.closed.IsSet() || t.dataDownloadDisallowed.Bool() ||
+		limiting(t.cl.config.DownloadRateLimiter) != nil || len(t.requestState) != 0 ||
+		t.connStats.BytesReadUsefulData.Int64() != sample || t.suimyakuFreeBlocks() < int64(t.chunksPerRegularPiece()) {
+		return false
+	}
+	for c := range t.conns {
+		if c.suimyakuIdle() {
+			return true
+		}
+	}
+	return false
 }
 
 // Near the limit, don't split the last piece's worth of free space across

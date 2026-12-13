@@ -697,6 +697,9 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 			return send()
 		} else {
 			status.Result = "receiving"
+			if status.Performance != nil {
+				status.Performance.Window = windowSnapshot(t)
+			}
 			first := -1
 			if incomplete != nil && stats.ActivePeers > 0 && stats.PiecesHashing == 0 && stats.PiecesQueuedForHash == 0 {
 				first = incomplete.BeginPieceIndex()

@@ -348,6 +348,10 @@ import os
       && queue.limits(for: competitor) == WorkerLimits(down: 6144, up: 1024), "two live workers did not share")
     queue.setPresentation(visible: true, peerDetail: id)
     try require(queue.wantsPeers(id) && !queue.wantsPeers(competitor), "peer details not scoped to selection")
+    try await wait(queue, id: id) { _ in queue.metrics[id]?.performance?.Window != nil }
+    let window = queue.metrics[id]?.performance?.Window
+    try require(window?.used != nil && window?.Ready == 0 && window?.Choked == 0 && window?.Requested == 0
+      && queue.metrics[competitor]?.performance == nil, "invalid or cross-job receive window")
     queue.setPresentation(visible: false, peerDetail: id)
     try require(!queue.wantsPeers(id), "hidden peer request")
     let notified = OSAllocatedUnfairLock(initialState: false)
@@ -358,6 +362,8 @@ import os
     }
     let started = SuspendingClock.now
     try await wait(queue, id: id) { _ in (queue.speeds[id]?.samples.last?.id ?? 0) >= firstSample + 2 }
+    try require(queue.metrics[id]?.performance == nil, "hidden receive window remained active")
+    print("OK: live receive window scoped to the visible job and cleared while hidden")
     if started.duration(to: .now) < .seconds(4) {
       try require(!notified.withLock { $0 }, "hidden progress notified before batch")
     }

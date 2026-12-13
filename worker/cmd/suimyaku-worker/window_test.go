@@ -734,3 +734,33 @@ func TestIdlePrefixFirst(t *testing.T) {
 	}
 	windowWait(t, func() bool { s := tr.Stats(); return s.BytesReadUsefulData.Int64() == 16<<10 })
 }
+
+func TestReceiveWindowSnapshot(t *testing.T) {
+	cfg := fixtureConfig(t.TempDir(), false)
+	var idle idleRefresh
+	idle.enable(cfg)
+	tr, _, _ := configuredReceiver(t, cfg, 129, "standard", 0)
+	tr.DownloadPieces(0, 128)
+	windowPeer(t, tr, 128, 129, true) // unselected
+	windowPeer(t, tr, 64, 128, false)
+	windowWait(t, func() bool {
+		return tr.Stats().ActivePeers == 2 && windowSnapshot(tr).Choked == 1
+	})
+	if w := windowSnapshot(tr); *w != (receiveWindow{Slots: 4096, Choked: 1}) || tr.SuimyakuCanResume(0) {
+		t.Fatal("included an unselected or choked sender", w)
+	}
+	conn, reader := windowPeer(t, tr, 0, 64, true)
+	m := firstWindowRequest(t, conn, reader)
+	if w := windowSnapshot(tr); w.Ready != 1 || w.Choked != 1 || w.Requested < 1 || w.Dirty != 0 || tr.SuimyakuCanResume(0) {
+		t.Fatal("missing outstanding request", w)
+	}
+	if _, err := conn.Write((pp.Message{Type: pp.Piece, Index: m.Index, Begin: m.Begin, Piece: make([]byte, m.Length)}).MustMarshalBinary()); err != nil {
+		t.Fatal(err)
+	}
+	windowWait(t, func() bool { return windowSnapshot(tr).Dirty == 1 })
+	conn.Close()
+	windowWait(t, func() bool { return tr.Stats().ActivePeers == 2 })
+	if w := windowSnapshot(tr); w.Ready != 0 || w.Requested != 0 || w.Dirty != 1 || w.Choked != 1 {
+		t.Fatal("stale requests or lost partial data", w)
+	}
+}
