@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"crypto/sha1"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -187,14 +188,20 @@ func TestUnavailableWindow(t *testing.T) {
 }
 
 func TestPartialWindow(t *testing.T) {
-	checkPartialWindow(t, false)
+	checkPartialWindow(t, false, 4032)
 }
 
 func TestSinglePeerWindowWake(t *testing.T) {
-	checkPartialWindow(t, true)
+	// After verification, leave exactly one piece, one extra block,
+	// or one block less than two pieces available for new requests.
+	for _, blocks := range []int{4032, 4031, 4030, 4000, 3969} {
+		t.Run(fmt.Sprintf("retained_%d", blocks), func(t *testing.T) {
+			checkPartialWindow(t, true, blocks)
+		})
+	}
 }
 
-func checkPartialWindow(t *testing.T, notify bool) {
+func checkPartialWindow(t *testing.T, notify bool, blocks int) {
 	cfg := fixtureConfig(t.TempDir(), false)
 	var idle idleRefresh
 	if notify {
@@ -203,11 +210,13 @@ func checkPartialWindow(t *testing.T, notify bool) {
 	tr, held, peak := configuredReceiver(t, cfg, 128, "standard", 0)
 	tr.DownloadPieces(0, 64)
 	// Use separate peers so their adaptive pipeline can't fill with
-	// withheld requests before all 64 pieces are partially downloaded.
+	// withheld requests before all prefix pieces are partially downloaded.
 	zeros := make([]byte, 16<<10)
-	for i := range 64 {
+	partials := (blocks + 62) / 63
+	for i := range partials {
+		keep := min(63, blocks-i*63)
 		front, decoder := windowPeer(t, tr, i, i+1, true)
-		for range 64 {
+		for range keep {
 			var m pp.Message
 			for m.Type != pp.Request {
 				if err := decoder.Decode(&m); err != nil {
@@ -217,28 +226,30 @@ func checkPartialWindow(t *testing.T, notify bool) {
 			if int(m.Index) != i || m.Length != 16<<10 {
 				t.Fatal(m)
 			}
-			if m.Begin+m.Length != windowPiece {
-				if _, err := front.Write((pp.Message{Type: pp.Piece, Index: m.Index, Begin: m.Begin, Piece: zeros}).MustMarshalBinary()); err != nil {
-					t.Fatal(err)
-				}
+			if _, err := front.Write((pp.Message{Type: pp.Piece, Index: m.Index, Begin: m.Begin, Piece: zeros}).MustMarshalBinary()); err != nil {
+				t.Fatal(err)
 			}
 		}
+		windowWait(t, func() bool {
+			stats := tr.Stats()
+			return stats.BytesReadUsefulData.Int64() == int64((i*63+keep)*len(zeros))
+		})
 		front.Close()
-		windowWait(t, func() bool { return tr.Stats().ActivePeers == 0 && held.Load() == int64((i+1)*63*len(zeros)) })
+		windowWait(t, func() bool { return tr.Stats().ActivePeers == 0 && held.Load() == int64((i*63+keep)*len(zeros)) })
 	}
-	for i := range 64 {
+	for i := range partials {
 		if !tr.PieceState(i).Partial {
 			t.Fatal("not partial", i)
 		}
 	}
-	t.Logf("64 partial pieces, retained %d bytes", held.Load())
+	t.Logf("%d partial pieces, retained %d bytes", partials, held.Load())
 	tr.DownloadPieces(64, 128)
 	back, decoder := windowPeer(t, tr, 64, 128, true)
 	windowWait(t, func() bool {
 		peers := tr.PeerConns()
 		return len(peers) == 1 && peers[0].Stats().RemotePieceCount == 64
 	})
-	received := int64(63 << 20)
+	received := int64(blocks * len(zeros))
 	var recovery requestRecovery
 	at := func(sec int) {
 		recovery.poll(time.Unix(int64(sec), 0), received, 0, 0, []pieceSpan{{0, 128}}, recoverySource{Torrent: tr}, tr.SuimyakuAvailable)
@@ -284,7 +295,7 @@ func checkPartialWindow(t *testing.T, notify bool) {
 			t.Fatal("issued more than 1 MiB beyond retained data")
 		}
 	}
-	if peak.Load() > 64<<20 || held.Load() != 64<<20 {
+	if peak.Load() > 64<<20 || held.Load() != received+windowPiece {
 		t.Fatalf("peak %d held %d", peak.Load(), held.Load())
 	}
 	t.Logf("peak useful + outstanding %d bytes", peak.Load())
@@ -315,7 +326,7 @@ func checkPartialWindow(t *testing.T, notify bool) {
 		idle.run(tr)
 		back.SetReadDeadline(released.Add(300 * time.Millisecond))
 	} else {
-		received = 64 << 20
+		received += windowPiece
 		at(61)
 		at(67)
 		back.SetReadDeadline(time.Now().Add(3 * time.Second))

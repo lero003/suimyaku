@@ -152,9 +152,9 @@ func (t *Torrent) suimyakuNotifyIdle() {
 		t.dataDownloadDisallowed.Bool() || limiting(t.cl.config.DownloadRateLimiter) != nil {
 		return
 	}
-	// A lone sender normally refills its own queue. It can get stuck
-	// when the last piece-sized slot was occupied until verification.
-	if len(t.conns) == 1 && t.suimyakuFreeBlocks() > int64(t.chunksPerRegularPiece()) {
+	// Verification frees at most one regular piece. With less than two
+	// pieces free now, the previous gap may have been too small to refill.
+	if len(t.conns) == 1 && t.suimyakuFreeBlocks() >= 2*int64(t.chunksPerRegularPiece()) {
 		return
 	}
 	for c := range t.conns {

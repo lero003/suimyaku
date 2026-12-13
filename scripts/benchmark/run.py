@@ -150,21 +150,27 @@ def check_split(peers):
     return covered, sum(p.sent for p in peers) - covered
 
 
-def poll_timings(output, keys):
+def poll_timings(output, keys, *, required=False):
     """Join the private trial pipe to process samples, rejecting ambiguous PID reuse."""
     results = {}
     for line in output.splitlines():
-        if line.startswith("POLL "):
-            _, pid, count, median, peak = line.split()
+        if line.startswith(("POLL ", "POLL2 ")):
+            kind, pid, count, *values = line.split()
+            if required and kind != "POLL2" or len(values) != (5 if kind == "POLL2" else 2):
+                raise SystemExit("Unexpected worker timing format")
             if int(pid) in results:
                 raise SystemExit("Repeated worker timing")
-            results[int(pid)] = (int(count), float(median), float(peak))
+            results[int(pid)] = (int(count), *map(float, values))
+    if required and not results:
+        raise SystemExit("Missing worker timings")
     if results and (len(results) != len(keys) or set(results) != {pid for pid, _ in keys}):
         raise SystemExit("Incomplete worker timings")
     return results
 
 
 def sample(app, fixtures, peers, hidden, options):
+    with (app / "Contents/Info.plist").open("rb") as f:
+        require_timings = plistlib.load(f).get("SuimyakuPollTiming", False)
     steady = "--steady" in options
     fast = steady or "--uncapped" in options or "--sharing" in options
     jobs = len(fixtures)
@@ -278,17 +284,29 @@ def sample(app, fixtures, peers, hidden, options):
         keys = sorted(set(row[1] for row in snapshots))
         if len(keys) != jobs:
             raise SystemExit("Missing worker samples")
-        timings = poll_timings(output, keys)
+        timings = poll_timings(output, keys, required=require_timings)
         for i, key in enumerate(keys):
             rows = [row for row in snapshots if row[1] == key]
             print("worker", i, "sampled peak MiB", round(max(r[2] for r in rows), 2),
                   "sampled CPU s", round(rows[-1][3] - rows[0][3], 3) if len(rows) > 1 else "unmeasured",
                   "interrupt wakeups", rows[-1][4] - rows[0][4] if len(rows) > 1 else "unmeasured")
             if timings:
-                count, median, peak = timings[key[0]]
-                print("worker", i, "status polls", count, "median ms", round(median, 3),
-                      "max ms", round(peak, 3), "sampled max FDs", worker_fds.get(key, "unmeasured"))
+                count, median, peak, *extra = timings[key[0]]
+                print("worker", i, "receiving polls" if extra else "status polls", count,
+                      "median ms", round(median, 3) if count else "unmeasured",
+                      "max ms", round(peak, 3) if count else "unmeasured",
+                      "sampled max FDs", worker_fds.get(key, "unmeasured"))
+                if extra:
+                    p95, p99, ready = extra
+                    print("worker", i, "ready ms", round(ready, 3))
+                    if count >= 100:
+                        print("worker", i, "receiving p95 ms", round(p95, 3), "p99 ms", round(p99, 3))
         return
+    if require_timings:
+        keys = {key for _, group, _, _ in snapshots for key in group["worker"]}
+        if len(keys) != jobs:
+            raise SystemExit("Missing worker samples")
+        poll_timings(output, keys, required=True)
     print("phase s MiB main_cpu_pct worker_cpu_pct peak_MiB max_FDs pkg_idle_wakeups/s interrupt_wakeups/s cpu_s/100MiB"
           " main_median_MiB main_peak_MiB worker_median_MiB worker_peak_MiB total_median_MiB")
     middle = "hidden" if hidden else "minimized"

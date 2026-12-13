@@ -1680,18 +1680,21 @@ final class TransferQueue {
   private func resolveMagnet(_ job: TransferJob, bytes: Data) async throws {
     let temp = root.appendingPathComponent("verify-" + UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: temp) }
-    let (metadata, selection) = try await BlockingIO.run { check in
+    let (metadata, selection, reviewNames) = try await BlockingIO.run { check in
       let m = try TorrentMetadata(bytes, check: check)
       guard m.hash == job.hash else { throw TransferError("MagnetのInfoHashと一致しません。") }
       try check()
       try DurableFile.replace(bytes, at: temp, exclusive: true)
-      return (m, Set(m.files.lazy.filter { !$0.padding }.map(\.id)))
+      let review = job.autoReceiveAll == true && m.selectableFiles.contains(where: FileTree.needsNameReview)
+      return (m, Set(m.selectableFiles.map(\.id)), review)
     }
     try Task.checkCancellation()
     guard let current = index(job.id), jobs[current].magnet == job.magnet else { return }
     try DurableFile.publish(temp, at: inputURL(job.id), exclusive: false)
     var reason: String?
-    if job.autoReceiveAll == true, let bookmark = job.bookmark, let identity = job.destinationIdentity {
+    if reviewNames {
+      reason = "自動受信を保留しました。注意マークのある項目と配布元を確認してから、受信するファイルを選んでください。"
+    } else if job.autoReceiveAll == true, let bookmark = job.bookmark, let identity = job.destinationIdentity {
       do {
         let (folder, _) = try await BlockingIO.run { _ in
           try DestinationVolume.resolve(bookmark, expected: identity)

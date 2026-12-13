@@ -147,12 +147,14 @@ struct FileSelectionSheet: View {
           )
           .uiFont(.caption)
           .foregroundStyle(.secondary)
-          if !model.tree.launchablePathIDs.isEmpty || FileTree.isLaunchableName(outputName) {
+          if !model.tree.launchablePathIDs.isEmpty {
             HStack(spacing: 4) {
-              FileNameWarning()
-              Text("アプリなどの拡張子があります。開く前に配布元を確認してください。")
+              FileNameWarning().accessibilityHidden(true)
+              Text("元のパスにアプリなどの拡張子があるファイル \(model.tree.launchablePathIDs.count)件（選択中 \(model.selection.selectedWarnings)件）")
+                .fixedSize(horizontal: false, vertical: true)
             }
             .uiFont(.caption)
+            .help("名前だけを確認しています。開く前に配布元を確認してください。")
           }
         }
         Spacer()
@@ -262,6 +264,10 @@ struct FileSelectionSheet: View {
             .accessibilityLabel("保存名")
             .focused($editingOutputName)
             .onAppear { if job.canRenameAfterConflict { editingOutputName = true } }
+          if FileTree.isLaunchableName(outputName) {
+            FileNameWarning().accessibilityHidden(true)
+            Text("保存名の拡張子に注意").uiFont(.caption).fixedSize()
+          }
         }
         if !TorrentMetadata.isValidComponent(outputName) {
           Text("保存名にはフォルダのパスを含めず、255バイト以内の名前を入力してください。")
@@ -571,7 +577,7 @@ struct MagnetSheet: View {
             .uiFont(.caption).foregroundStyle(.secondary)
           Toggle("メタデータ取得後に全ファイルを自動受信", isOn: $autoReceiveAll)
           Text(autoReceiveAll
-            ? "容量はメタデータ取得後に分かります。空き容量と保存先を確認できれば、自動で受信を始めます。"
+            ? "保存先と空き容量を確認して受信を始めます。アプリなどの拡張子がある場合は、開始前にファイル選択に進みます。"
             : "メタデータ取得後にファイルを選んで受信を開始します。")
             .uiFont(.caption).foregroundStyle(.secondary)
         }

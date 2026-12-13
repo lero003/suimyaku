@@ -23,6 +23,16 @@ class SplitTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             run.poll_timings(report + "\n" + report, keys)
 
+    def test_required_timings_separate_ready(self):
+        keys = [(7, 10), (8, 20)]
+        first = "POLL2 7 101 0.1 0.7 0.4 0.6 150"
+        last = "POLL2 8 0 0 0 0 0 90"
+        for missing in ("", first, "POLL 7 1 1 1\nPOLL 8 2 2 2", first + "\nPOLL2 8 2 1 1 1 1"):
+            with self.assertRaises(SystemExit):
+                run.poll_timings(missing, keys, required=True)
+        self.assertEqual(run.poll_timings(first + "\n" + last, keys, required=True),
+                         {7: (101, 0.1, 0.7, 0.4, 0.6, 150), 8: (0, 0, 0, 0, 0, 90)})
+
     def setUp(self):
         self.source = SimpleNamespace(
             server_address=run.LOCAL, infohash=bytes(20), rate=0, sent=0,

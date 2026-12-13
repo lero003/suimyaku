@@ -150,7 +150,23 @@ extension TransferChecks {
         }
       }
     }
-    print("OK: Magnet auto receive, manual selection, same-name refusal, InfoHash mismatch")
+    for (rootName, leaf) in [("Manual.PDF.APP", "Info.plist"), ("Videos", "trailer.mp4.command")] {
+      let raw = encoded(rootName, [("notes.txt", Data([1])), (leaf, Data([2]))])
+      let meta = try TorrentMetadata(raw)
+      queue.magnetFixture = raw
+      let before = prompts
+      let id = try await queue.importMagnet("magnet:?xt=urn:btih:" + meta.hash,
+        folder: folder, autoReceiveAll: true)
+      try await wait(queue, id: id) { _ in !queue.isRunning(id) }
+      queue.start(id)
+      let job = queue.job(id)
+      try require(job?.phase == .configure && job?.autoReceiveAll == nil && job?.magnet == nil
+        && job?.message?.contains("自動受信を保留") == true && prompts == before + 1
+        && job?.stagingSize == nil && job?.selected == [0, 1] && job?.bookmark != nil
+        && !fm.fileExists(atPath: folder.appendingPathComponent(rootName).path),
+        "automatic Magnet skipped name review or lost its selection")
+    }
+    print("OK: Magnet auto receive, name review, manual selection, same-name refusal, InfoHash mismatch")
   }
 }
 #endif

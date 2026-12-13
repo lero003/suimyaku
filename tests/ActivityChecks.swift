@@ -121,6 +121,18 @@ extension TransferChecks {
     let single = TorrentFile(id: 0, components: ["report.pdf.app"], offset: 0, length: 1, padding: false)
     let singleRows = try FileTree([single]).rows(expanded: [])
     try require(singleRows.first?.hasLaunchableName == true, "single-file extension hint missing")
+    try require(["session.Terminal", "open.tool", "run.workflow"].allSatisfy(FileTree.isLaunchableName)
+      && !FileTree.isLaunchableName(".app") && !FileTree.needsNameReview(file(8, "pad.pkg", pad: true)),
+      "extension or padding classification changed")
+    var warned = FileTree.Selection(tree: names, selected: [0, 2, 5, 6])
+    try require(warned.selectedWarnings == 2, "initial warning count")
+    warned.set(names.files[...], true)
+    warned.set(names.files[...], true)
+    try require(warned.selectedWarnings == 4, "bulk selection double counted warnings")
+    warned.set(names.files[...], false)
+    try require(warned.selectedWarnings == 0, "bulk clear left warnings")
+    let matched = FileTree.Selection(tree: names, matching: names.files.filter { $0.id < 3 })
+    try require(matched.selectedWarnings == 2, "search replacement lost warnings")
     let start = ContinuousClock.now
     let large = try FileTree((0..<50_000).map { file($0, "Folder/\($0)" + ($0 == 49_999 ? ".pkg" : ".txt")) })
     let rows = try large.rows(expanded: ["T/Folder"])

@@ -18,12 +18,15 @@ struct FileTree: Sendable {
   // alternating selections across the whole Torrent.
   struct Selection: Sendable {
     private let positions: [Int: Int]
+    private let launchablePathIDs: Set<Int>
+    private(set) var selectedWarnings = 0
     private var counts: [Int]
     private(set) var ids: Set<Int> = []
     private(set) var bytes: Int64 = 0
 
     init(tree: FileTree, selected: Set<Int>) {
       positions = tree.positions
+      launchablePathIDs = tree.launchablePathIDs
       counts = Array(repeating: 0, count: tree.files.count + 1)
       for file in tree.files where selected.contains(file.id) { set(file, true) }
     }
@@ -32,11 +35,13 @@ struct FileTree: Sendable {
     // immutable index and build all Fenwick counts in one bottom-up pass.
     init(tree: FileTree, matching files: [TorrentFile]) {
       positions = tree.positions
+      launchablePathIDs = tree.launchablePathIDs
       counts = Array(repeating: 0, count: tree.files.count + 1)
       ids.reserveCapacity(files.count)
       for file in files {
         guard let i = positions[file.id], ids.insert(file.id).inserted else { continue }
         counts[i] = 1
+        if launchablePathIDs.contains(file.id) { selectedWarnings += 1 }
         bytes += file.length
       }
       for i in 1..<counts.count {
@@ -53,6 +58,7 @@ struct FileTree: Sendable {
         guard ids.remove(file.id) != nil else { return }
       }
       bytes += on ? file.length : -file.length
+      if launchablePathIDs.contains(file.id) { selectedWarnings += on ? 1 : -1 }
       while i < counts.count {
         counts[i] += on ? 1 : -1
         i += i & -i
@@ -84,9 +90,13 @@ struct FileTree: Sendable {
   static func isLaunchableName(_ name: String) -> Bool {
     guard let dot = name.lastIndex(of: "."), dot != name.startIndex else { return false }
     switch name[name.index(after: dot)...].lowercased() {
-    case "app", "pkg", "mpkg", "command", "scpt", "scptd": return true
+    case "app", "pkg", "mpkg", "command", "scpt", "scptd", "terminal", "workflow", "tool": return true
     default: return false
     }
+  }
+
+  static func needsNameReview(_ file: TorrentFile) -> Bool {
+    !file.padding && file.components.contains(where: isLaunchableName)
   }
 
   init(_ files: [TorrentFile], check: () throws -> Void = {}) throws {
@@ -102,7 +112,7 @@ struct FileTree: Sendable {
     for (i, file) in self.files.enumerated() {
       if i.isMultiple(of: 128) { try check() }
       index[file.id] = i + 1
-      if file.components.contains(where: Self.isLaunchableName) { flagged.insert(file.id) }
+      if Self.needsNameReview(file) { flagged.insert(file.id) }
     }
     positions = index
     launchablePathIDs = flagged

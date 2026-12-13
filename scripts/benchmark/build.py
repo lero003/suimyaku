@@ -122,24 +122,35 @@ def build(which, limits=False, io=False, engine=None):
         replace(src / "TransferQueue.swift", 'markTrial("ready")',
                 'markTrial("ready")\n      if let p = status.Performance { print("IO", p.Hits, p.Misses, p.BrokerUS, p.LockUS, p.StateUS, ' + queue_us + ') }')
         if which in IDLE_BUILDS:
+            # The runner must still detect a lost report if *all* workers
+            # fail to print. Keep this marker out of distribution builds.
+            subprocess.run(["plutil", "-insert", "SuimyakuPollTiming", "-bool", "YES",
+                            work / "app/Info.plist"], check=True)
             # Keep the authenticated PID inside the local parent/child pipe.
             # Report once per worker so long trials cannot fill that pipe.
             session = src / "TransferSession.swift"
             replace(session, "socket, _ in\n      let channel", """socket, trialPID in
       var trialTimes: [Double] = []
+      var trialReady: Double?
       defer {
         trialTimes.sort()
-        if let peak = trialTimes.last {
+        if let trialReady {
           let n = trialTimes.count
-          print("POLL", trialPID, n, (trialTimes[(n - 1) / 2] + trialTimes[n / 2]) / 2, peak)
+          let median = n == 0 ? 0 : (trialTimes[(n - 1) / 2] + trialTimes[n / 2]) / 2
+          func percentile(_ p: Int) -> Double {
+            n == 0 ? 0 : trialTimes[(n * p - 1) / 100]
+          }
+          print("POLL2", trialPID, n, median, trialTimes.last ?? 0, percentile(95), percentile(99), trialReady)
         }
       }
       let channel""")
             replace(session, "let (status, body) = try await socket.exchange(",
                     "let trialStart = SuspendingClock.now\n        let (status, body) = try await socket.exchange(")
-            replace(session, "var reply = status", """if !initial {
+            replace(session, "var reply = status", """if !initial || status.result == "ready" {
           let elapsed = trialStart.duration(to: .now).components
-          trialTimes.append(Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15)
+          let ms = Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15
+          if status.result == "ready" { trialReady = ms }
+          else if status.result == "receiving" { trialTimes.append(ms) }
         }
         var reply = status""")
             # One worker per process. Only the status loop calls the refresh
