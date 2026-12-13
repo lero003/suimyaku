@@ -147,6 +147,9 @@ enum UIFormat {
     if job.phase == .metadata, let count = metrics.pendingLayers {
       return "v2のピース層を取得中（残り\(count)件）。同じ配布の完全なTorrentファイルでも補えます。"
     }
+    if job.phase == .metadata, metrics.peers > 0 {
+      return "ピアからのメタデータを待っています。届かない場合は、同じ配布のTorrentファイルを開いてください。"
+    }
     if job.phase == .downloading && metrics.waitingSeconds == nil { return nil }
     if metrics.peers > 0 { return "ピアに接続済みです。データの到着を待っています。" }
     switch metrics.trackerState {

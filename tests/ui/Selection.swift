@@ -21,6 +21,9 @@ import SwiftUI
     m.pendingLayers = 2
     guard UIFormat.waitingReason(job, m)?.contains("残り2件") == true else { exit(57) }
     m.pendingLayers = nil
+    m.peers = 1
+    guard UIFormat.waitingReason(job, m)?.contains("Torrentファイル") == true else { exit(58) }
+    m.peers = 0
     job.phase = .paused
     guard job.magnetRetryAt == nil else { exit(42) }
     guard TransferFilter.paused.matches(job), !TransferFilter.attention.matches(job) else { exit(31) }

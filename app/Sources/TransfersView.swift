@@ -737,7 +737,7 @@ struct TransfersView: View {
         VStack(alignment: .leading, spacing: 2) {
           if let date = row.magnetRetryAt {
             Text(UIFormat.magnetRetrySummary(date)).uiFont(.caption, weight: .medium)
-            Text("予定時刻以降、空き枠で順番に再検索します。一時停止すると自動検索も止まります。")
+            Text("空き枠で順番に再検索します。一時停止で検索を止められます。同じ配布のTorrentファイルでも続行できます。")
               .uiFont(.caption).foregroundStyle(.secondary)
           } else {
             Text(row.phase == .paused ? "メタデータ取得を一時停止中" :
