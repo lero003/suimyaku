@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -110,7 +111,16 @@ func checkHybridSwarm(t *testing.T, route string) {
 	binary.BigEndian.PutUint16(peer[4:], uint16(l.Addr().(*net.TCPAddr).Port))
 	var one, two atomic.Bool
 	firstConnected, secondAnnounced := make(chan struct{}), make(chan struct{})
+	// Completion and shutdown can re-announce the same route. Only signal
+	// its first response, and fail the test on any handler panic that the
+	// standard HTTP server would otherwise recover and merely log.
+	signalSecond := sync.OnceFunc(func() { close(secondAnnounced) })
 	tr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if err := recover(); err != nil {
+				t.Errorf("tracker panic: %v", err)
+			}
+		}()
 		ih := r.URL.Query().Get("info_hash")
 		switch ih {
 		case v1:
@@ -130,7 +140,7 @@ func checkHybridSwarm(t *testing.T, route string) {
 				t.Error("initial tracker response did not lead to a connection")
 				return
 			}
-			defer close(secondAnnounced)
+			defer signalSecond()
 		}
 		if alternate || route == "both" || (ih == v2) == v2Only {
 			peers = string(peer)
