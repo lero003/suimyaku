@@ -208,7 +208,8 @@ struct TransfersView: View {
       else if mainViewVisible && windowState == .key { refreshClipboardMagnet() }
     }
     .onChange(of: queue.jobs.map(\.hash)) { _, hashes in
-      if let candidate = clipboardMagnet, hashes.contains(candidate.hash) {
+      if let candidate = clipboardMagnet,
+        hashes.contains(candidate.hash) || queue.jobs.contains(where: { $0.hybridV2Hash == candidate.hash }) {
         clipboardMagnet = nil
       }
     }
@@ -272,7 +273,8 @@ struct TransfersView: View {
       do {
         let parsed = try await queue.metadata(id)
         guard !Task.isCancelled else { return }
-        if parsed.hash == selectedJob?.hash {
+        if parsed.hash == selectedJob?.hash,
+          selectedJob?.hybridV2Hash == nil || selectedJob?.hybridV2Hash == parsed.v2Hash {
           detailMetadata = parsed
           detailFiles = parsed.files.filter { !$0.padding }
         } else {
@@ -608,6 +610,9 @@ struct TransfersView: View {
         }
         .onMove(perform: canReorder ? { queue.move(fromOffsets: $0, toOffset: $1) } : nil)
       }
+      // AppKit can reenter the table delegate when filter changes move a
+      // selected row. Give each query its own table, never each progress tick.
+      .id(searchText)
       .listStyle(.inset(alternatesRowBackgrounds: true))
       .onKeyPress(.space) {
         guard !searchFocused, let job = selectedJob else { return .ignored }
@@ -1222,7 +1227,7 @@ struct TransfersView: View {
       return
     }
     guard parsed.hash != dismissedClipboardHash,
-      !queue.jobs.contains(where: { $0.hash == parsed.hash })
+      !queue.jobs.contains(where: { $0.matchesHash(parsed.hash) })
     else {
       clipboardMagnet = nil
       return

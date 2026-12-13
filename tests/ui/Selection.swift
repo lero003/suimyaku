@@ -17,6 +17,10 @@ import SwiftUI
     job.magnetRetryAt = Date().addingTimeInterval(600)
     guard badge() == "再検索待ち", job.canPause, !job.canResume,
       TransferFilter.active.matches(job) else { exit(41) }
+    job.phase = .metadata
+    m.pendingLayers = 2
+    guard UIFormat.waitingReason(job, m)?.contains("残り2件") == true else { exit(57) }
+    m.pendingLayers = nil
     job.phase = .paused
     guard job.magnetRetryAt == nil else { exit(42) }
     guard TransferFilter.paused.matches(job), !TransferFilter.attention.matches(job) else { exit(31) }
@@ -106,9 +110,12 @@ import SwiftUI
       for sub in v.subviews { if let t = tableIn(sub) { return t } }
       return nil
     }
-    guard let table = tableIn(view) else {
-      print("missing native table")
-      exit(1)
+    var table: NSTableView {
+      guard let current = tableIn(view) else {
+        print("missing native table")
+        exit(1)
+      }
+      return current
     }
     guard table.numberOfRows == 5, table.allowsMultipleSelection else { exit(1) }
     window.makeFirstResponder(table)

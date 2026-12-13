@@ -18,11 +18,23 @@ enum JobPhase: String, Codable {
 
 struct TransferJob: Identifiable, Codable, Sendable {
   var id = UUID()
-  let hash: String
+  // A btmh-only Magnet retains its 256-bit pin when it resolves to a
+  // hybrid and adopts the same canonical key as an imported .torrent.
+  var hash: String
+  var hybridV2Hash: String?
   var title: String
   var magnet: String?
   var magnetRetryAt: Date?
   var magnetRetryMinutes: Int?
+
+  func matchesHash(_ candidate: String) -> Bool {
+    hash == candidate || hybridV2Hash == candidate
+  }
+
+  mutating func adoptIdentity(_ metadata: TorrentMetadata) {
+    hash = metadata.hash
+    hybridV2Hash = metadata.isV2Only ? nil : metadata.v2Hash
+  }
 
   // Only a scheduled retry carries the previous delay into the next search.
   mutating func scheduleMagnetRetry(after previousMinutes: Int?, now: Date = Date()) {
@@ -178,6 +190,7 @@ extension QueueSettings {
 struct TransferMetrics: Equatable {
   var down: Int64 = 0, up: Int64 = 0
   var peers = 0
+  var pendingLayers: Int?
   var verification = 0.0
   var performance: WorkerPerformance?
   var peerAddresses: [String] = []
@@ -449,11 +462,16 @@ final class TransferQueue {
       return try TorrentMetadata(bytes, allowMissingLayers: true, check: check)
     }
     try Task.checkCancellation()
-    guard job(id)?.hash == metadata.hash, expected == metadata.hash else {
+    guard let current = job(id), current.hash == metadata.hash, expected == metadata.hash,
+      current.hybridV2Hash == nil || current.hybridV2Hash == metadata.v2Hash else {
       throw TransferError("保存されたメタデータが一致しません。")
     }
-    if let i = index(id), jobs[i].selectableCount == nil {
-      jobs[i].selectableCount = metadata.selectableFiles.count
+    if let i = index(id) {
+      if jobs[i].selectableCount == nil { jobs[i].selectableCount = metadata.selectableFiles.count }
+      // Learn aliases for legacy jobs lazily, without reading every torrent at launch.
+      if current.magnet == nil, current.hybridV2Hash == nil, !metadata.isV2Only, let alias = metadata.v2Hash {
+        jobs[i].hybridV2Hash = alias
+      }
     }
     return metadata
   }
@@ -553,12 +571,15 @@ final class TransferQueue {
       return (parsed, selection, raw)
     }
     try Task.checkCancellation()
-    if let i = jobs.firstIndex(where: { $0.hash == m.hash }) {
+    let canonical = jobs.firstIndex { $0.hash == m.hash }
+    let pendingV2 = jobs.firstIndex { $0.magnet != nil && $0.hash == m.v2Hash }
+    if let i = canonical ?? pendingV2 {
       let id = jobs[i].id
       if let pending = jobs[i].magnet {
         try MagnetInput(pending).validate(m)
         try DurableFile.publish(temp, at: inputURL(id), exclusive: false)
         let previous = jobs[i]
+        jobs[i].adoptIdentity(m)
         jobs[i].magnet = nil
         jobs[i].autoReceiveAll = nil
         jobs[i].phase = .configure
@@ -575,9 +596,10 @@ final class TransferQueue {
       }
       return id
     }
-    let job = TransferJob(
+    var job = TransferJob(
       hash: m.hash, title: m.name, selectableCount: selection.count, selected: selection,
       total: m.selectableBytes)
+    job.adoptIdentity(m)
     try DurableFile.publish(temp, at: inputURL(job.id), exclusive: true)
     do { try add(job) } catch {
       try? FileManager.default.removeItem(at: inputURL(job.id))
@@ -639,7 +661,7 @@ final class TransferQueue {
       if magnet.v2Hash != nil { try magnet.validate(await metadata(id)) }
       return id
     }
-    if let known = jobs.first(where: { $0.hash == magnet.hash && $0.magnet == nil }) {
+    if let known = jobs.first(where: { $0.matchesHash(magnet.hash) && $0.magnet == nil }) {
       return try await existingID(known.id)
     }
     var destination: (Data, FileIdentity, String?)?
@@ -657,7 +679,7 @@ final class TransferQueue {
       }
       try Task.checkCancellation()
     }
-    let existing = jobs.firstIndex { $0.hash == magnet.hash }
+    let existing = jobs.firstIndex { $0.matchesHash(magnet.hash) }
     if let existing {
       guard let old = jobs[existing].magnet else { return try await existingID(jobs[existing].id) }
       if let pinned = try MagnetInput(old).v2Hash, pinned != magnet.v2Hash {
@@ -711,7 +733,8 @@ final class TransferQueue {
   private func capacityPlan(id: UUID, metadata: TorrentMetadata, selected: Set<Int>, folder: URL)
     async throws -> CapacityPlan
   {
-    guard let item = job(id), item.hash == metadata.hash else { throw TransferError("ジョブが一致しません。") }
+    guard let item = job(id), item.hash == metadata.hash || (item.magnet != nil && item.hash == metadata.v2Hash)
+    else { throw TransferError("ジョブが一致しません。") }
     let others = jobs.filter {
       $0.id != id && !$0.published && $0.bookmark != nil && $0.magnet == nil && $0.phase != .configure
     }
@@ -823,6 +846,8 @@ final class TransferQueue {
       guard previous.magnet != nil, previous.magnet == resolving.magnet,
         previous.autoReceiveAll == true, previous.bookmark == resolving.bookmark,
         previous.phase == .metadata else { throw CancellationError() }
+      try ensureUniqueIdentity(metadata, id: id)
+      jobs[i].adoptIdentity(metadata)
       jobs[i].magnet = nil
       jobs[i].autoReceiveAll = nil
       jobs[i].title = metadata.name
@@ -1364,7 +1389,8 @@ final class TransferQueue {
         guard job.magnet == nil else { return (nil, nil, []) }
         let data = try readBoundedFile(input, limit: TorrentMetadata.maxBytes)
         let metadata = try TorrentMetadata(data, allowMissingLayers: true, check: check)
-        guard metadata.hash == job.hash else { throw TransferError("保存したメタデータが一致しません。") }
+        guard metadata.hash == job.hash, job.hybridV2Hash == nil || job.hybridV2Hash == metadata.v2Hash
+        else { throw TransferError("保存したメタデータが一致しません。") }
         var names: [String] = []
         names.reserveCapacity(job.selected.count)
         for f in metadata.files {
@@ -1759,13 +1785,22 @@ final class TransferQueue {
     }
   }
 
+  // A btih and a btmh can be queued independently before either resolves.
+  // Recheck after any suspension and never start two workers for the payload.
+  private func ensureUniqueIdentity(_ metadata: TorrentMetadata, id: UUID) throws {
+    if jobs.contains(where: { $0.id != id && $0.hash == metadata.hash }) {
+      throw TransferError("同じ配布のジョブがすでにあります。既存のジョブを確認してください。")
+    }
+  }
+
   private func resolveMagnet(_ job: TransferJob, bytes: Data) async throws {
     let temp = root.appendingPathComponent("verify-" + UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: temp) }
     let (metadata, selection, reviewNames) = try await BlockingIO.run { check in
       let m = try TorrentMetadata(bytes, allowMissingLayers: true, check: check)
-      guard let link = job.magnet, m.hash == job.hash else { throw TransferError("MagnetのInfoHashと一致しません。") }
-      try MagnetInput(link).validate(m)
+      guard let link = job.magnet, let magnet = try? MagnetInput(link), magnet.hash == job.hash
+      else { throw TransferError("MagnetのInfoHashと一致しません。") }
+      try magnet.validate(m)
       try check()
       try DurableFile.replace(bytes, at: temp, exclusive: true)
       let review = job.autoReceiveAll == true && m.selectableFiles.contains(where: FileTree.needsNameReview)
@@ -1773,6 +1808,7 @@ final class TransferQueue {
     }
     try Task.checkCancellation()
     guard let current = index(job.id), jobs[current].magnet == job.magnet else { return }
+    try ensureUniqueIdentity(metadata, id: job.id)
     try DurableFile.publish(temp, at: inputURL(job.id), exclusive: false)
     var reason: String?
     if reviewNames {
@@ -1792,6 +1828,8 @@ final class TransferQueue {
     }
     try Task.checkCancellation()
     guard let i = index(job.id), jobs[i].magnet == job.magnet, jobs[i].phase == .metadata else { return }
+    try ensureUniqueIdentity(metadata, id: job.id)
+    jobs[i].adoptIdentity(metadata)
     jobs[i].title = metadata.name
     jobs[i].magnet = nil
     jobs[i].autoReceiveAll = nil
@@ -1866,7 +1904,7 @@ final class TransferQueue {
     }
     let showPeers = wantsPeers(job.id) && status.peerSession == peerSession
     var next = TransferMetrics(
-      down: downRate, up: upRate, peers: status.Peers,
+      down: downRate, up: upRate, peers: status.Peers, pendingLayers: status.pendingLayers,
       performance: showPeers ? status.Performance : nil,
       peerAddresses: showPeers ? status.PeerAddresses ?? [] : [], trackerHost: status.TrackerHost, trackerState: status.TrackerState)
     if status.result == "receiving" {

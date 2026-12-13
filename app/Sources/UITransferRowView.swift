@@ -135,7 +135,16 @@ struct TransferRowView: View {
           .help(summary)
           .uiFont(.caption, monospacedDigit: true)
           .foregroundStyle(job.phase == .failed ? Color.red : Color.secondary)
-        if let m = metrics, let wait = UIFormat.waitSummary(job, m) {
+        if job.phase == .metadata, let m = metrics, let remaining = m.pendingLayers {
+          HStack(spacing: 8) {
+            Text("v2ピース層を取得中 · 残り\(remaining)件")
+            Spacer(minLength: 0)
+            Text("\(m.peers)ピア").fixedSize()
+          }
+          .help(summary)
+          .uiFont(.caption, monospacedDigit: true)
+          .foregroundStyle(.secondary)
+        } else if let m = metrics, let wait = UIFormat.waitSummary(job, m) {
           HStack(spacing: 8) {
             ViewThatFits(in: .horizontal) {
               detail

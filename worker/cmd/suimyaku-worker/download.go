@@ -52,6 +52,7 @@ type jobStatus struct {
 	PeerAddresses                   []string
 	TrackerHost                     string
 	TrackerState                    string `json:"TrackerState,omitempty"`
+	PendingLayers                   int    `json:"pendingLayers,omitempty"`
 	TorrentBytes                    int    `json:"torrentBytes,omitempty"`
 }
 
@@ -538,6 +539,7 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 	}
 	if metadataOnly {
 		status.Result = "metadata"
+		var pendingLayers func() int
 		for {
 			updatePeers(t.Stats())
 			select {
@@ -548,8 +550,17 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 			case <-t.GotInfo():
 				// BEP 9 supplies only info. Keep the existing metadata timeout
 				// and network policy until BEP 52 hash replies authenticate all layers.
-				if pure && !t.SuimyakuLayersReady() {
-					break
+				if pure {
+					if pendingLayers == nil {
+						if !t.Info().HasV2() {
+							return failed("invalid")
+						}
+						pendingLayers = t.SuimyakuPendingLayers()
+					}
+					status.PendingLayers = pendingLayers()
+					if status.PendingLayers > 0 {
+						break
+					}
 				}
 				var output bytes.Buffer
 				mi := t.Metainfo()

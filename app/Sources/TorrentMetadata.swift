@@ -381,7 +381,12 @@ struct TorrentMetadata: Sendable {
     self.hashes = pieces.map { data.subdata(in: $0) } ?? Data()
     self.rawInfo = data.subdata(in: info.range)
     self.v2Hash = info["meta version"]?.integer == 2 ? hex(SHA256.hash(data: rawInfo)) : nil
-    self.hash = pure ? self.v2Hash! : hex(Insecure.SHA1.hash(data: rawInfo))
+    if pure {
+      guard let v2Hash else { throw invalid }
+      self.hash = v2Hash
+    } else {
+      self.hash = hex(Insecure.SHA1.hash(data: rawInfo))
+    }
     self.multi = isMulti
     self.isPrivate = privateValue == 1
     self.trackers = tiers

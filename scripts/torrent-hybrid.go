@@ -43,21 +43,31 @@ func (t *Torrent) suimyakuHashHybrid(p Piece) (correct bool, peers map[bannableA
 	return
 }
 
-// Metadata sessions never open storage. The engine installs an entire file's
-// layer under one lock after checking its root. Check the first piece of each
-// file rather than serializing the metainfo at every poll.
-func (t *Torrent) SuimyakuLayersReady() bool {
-	t.rLockDomain()
-	defer t.rUnlockDomain()
-	if !t.haveInfo() || !t.info.HasV2() {
-		return false
-	}
-	for _, f := range *t.files {
-		if f.Length() > t.info.PieceLength && t.pieces[f.BeginPieceIndex()].hashV2 == nil {
-			return false
+// For repeated files the engine installs the authenticated layer on the
+// first matching file. Build the index once after GotInfo. The metadata
+// polling loop owns the closure and never serializes layers while waiting.
+func (t *Torrent) SuimyakuPendingLayers() func() int {
+	info := t.Info()
+	seen := make(map[[32]byte]bool)
+	var starts []int
+	for f := range info.UpvertedFilesIter() {
+		if f.Length > info.PieceLength && !seen[f.PiecesRoot.Value] {
+			seen[f.PiecesRoot.Value] = true
+			starts = append(starts, f.BeginPieceIndex(info.PieceLength))
 		}
 	}
-	return true
+	return func() int {
+		t.rLockDomain()
+		defer t.rUnlockDomain()
+		pending := starts[:0]
+		for _, i := range starts {
+			if t.pieces[i].hashV2 == nil {
+				pending = append(pending, i)
+			}
+		}
+		starts = pending
+		return len(starts)
+	}
 }
 
 // All three operations run under the client lock. The other route belongs

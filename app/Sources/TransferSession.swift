@@ -49,6 +49,7 @@ struct WorkerStatus: Decodable, Sendable {
   let PeerAddresses: [String]?
   let TrackerHost, TrackerState: String?
   let torrentBytes: Int?
+  var pendingLayers: Int?
   var Performance: WorkerPerformance?
   var SampleNS: Int64?
   var exchange: ClosedRange<SuspendingClock.Instant>?
@@ -57,11 +58,14 @@ struct WorkerStatus: Decodable, Sendable {
 
   enum CodingKeys: String, CodingKey {
     case version, jobID, result, Completed, Uploaded, Downloaded, Peers
-    case PeerAddresses, TrackerHost, TrackerState, torrentBytes, Performance, SampleNS
+    case PeerAddresses, TrackerHost, TrackerState, torrentBytes, pendingLayers, Performance, SampleNS
   }
 
   func expectedBytes(job: String, magnet: Bool) throws -> Int {
     guard version == 1, jobID == job else { throw ProbeError.reply }
+    if let pendingLayers {
+      guard magnet, result == "metadata", (1...50_000).contains(pendingLayers) else { throw ProbeError.reply }
+    }
     if result == "resolved" {
       guard magnet, let torrentBytes, (1...TorrentMetadata.maxBytes).contains(torrentBytes)
       else { throw ProbeError.reply }
@@ -244,7 +248,10 @@ struct MagnetInput {
   let v2Hash: String?
 
   func validate(_ metadata: TorrentMetadata) throws {
-    guard hash == metadata.hash, v2Hash == nil || v2Hash == metadata.v2Hash else {
+    // A btmh-only link can resolve to a hybrid. Never weaken a btih pin
+    // when both topics are present.
+    let matches = hash == v2Hash ? hash == metadata.v2Hash : hash == metadata.hash
+    guard matches, v2Hash == nil || v2Hash == metadata.v2Hash else {
       throw TransferError("MagnetのInfoHashと一致しません。")
     }
   }

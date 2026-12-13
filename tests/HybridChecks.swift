@@ -130,6 +130,18 @@ extension TransferChecks {
     var broken = raw
     broken[broken.count - 3] ^= 1
     try expectError("v2 bad layer") { _ = try TorrentMetadata(broken) }
+    let tiny = Data("d4:infod9:file treed3:oned0:d6:lengthi3e11:pieces root32:".utf8)
+      + Data(SHA256.hash(data: Data("abc".utf8)))
+      + Data("eee12:meta versioni2e4:name3:alt12:piece lengthi16384ee12:piece layersdee".utf8)
+    let single = try TorrentMetadata(tiny)
+    try require(single.name == "one" && !single.multi && single.files[0].path == "one", "v2 advisory name")
+    for (before, after) in [("3:one", "2:.."), ("i16384e", "i16385e"), ("i3e11:", "i9223372036854775807e11:"),
+      ("6:lengthi3e", "4:attr1:l6:lengthi3e"), ("4:name3:alt", "4:name3:alt6:pieces0:")] {
+      var invalid = tiny
+      guard let range = invalid.range(of: Data(before.utf8)) else { throw TransferError("v2 fixture") }
+      invalid.replaceSubrange(range, with: after.utf8)
+      try expectError("accepted v2 \(after)") { _ = try TorrentMetadata(invalid) }
+    }
     let fm = FileManager.default
     let id = UUID()
     let stage = try TransferSession.shared.appendingPathComponent(id.uuidString.lowercased())
@@ -140,8 +152,8 @@ extension TransferChecks {
     defer { try? fm.removeItem(at: stage) }
     let source = payload.appendingPathComponent(m.files[1].storageName)
     try data.write(to: source)
-    func rehash(_ selected: Set<Int>, _ expected: Int64) async throws {
-      let plan = WorkerPlan(hash: m.hash, magnet: "",
+    func rehash(_ selected: Set<Int>, _ expected: Int64, pin: String? = nil) async throws {
+      let plan = WorkerPlan(hash: pin ?? m.hash, magnet: "",
         selected: m.files.filter { selected.contains($0.id) }.map(\.storageName),
         downBPS: 0, upBPS: 0, listenPort: 0, discovery: false, publicMagnet: false, peerEncryption: .required)
       try await TransferSession.receive(id: id, input: raw, metadata: m, selection: selected,
@@ -151,6 +163,10 @@ extension TransferChecks {
           return false
       }
     }
+    do {
+      try await rehash([1], 65546, pin: other)
+      throw TransferError("worker accepted a truncated v2 identity")
+    } catch let e as TransferError where e.message.contains("ワーカーがメタデータを受理") {}
     try await rehash([1], 65546)
     try VerifiedExport.run(metadata: m, selected: [1], staging: stage, privateRoot: journal,
       destination: out, outputName: "Partial") { _ in }
@@ -191,6 +207,13 @@ extension TransferChecks {
       try require(try await queue.importTorrent(input) == ticket, "duplicate v2 torrent")
       try require(try await queue.importMagnet(link) == ticket, "duplicate v2 magnet")
       try require(queue.job(ticket)?.hash == hash, "v2 queue lost full hash")
+      queue.checkpoint()
+      let copy = root.appendingPathComponent("v2-restored")
+      try fm.copyItem(at: queue.root, to: copy)
+      let restored = TransferQueue(root: copy)
+      restored.load()
+      try require(restored.job(ticket)?.phase == .configure && !restored.hasWorkers, "v2 restore started worker")
+      try require(try await restored.metadata(ticket).hash == hash, "v2 identity not persisted")
       try await queue.remove(ticket, staging: true)
     #endif
     print("OK: v2 identity, layers, FD rehash, gap, partial export, corruption recovery and seed")
@@ -329,6 +352,15 @@ extension TransferChecks {
     #if SUIMYAKU_CHECKS
       let queue = TransferQueue(root: root.appendingPathComponent("hybrid-queue"))
       try queue.applySettings(QueueSettings(discovery: false))
+      let onlyV2 = "magnet:?xt=urn:btmh:1220" + v2
+      queue.magnetFixture = raw
+      let viaV2 = try await queue.importMagnet(onlyV2)
+      try await wait(queue, id: viaV2) { $0.phase == .configure && !queue.hasWorkers }
+      try require(queue.job(viaV2)?.hash == m.hash && queue.job(viaV2)?.hybridV2Hash == v2,
+        "hybrid Magnet did not retain both keys")
+      try require(try await queue.importMagnet(link) == viaV2, "hybrid btih duplicate")
+      try require(try await queue.importMagnet(onlyV2) == viaV2, "hybrid btmh duplicate")
+      try await queue.remove(viaV2, staging: true)
       queue.magnetFixture = missing
       let failed = try await queue.importMagnet(bad)
       try await wait(queue, id: failed) { $0.phase == .failed && !queue.hasWorkers }

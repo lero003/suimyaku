@@ -64,6 +64,14 @@ def main():
             archive.extractall(work)
         engine = work / "torrent"
         (work / f"{MODULE}@{VERSION}").rename(engine)
+        # Limit v2-only Magnet allocations before setInfo creates piece state.
+        # Mirrors the controller even when many files reference the same layer.
+        patch(engine / "misc.go", "40d8364b3db144955fa69db8edc41135e1f68aee97d156d3eb2855c56397e182",
+              "if numPieces > maxInfoPieces {", """if !info.HasV1() && numPieces > 1<<20 {
+				err = fmt.Errorf("v2 piece count exceeds controller limit")
+				return
+			}
+			if numPieces > maxInfoPieces {""")
         patch(engine / "config.go", "9e3d4809ff869304e610f3781e969366977899d93adda8a31669e9d476616148",
               "MaxUnverifiedBytes int64",
               "MaxUnverifiedBytes int64\n\tSuimyakuPipeline bool\n\tSuimyakuIdle chan<- struct{}\n\tSuimyakuV1Only bool\n\tSuimyakuHybridMismatch func()")
