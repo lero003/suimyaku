@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 
 struct TransferInspectorView: View {
+  let availableWidth: CGFloat
   let queue: TransferQueue
   let job: TransferJob?
   let metadata: TorrentMetadata?
@@ -26,16 +27,24 @@ struct TransferInspectorView: View {
 
   private var minCol: CGFloat { (270 * (1 + (fontScale - 1) * 0.45)).rounded() }
   @AppStorage("suimyaku.inspectorWidth") private var savedWidth = 0.0
+  // Restore once per presentation. Feeding every divider drag back into
+  // ideal width can cause AppKit to enter a constraint update loop.
+  @State private var restoredWidth: CGFloat?
   private var idealCol: CGFloat {
     let standard = (315 * (1 + (fontScale - 1) * 0.5)).rounded()
-    return savedWidth > 0 ? min(max(savedWidth, minCol), maxCol) : standard
+    let preferred = restoredWidth ?? savedWidth
+    return min(max(preferred > 0 ? preferred : standard, minCol), maxCol)
   }
-  private var maxCol: CGFloat { (440 * (1 + (fontScale - 1) * 0.5)).rounded() }
+  private var maxCol: CGFloat {
+    max(minCol, min(availableWidth, (440 * (1 + (fontScale - 1) * 0.5)).rounded()))
+  }
 
   var body: some View {
     content
       .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { width in
-        guard (minCol...maxCol).contains(width), width != idealCol else { return }
+        guard (minCol...maxCol).contains(width) else { return }
+        if restoredWidth == nil { restoredWidth = savedWidth }
+        guard width != savedWidth, width != maxCol || savedWidth <= maxCol else { return }
         savedWidth = width
       }
       .inspectorColumnWidth(min: minCol, ideal: idealCol, max: maxCol)
@@ -92,12 +101,12 @@ struct TransferInspectorView: View {
           Button {
             queue.revealInFinder(job.id)
           } label: {
-            Label("Finder", systemImage: "folder")
+            Label(job.published ? "Finder" : "保存先", systemImage: "folder")
               .uiFont(.caption)
           }
           .buttonStyle(.bordered)
           .controlSize(.small)
-          .help("保存先をFinderで表示")
+          .help(job.finderAction)
         }
       }
     }
@@ -222,11 +231,12 @@ struct TransferInspectorView: View {
   private func activityCards(_ job: TransferJob) -> some View {
     if let series = queue.speeds[job.id], job.phase == .downloading || job.phase == .seeding {
       InspectorCard(title: "転送速度") {
-        Picker("グラフの期間", selection: $graphSeconds) {
+        Picker("グラフの最大表示期間", selection: $graphSeconds) {
           Text("15秒").tag(15)
           Text("30秒").tag(30)
           Text("60秒").tag(60)
         }.pickerStyle(.segmented).labelsHidden()
+        .help("開始直後は記録した時間に合わせて表示範囲が広がります")
         SpeedGraph(series: series.visible(seconds: graphSeconds), seconds: graphSeconds).equatable()
         if job.phase == .downloading, let mean = series.averageDown {
           HStack {
@@ -295,6 +305,25 @@ struct TransferInspectorView: View {
     }
   }
 
+  private func hashValue(_ hash: String) -> some View {
+    // Constrain the column width, leaving the selectable string intact.
+    let font = NSFont.monospacedSystemFont(ofSize: (UITextStyle.mono.baseSize * fontScale * 2).rounded() / 2, weight: .regular)
+    let advance = ("0" as NSString).size(withAttributes: [.font: font]).width
+    return ViewThatFits(in: .horizontal) {
+      Text(verbatim: hash).fixedSize()
+      if hash.utf8.count == 64 {
+        Text(verbatim: hash).frame(width: ceil(32 * advance))
+      }
+      Text(verbatim: hash).frame(width: ceil((hash.utf8.count == 64 ? 16 : 20) * advance))
+    }
+    .font(Font(font))
+    .fixedSize(horizontal: false, vertical: true)
+    .textSelection(.enabled)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(6)
+    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+  }
+
   private func hashCard(_ job: TransferJob) -> some View {
     InspectorCard(title: "InfoHash 照合") {
       VStack(alignment: .leading, spacing: 6) {
@@ -305,12 +334,7 @@ struct TransferInspectorView: View {
           Spacer()
           CopyFeedbackButton(title: "コピー", value: job.hash, compact: true)
         }
-        Text(job.hash)
-          .uiFont(.mono)
-          .textSelection(.enabled)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(6)
-          .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+        hashValue(job.hash)
 
         if let m = metadata, m.hash == job.hash, !m.isV2Only, let v2 = m.v2Hash {
           HStack {
@@ -327,17 +351,12 @@ struct TransferInspectorView: View {
             .uiFont(.caption2)
             .foregroundStyle(SuimyakuTheme.supportingText)
             .fixedSize(horizontal: false, vertical: true)
-          Text(v2)
-            .uiFont(.mono)
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(6)
-            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+          hashValue(v2)
         }
 
         Divider().padding(.vertical, 2)
 
-        TextField("配布元のInfoHashを貼り付けて照合", text: $comparingHash)
+        TextField("配布元のInfoHashを貼り付け", text: $comparingHash)
           .textFieldStyle(.roundedBorder)
           .uiFont(.mono)
         let trimmed = comparingHash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

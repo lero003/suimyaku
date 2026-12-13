@@ -28,6 +28,9 @@ import Foundation
       paused.selected = [0]
       paused.selectableCount = 2
       paused.total = 3
+      paused.completed = 2
+      paused.downloaded = 5
+      paused.uploaded = 1
       paused.downLimit = 128
       paused.upLimit = 32
       paused.bookmark = Data("opaque-test-bookmark".utf8)
@@ -36,14 +39,20 @@ import Foundation
       pending.magnet = link
       pending.phase = .paused
       try raw.write(to: queue.inputURL(id), options: .withoutOverwriting)
+      var settings = QueueSettings(discovery: false)
+      settings.socks5Enabled = true
+      settings.socks5Port = 1082
+      settings.peerEncryption = .required
       try JournalWriter(root: root).commit(Journal(jobs: [paused, pending],
-        settings: QueueSettings(discovery: false), pendingRemovals: nil, active: nil,
+        settings: settings, pendingRemovals: nil, active: nil,
         privateStaging: true, history: nil))
       print("OK: legacy paused hybrid and Magnet journal written")
     #else
       queue.load()
       guard !queue.hasWorkers, !queue.settings.discovery, queue.jobs.count == 2,
+        queue.settings.activeProxyPort == 1082, !queue.settings.allowDiscovery, queue.settings.peerEncryption == .required,
         let paused = queue.job(id), paused.phase == .paused, paused.hash == meta.hash,
+        paused.completed == 2, paused.downloaded == 5, paused.uploaded == 1, !paused.canSeed,
         paused.bookmark == Data("opaque-test-bookmark".utf8), paused.outputName == "Selected",
         paused.downLimit == 128, paused.upLimit == 32, paused.selected == [0], paused.partialSelection,
         queue.job(mID)?.phase == .paused, queue.job(mID)?.magnet == link,
@@ -61,7 +70,7 @@ import Foundation
       else { throw TransferError("legacy alias not saved before checkpoint") }
       queue.checkpoint()
       guard queue.notice == nil else { throw TransferError("checkpoint failed") }
-      print("OK: paused states, IDs, selection, limits, bookmark bytes, hashes and duplicate import")
+      print("OK: paused states, IDs, partial progress, selection, limits, SOCKS5, encryption, bookmark bytes, hashes and duplicate import")
     #endif
   }
 }

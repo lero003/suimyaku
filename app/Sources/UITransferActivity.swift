@@ -8,6 +8,15 @@ struct SpeedGraph: View, Equatable {
   var seconds = 60
   @Environment(\.uiFontScale) private var fontScale
 
+  // The selected period is an upper bound. Start with five seconds and
+  // expand the axis as history arrives, including after a wake or restart.
+  var plotSeconds: Int? {
+    guard let start = series.samples.first, let end = series.samples.last else { return nil }
+    let span = end.time.timeIntervalSince(start.time)
+    guard span >= 1 else { return nil }
+    return min(seconds, max(5, Int(ceil(span))))
+  }
+
   var body: some View {
     if let last = series.samples.last {
       let peakDown = series.samples.reduce(Int64(0)) { max($0, $1.down) }
@@ -38,11 +47,11 @@ struct SpeedGraph: View, Equatable {
         }
         .uiFont(.caption, monospacedDigit: true)
 
-        if series.samples.count >= 2 {
-          SpeedPlot(samples: series.samples, seconds: seconds, latest: last.time,
+        if let plotSeconds {
+          SpeedPlot(samples: series.samples, seconds: plotSeconds, latest: last.time,
             peak: max(1024, peakDown, peakUp), upload: peakUp > peakDown)
             .frame(height: 98 * fontScale)
-            .accessibilityLabel("直近\(seconds)秒の転送速度")
+            .accessibilityLabel("直近\(plotSeconds)秒の転送速度")
             .accessibilityValue("下り \(UIFormat.rate(last.down))、上り \(UIFormat.rate(last.up))、最大下り \(UIFormat.rate(peakDown))、最大上り \(UIFormat.rate(peakUp))")
         }
       }

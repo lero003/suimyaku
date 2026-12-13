@@ -201,7 +201,7 @@ private struct SuimyakuCommands: Commands {
       }
       .disabled(selectedJob == nil)
 
-      Button("Finderで表示") {
+      Button(selectedJob?.finderAction ?? "Finderで表示") {
         if let id = selectedJob?.id { queue.revealInFinder(id) }
       }
       .keyboardShortcut("r", modifiers: [.command, .shift])

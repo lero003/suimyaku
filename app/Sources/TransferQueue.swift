@@ -604,6 +604,9 @@ final class TransferQueue {
         throw TransferError("選択したMagnetとInfoHashが一致しません。同じ配布のTorrentファイルを選んでください。")
       }
     }
+    if let canonical, let pendingV2, canonical != pendingV2 {
+      throw TransferError("両方のInfoHashに別々のジョブがあります。追加済みのジョブを確認してください。")
+    }
     if let i = canonical ?? pendingV2 {
       let id = jobs[i].id
       if let pending = jobs[i].magnet {
@@ -1902,7 +1905,7 @@ final class TransferQueue {
     async throws -> Bool
   {
     try Task.checkCancellation()
-    guard let i = index(job.id) else { return false }
+    guard let i = index(job.id), jobs[i].magnet == job.magnet else { return false }
     let session = seedSessions[job.id]
     if session != nil {
       guard status.Downloaded == 0, status.Completed == 0 else { throw ProbeError.reply }

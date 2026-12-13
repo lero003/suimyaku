@@ -2,6 +2,10 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+extension TransferJob {
+  var finderAction: String { published ? "保存した項目をFinderで表示" : "保存先フォルダをFinderで表示" }
+}
+
 enum RemovalConfirmation {
   static func message(for jobs: [TransferJob], offersStagingDeletion: Bool = false) -> String {
     let unfinished = jobs.count { !$0.published }
@@ -53,6 +57,8 @@ struct TransfersView: View {
   @State private var dropTargeted = false
   @State private var mainViewVisible = false
   @State private var windowVisible = false
+  @State private var screenWidth: CGFloat = .infinity
+  private let listMinimum: CGFloat = 660
 
   private var requestedPeers: UUID? {
     commands.showInspector && commands.inspectorTab == .network ? commands.selectedJobID : nil
@@ -150,7 +156,7 @@ struct TransfersView: View {
           bandwidth = job
         }
       }
-      .background(WindowVisibility(visible: $windowVisible))
+      .background(WindowVisibility(visible: $windowVisible, screenWidth: $screenWidth))
       .onChange(of: windowVisible) {
         queue.setPresentation(visible: mainViewVisible && windowVisible, peerDetail: requestedPeers)
       }
@@ -190,7 +196,7 @@ struct TransfersView: View {
       Divider()
       statusBar
     }
-    .frame(minWidth: 660, minHeight: 380)
+    .frame(minWidth: listMinimum, minHeight: 380)
     .overlay {
       if dropTargeted {
         dropOverlay
@@ -232,6 +238,7 @@ struct TransfersView: View {
     transferLayout
       .inspector(isPresented: $commands.showInspector) {
         TransferInspectorView(
+          availableWidth: screenWidth - listMinimum - 1,
           queue: queue,
           job: selectedJob,
           metadata: detailMetadata,
@@ -601,9 +608,7 @@ struct TransfersView: View {
       .frame(maxWidth: .infinity, maxHeight: .infinity)
     } else {
       let rows = filteredJobs
-      let restoreIndex = searchText.isEmpty ? position.restore.flatMap { anchor in
-        rows.firstIndex { $0.id == anchor.id }
-      } : nil
+      let restoreIndex = searchText.isEmpty ? position.restoreIndex(in: rows) : nil
       List(selection: $commands.selectedJobIDs) {
         ForEach(rows) { row in
           TransferRowView(
@@ -876,13 +881,24 @@ struct TransfersView: View {
   }
 
   private var statusBar: some View {
-    HStack(spacing: 12) {
+    ViewThatFits(in: .horizontal) {
+      statusItems(compact: false)
+      statusItems(compact: true)
+    }
+    .uiFont(.caption)
+    .padding(.horizontal, 14)
+    .padding(.vertical, 7)
+    .background(.bar)
+  }
+
+  private func statusItems(compact: Bool) -> some View {
+    HStack(spacing: compact ? 8 : 12) {
       Button {
         openSettings()
       } label: {
         HStack(spacing: 4) {
           Image(systemName: queue.settings.socks5Enabled ? "lock.shield" : "network")
-          Text(queue.settings.socks5Enabled ? "SOCKS5（実験）" : "通常接続（IP公開）")
+          Text(queue.settings.socks5Enabled ? "SOCKS5（実験）" : (compact ? "IP公開" : "通常接続（IP公開）"))
         }
         .foregroundStyle(queue.settings.socks5Enabled ? SuimyakuTheme.streamText : .secondary)
         .padding(.horizontal, 7)
@@ -903,10 +919,12 @@ struct TransfersView: View {
 
       Spacer()
 
-      Label("稼働 \(queue.activeWorkerCount) / \(queue.settings.slots) 枠", systemImage: "bolt.horizontal.circle")
+      let slots = "稼働 \(queue.activeWorkerCount) / \(queue.settings.slots) 枠"
+      Label(compact ? "\(queue.activeWorkerCount)/\(queue.settings.slots)" : slots, systemImage: "bolt.horizontal.circle")
+        .accessibilityLabel(slots)
         .foregroundStyle(queue.activeWorkerCount > 0 ? SuimyakuTheme.streamText : .secondary)
         .monospacedDigit()
-      Text("·").foregroundStyle(.tertiary)
+      if !compact { Text("·").foregroundStyle(.tertiary) }
 
       if queue.hasWorkers {
         HStack(spacing: 10) {
@@ -916,15 +934,11 @@ struct TransfersView: View {
             .foregroundStyle(.secondary)
         }
         .monospacedDigit()
-        Text("·").foregroundStyle(.tertiary)
+        if !compact { Text("·").foregroundStyle(.tertiary) }
       }
 
       StagingButton(queue: queue, bytes: $stagingBytes)
     }
-    .uiFont(.caption)
-    .padding(.horizontal, 14)
-    .padding(.vertical, 7)
-    .background(.bar)
   }
 
   private var canReorder: Bool {
@@ -1015,9 +1029,9 @@ struct TransfersView: View {
       Button {
         if let id = selectedJob?.id { queue.revealInFinder(id) }
       } label: {
-        Label("Finderで表示", systemImage: "folder")
+        Label(selectedJob?.finderAction ?? "Finderで表示", systemImage: "folder")
       }
-      .help("保存先をFinderで表示 (⇧⌘R)")
+      .help((selectedJob?.finderAction ?? "Finderで表示") + " (⇧⌘R)")
       .disabled(selectedJob?.bookmark == nil)
 
       Button {
@@ -1062,7 +1076,7 @@ struct TransfersView: View {
       }
     }
     if row.bookmark != nil {
-      Button("Finderで表示") { queue.revealInFinder(row.id) }
+      Button(row.finderAction) { queue.revealInFinder(row.id) }
     }
 
     Divider()
@@ -1257,14 +1271,19 @@ struct TransfersView: View {
 private struct WindowVisibility: NSViewRepresentable {
   @Binding var visible: Bool
 
-  func makeNSView(context: Context) -> Probe { Probe(visible: $visible) }
+  @Binding var screenWidth: CGFloat
+
+  func makeNSView(context: Context) -> Probe { Probe(visible: $visible, screenWidth: $screenWidth) }
   func updateNSView(_ view: Probe, context: Context) {}
 
   final class Probe: NSView {
     private let visible: Binding<Bool>
 
-    init(visible: Binding<Bool>) {
+    private let screenWidth: Binding<CGFloat>
+
+    init(visible: Binding<Bool>, screenWidth: Binding<CGFloat>) {
       self.visible = visible
+      self.screenWidth = screenWidth
       super.init(frame: .zero)
     }
 
@@ -1277,12 +1296,17 @@ private struct WindowVisibility: NSViewRepresentable {
       if let window {
         center.addObserver(self, selector: #selector(refresh),
           name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        center.addObserver(self, selector: #selector(refresh),
+          name: NSWindow.didChangeScreenNotification, object: window)
+        center.addObserver(self, selector: #selector(refresh),
+          name: NSApplication.didChangeScreenParametersNotification, object: nil)
       }
       Task { @MainActor [weak self] in self?.refresh() }
     }
 
     @objc private func refresh() {
       visible.wrappedValue = window?.occlusionState.contains(.visible) == true
+      if let screen = window?.screen { screenWidth.wrappedValue = screen.visibleFrame.width }
     }
   }
 }
@@ -1291,7 +1315,16 @@ private struct WindowVisibility: NSViewRepresentable {
 // offset can land several jobs away. Keep the original job and its inset.
 @MainActor private final class SearchPosition {
   weak var table: NSTableView?
-  var restore: (id: UUID, inset: CGFloat)?
+  var restore: (neighbors: [UUID], inset: CGFloat)?
+
+  func restoreIndex(in rows: [TransferJob]) -> Int? {
+    guard let restore else { return nil }
+    // If the original job disappeared, prefer its next neighbor, then the previous one.
+    for id in restore.neighbors {
+      if let index = rows.firstIndex(where: { $0.id == id }) { return index }
+    }
+    return nil
+  }
 
   func capture(in rows: [TransferJob]) {
     restore = nil
@@ -1299,7 +1332,8 @@ private struct WindowVisibility: NSViewRepresentable {
     self.table = nil
     let top = table.rows(in: table.visibleRect).location
     guard rows.indices.contains(top), top > 0 else { return }
-    restore = (rows[top].id, table.visibleRect.minY - table.rect(ofRow: top).minY)
+    let neighbors = [top, top + 1, top - 1].filter { rows.indices.contains($0) }.map { rows[$0].id }
+    restore = (neighbors, table.visibleRect.minY - table.rect(ofRow: top).minY)
   }
 
   func attach(_ table: NSTableView, index: Int?) {

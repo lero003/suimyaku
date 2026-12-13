@@ -248,6 +248,16 @@ import os
     try require(
       queue.job(id)?.phase == .paused && !fm.fileExists(atPath: orphan.path),
       "pause or private snapshot recovery")
+    var savedEvents = 0
+    var confirmedOnDisk = false
+    queue.onEvent = { key, event in
+      guard key == id, event == .saved else { return }
+      savedEvents += 1
+      let state = try? JSONDecoder().decode(Journal.self, from: Data(contentsOf: queueFile))
+      let saved = state?.jobs.first { $0.id == id }
+      confirmedOnDisk = saved?.phase == .complete && saved?.published == true && saved?.stagingCleared == true
+        && state?.history?.first?.id == id
+    }
     try require(queue.settings == settings, "lost encryption preference on restart")
     queue.rehash(id)
     try await wait(queue, id: id) { $0.phase == .paused && !queue.isRunning(id) }
@@ -402,6 +412,7 @@ import os
     try members[1].1.write(to: selectedSource)
     try require(chmod(selectedSource.path, 0o600) == 0, "staging mode")
     try require(try Data(contentsOf: selectedSource) == members[1].1, "fixture restoration failed")
+    try require(savedEvents == 0, "save event before verification and publication")
     let receiptURL = ExportReceipt.location(journal, id)
     try Data("{broken".utf8).write(to: receiptURL)
     queue.start(id)
@@ -442,6 +453,14 @@ import os
     queue.rehash(id)
     try await wait(queue, id: id) { $0.phase == .complete && !queue.isRunning(id) }
     try require(!fm.fileExists(atPath: staging.path), "saved output verification recreated staging")
+    try require(savedEvents == 1 && confirmedOnDisk, "early, missing or duplicate save event after rehash")
+    queue = nil
+    queue = TransferQueue(root: journal)
+    queue.onEvent = { key, event in if key == id && event == .saved { savedEvents += 1 } }
+    queue.load()
+    try require(!queue.hasWorkers && queue.job(id)?.phase == .complete && savedEvents == 1,
+      "restart replayed a completed save")
+    print("OK: one save event after journal commit, none on failure, rehash or normal restart")
     // Simulate an interruption after publication and before the final queue checkpoint.
     queue = nil
     var state =

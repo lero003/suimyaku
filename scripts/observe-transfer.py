@@ -66,6 +66,23 @@ def setup(app):
     return paths, lib, seconds_per_tick
 
 
+def report(app):
+    paths, lib, _ = setup(app)
+    current = snapshot(paths, lib)
+    pid, _ = next(iter(current["main"]))
+    elapsed = subprocess.check_output(["/bin/ps", "-p", str(pid), "-o", "etime="], text=True).strip()
+    counts = descriptors(pid for group in current.values() for pid, _ in group)
+    days, _, clock = elapsed.rpartition("-")
+    hours, minutes, seconds = ("0:" * (2 - clock.count(":")) + clock).split(":")
+    duration = (f"{int(days)}日" if days else "") + f"{int(hours)}時間{int(minutes)}分{int(seconds)}秒"
+    print("Suimyaku の稼働時間", duration)
+    for role, name in [("main", "本体"), ("worker", "ワーカー合計")]:
+        group = current[role]
+        footprint = sum(v.footprint for v in group.values()) / 2**20
+        fds = sum(counts[p] for p, _ in group) if all(p in counts for p, _ in group) else "取得不可"
+        print(f"{name}  {len(group)}プロセス  メモリ {footprint:.1f} MiB  ファイル記述子 {fds}")
+
+
 def observe(args):
     paths, lib, seconds_per_tick = setup(args.app)
     previous = snapshot(paths, lib)
@@ -107,9 +124,13 @@ def observe(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", type=Path, default=Path("/Applications/Suimyaku.app"))
+    parser.add_argument("--snapshot", action="store_true", help="Print a single local summary and exit")
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--interval", type=int, default=2)
     options = parser.parse_args()
     if not (1 <= options.interval <= 60 and options.interval <= options.seconds <= 86400):
         parser.error("interval must be 1..60 and seconds must be interval..86400")
-    observe(options)
+    if options.snapshot:
+        report(options.app)
+    else:
+        observe(options)

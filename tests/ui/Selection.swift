@@ -415,11 +415,49 @@ import SwiftUI
     guard let back = tableIn(listView), back.rows(in: back.visibleRect).location == origin,
       state.selectedJobIDs.isEmpty else { exit(77) }
     print("OK: restored original job after empty and single-result searches without selecting it")
+    input.insertText("Archive 32")
+    tick()
+    scrollQueue.move(fromOffsets: IndexSet(integer: 0), toOffset: many.count)
+    tick()
+    input.selectAll(nil)
+    input.deleteBackward(nil)
+    tick()
+    tick()
+    guard let reordered = tableIn(listView),
+      reordered.rows(in: reordered.visibleRect).location == origin - 1,
+      scrollQueue.jobs[origin - 1].id == many[origin].id, state.selectedJobIDs.isEmpty else { exit(79) }
+    input.insertText("Archive 32")
+    tick()
+    Task { @MainActor in
+      do { try await scrollQueue.remove(many[origin].id, staging: false) }
+      catch { exit(83) }
+    }
+    tick()
+    input.selectAll(nil)
+    input.deleteBackward(nil)
+    tick()
+    tick()
+    guard let reduced = tableIn(listView), reduced.numberOfRows == many.count - 1,
+      reduced.rows(in: reduced.visibleRect).location == origin - 1,
+      scrollQueue.jobs[origin - 1].id == many[origin + 1].id, state.selectedJobIDs.isEmpty else { exit(80) }
+    print("OK: search tracks moved jobs and falls back to the next surviving job after deletion")
     #endif
   }
 
   @MainActor static func checkRatePlots() throws {
     let now = Date(timeIntervalSinceReferenceDate: 100)
+    var warmup = SpeedSeries()
+    for offset in [0.0, 0.001, 0.02, 0.1] {
+      warmup.append(down: 100, up: 0, now: now.addingTimeInterval(offset))
+      guard SpeedGraph(series: warmup).plotSeconds == nil else { exit(81) }
+    }
+    for second in 1...60 {
+      warmup.append(down: 4096, up: 0, now: now.addingTimeInterval(Double(second)))
+      for period in [15, 30, 60] {
+        let graph = SpeedGraph(series: warmup.visible(seconds: period), seconds: period)
+        guard graph.plotSeconds == min(period, max(5, second)) else { exit(82) }
+      }
+    }
     var series = SpeedSeries()
     series.append(down: 0, up: 0, now: now.addingTimeInterval(-6))
     series.append(down: 2048, up: 4096, now: now.addingTimeInterval(-1))

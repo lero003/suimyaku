@@ -2,7 +2,52 @@
 import Foundation
 
 extension TransferChecks {
+  @MainActor static func checkManualFallback(_ root: URL) async throws {
+    let queue = TransferQueue(root: root.appendingPathComponent("manual-fallback"))
+    var policy = QueueSettings(discovery: true)
+    policy.socks5Enabled = true
+    policy.socks5Port = 1082
+    try queue.applySettings(policy)
+    queue.simulateMetadataTimeout = true
+    var raw = encoded("manual", [("file", Data([1]))])
+    raw.removeLast(2)
+    raw += Data("7:privatei1eee".utf8)
+    let metadata = try TorrentMetadata(raw)
+    let input = root.appendingPathComponent("manual.torrent")
+    try raw.write(to: input)
+    let link = "magnet:?xt=urn:btih:" + metadata.hash
+    let id = try await queue.importMagnet(link, folder: root)
+    try await wait(queue, id: id) { $0.magnetRetryAt != nil && !queue.hasWorkers }
+    guard let old = queue.job(id) else { throw TransferError("lost Magnet") }
+    try require(try await queue.importTorrent(input, forMagnet: id) == id, "replaced job")
+    for result in ["receiving", "resolved"] {
+      var late = WorkerStatus(version: 1, jobID: id.uuidString, result: result,
+        Completed: 0, Uploaded: 0, Downloaded: 0, Peers: 0,
+        PeerAddresses: nil, TrackerHost: nil, TrackerState: nil, torrentBytes: nil)
+      if result == "resolved" { late.resolved = raw }
+      try require(try await !queue.consumeFixture(late, job: old), "accepted obsolete Magnet response")
+    }
+    let saved = try await queue.metadata(id)
+    try require(saved.isPrivate && queue.settings.activeProxyPort == 1082 && !queue.settings.allowDiscovery
+      && queue.job(id)?.phase == .configure && queue.job(id)?.bookmark == old.bookmark
+      && queue.job(id)?.magnet == nil && !queue.hasWorkers, "fallback changed destination, phase or privacy")
+    try await queue.remove(id, staging: true)
+    queue.simulateMetadataTimeout = false
+    queue.magnetFixture = raw
+    let newID = try await queue.importMagnet(link)
+    for stale in [id, newID] {
+      try await wait(queue, id: newID) { $0.phase == .configure && !queue.hasWorkers }
+      do {
+        _ = try await queue.importTorrent(input, forMagnet: stale)
+        throw TransferError("stale picker replaced resolved or removed job")
+      } catch let error as TransferError where error.message.contains("取得待ち") {}
+    }
+    try require(queue.jobs.map(\.id) == [newID] && queue.job(newID)?.phase == .configure, "stale picker mutated queue")
+    print("OK: manual private Torrent, proxy policy, late responses, removed and resolved picker targets")
+  }
+
   @MainActor static func checkMagnetRetry(_ root: URL) async throws {
+    try await checkManualFallback(root)
     // Simulate a day with a free slot, full three-minute timeouts and no teardown delay.
     var trial = TransferJob(hash: "trial", title: "trial", magnet: "trial")
     let epoch = Date(timeIntervalSince1970: 0)

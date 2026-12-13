@@ -493,7 +493,28 @@ extension TransferChecks {
         _ = try await queue.importTorrent(input)
         throw TransferError("overrode pinned hash")
       } catch let error as TransferError where error.message.contains("InfoHash") {}
-      try await queue.remove(failed, staging: true)
+      for pin in [bad, "magnet:?xt=urn:btih:" + String(repeating: "f", count: 40) + topic] {
+        let wrong = pin == bad ? failed : try await queue.importMagnet(pin)
+        try await wait(queue, id: wrong) { $0.phase == .failed && !queue.hasWorkers }
+        do {
+          _ = try await queue.importTorrent(input, forMagnet: wrong)
+          throw TransferError("accepted only one matching hybrid hash")
+        } catch let error as TransferError where error.message.contains("InfoHash") {}
+        try require(queue.job(wrong)?.magnet != nil && !fm.fileExists(atPath: queue.inputURL(wrong).path),
+          "partial hybrid match modified pending job")
+        try await queue.remove(wrong, staging: true)
+      }
+      queue.simulateMetadataTimeout = true
+      let separateV1 = try await queue.importMagnet(link)
+      let separateV2 = try await queue.importMagnet(onlyV2)
+      try await wait(queue, id: separateV2) { $0.magnetRetryAt != nil && !queue.hasWorkers }
+      do {
+        _ = try await queue.importTorrent(input, forMagnet: separateV1)
+        throw TransferError("merged independent pending jobs")
+      } catch let error as TransferError where error.message.contains("別々") {}
+      try require(queue.jobs.count == 2 && queue.jobs.allSatisfy { $0.magnet != nil }, "merged hybrid pins")
+      try await queue.removeFromList([separateV1, separateV2])
+      queue.simulateMetadataTimeout = false
       let ticket = try await queue.importMagnet(link + topic)
       try await wait(queue, id: ticket) { $0.phase == .configure && !queue.hasWorkers }
       try require(try await queue.importMagnet(link + topic) == ticket, "duplicate hybrid")
