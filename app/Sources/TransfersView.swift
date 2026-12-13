@@ -67,6 +67,7 @@ struct TransfersView: View {
   }
 
   private struct InspectorLoadKey: Equatable {
+    var revision = 0
     let id: UUID?
     let published: Bool
   }
@@ -246,7 +247,7 @@ struct TransfersView: View {
     guard commands.showInspector, let job = selectedJob, job.magnet == nil else {
       return InspectorLoadKey(id: nil, published: false)
     }
-    return InspectorLoadKey(id: job.id, published: job.published)
+    return InspectorLoadKey(revision: queue.metadataRevision, id: job.id, published: job.published)
   }
 
   private func loadInspectorMetadata() async {
@@ -260,6 +261,7 @@ struct TransfersView: View {
       return
     }
     let switchingJob = detailMetadata?.hash != job.hash
+      || (detailMetadata?.v2Hash != nil && detailMetadata?.hasV2PieceHashes == false)
     if switchingJob {
       detailMetadata = nil
       detailFiles = []

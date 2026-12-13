@@ -281,6 +281,8 @@ final class TransferQueue {
   var metrics: [UUID: TransferMetrics] = [:]
   var notice: String?
   private(set) var usageRevision = 0
+  private(set) var metadataRevision = 0
+  @ObservationIgnored private var supplementing = Set<UUID>()
   var seedingOnly: Bool {
     !running.isEmpty && running.keys.allSatisfy { job($0)?.phase == .seeding }
   }
@@ -542,13 +544,13 @@ final class TransferQueue {
     guard loaded else { throw TransferError("キューが使用できません。") }
     let temp = root.appendingPathComponent("verify-" + UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: temp) }
-    let (m, selection) = try await BlockingIO.run { check in
+    let (m, selection, incoming) = try await BlockingIO.run { check in
       let raw = try readBoundedFile(url, limit: TorrentMetadata.maxBytes)
       let parsed = try TorrentMetadata(raw, allowMissingLayers: false, check: check)
       let selection = Set(parsed.files.lazy.filter { !$0.padding }.map(\.id))
       try check()
       try DurableFile.replace(raw, at: temp, exclusive: true)
-      return (parsed, selection)
+      return (parsed, selection, raw)
     }
     try Task.checkCancellation()
     if let i = jobs.firstIndex(where: { $0.hash == m.hash }) {
@@ -568,6 +570,8 @@ final class TransferQueue {
         do { try persist() } catch { jobs[i] = previous; throw error }
         running[id]?.cancel()
         schedule()
+      } else {
+        try await supplementMetadata(id, metadata: m, incoming: incoming, temp: temp)
       }
       return id
     }
@@ -581,6 +585,50 @@ final class TransferQueue {
     }
     return job.id
   }
+
+  private func supplementMetadata(_ id: UUID, metadata: TorrentMetadata, incoming: Data, temp: URL)
+    async throws
+  {
+    guard supplementing.insert(id).inserted else { throw TransferError("メタデータを更新中です。") }
+    defer { supplementing.remove(id) }
+    let target = inputURL(id)
+    let updated = try await BlockingIO.run { check in
+      let old = try readBoundedFile(target, limit: TorrentMetadata.maxBytes)
+      guard let merged = try metadata.supplement(old, from: incoming, check: check) else { return false }
+      try check()
+      try DurableFile.replace(merged, at: temp)
+      return true
+    }
+    try Task.checkCancellation()
+    guard let i = index(id), jobs[i].magnet == nil else { throw TransferError("ジョブが見つかりません。") }
+    guard updated else { return }
+    let previous = jobs[i]
+    guard !terminating, !cleaningStaging, !needsMigration, previous.offlineCheck != true,
+      ![.verifying, .cleanup, .seeding].contains(previous.phase),
+      !(previous.published && running[id] != nil)
+    else { throw TransferError("実行中の検証・保存・シードなどが終わってから、もう一度追加してください。") }
+
+    // Invalidate a v1-only shortcut before the atomic rename. A crash between
+    // commits can only cause an extra recheck. Never wake a paused job.
+    let restart = running[id] != nil && [.queued, .checking, .downloading].contains(previous.phase)
+    if restart { jobs[i].phase = .queued }
+    if !previous.published { jobs[i].readyToExport = nil }
+    do {
+      try persist()
+    } catch {
+      jobs[i] = previous
+      throw error
+    }
+    // The worker gets immutable metadata over IPC. Its existing slot remains
+    // occupied until execute finishes teardown and schedules the new session.
+    defer {
+      if restart { running[id]?.cancel() }
+      schedule()
+    }
+    try DurableFile.publish(temp, at: target, exclusive: false)
+    metadataRevision += 1
+  }
+
   func importMagnet(
     _ raw: String, publicDiscovery: Bool = false, folder: URL? = nil,
     expectedDestination: FileIdentity? = nil, autoReceiveAll: Bool = false

@@ -32,6 +32,73 @@ extension TransferChecks {
     return raw + text("e")
   }
 
+  #if SUIMYAKU_CHECKS
+    @MainActor private static func checkLayerUpgrade(_ queue: TransferQueue, ticket: UUID, input: URL,
+      metadata: TorrentMetadata, bytes: Data, root: URL, active: Bool) async throws {
+      let fm = FileManager.default
+      let directory = try TransferSession.shared.appendingPathComponent(ticket.uuidString.lowercased())
+      defer { try? fm.removeItem(at: directory) }
+      let files = directory.appendingPathComponent("payload")
+      let destination = root.appendingPathComponent("upgrade-\(ticket)")
+      try fm.createDirectory(at: destination, withIntermediateDirectories: false)
+      try fm.createDirectory(at: files, withIntermediateDirectories: true)
+      let source = files.appendingPathComponent(metadata.files[2].storageName)
+      try bytes.prefix(32768).write(to: source)
+      var starts = 0
+      queue.onReceive = { if $0 == ticket { starts += 1 } }
+      defer { queue.onReceive = nil }
+      try await queue.configure(ticket, metadata: metadata, selection: [2], folder: destination, up: 12, down: 34)
+      try await wait(queue, id: ticket) { $0.phase == .downloading && $0.completed == 32768 }
+      if !active {
+        queue.pause(ticket)
+        try await wait(queue, id: ticket) { _ in !queue.isRunning(ticket) }
+        try bytes.write(to: source)
+        queue.rehash(ticket)
+        try await wait(queue, id: ticket) { $0.readyToExport == true && !queue.isRunning(ticket) }
+      }
+      let before = queue.job(ticket)
+      let attempts = starts
+      let revision = queue.metadataRevision
+      try require(try await queue.importTorrent(input) == ticket, "hybrid promotion changed id")
+      if active {
+        try await wait(queue, id: ticket) {
+          starts == attempts + 1 && $0.phase == .downloading && $0.completed == 32768
+        }
+        queue.pause(ticket)
+        try await wait(queue, id: ticket) { _ in !queue.isRunning(ticket) }
+      } else {
+        try require(starts == attempts && !queue.isRunning(ticket), "woke paused job")
+      }
+      let after = queue.job(ticket)
+      try require(after?.selected == [2] && after?.phase == .paused && after?.readyToExport != true
+        && after?.bookmark == before?.bookmark && after?.downLimit == 34 && after?.upLimit == 12,
+        "lost selection, destination, limits or retained v1 shortcut")
+      let upgraded = try await queue.metadata(ticket)
+      try require(upgraded.hasV2PieceHashes && upgraded.trackers == metadata.trackers
+        && upgraded.rawInfo == metadata.rawInfo && upgraded.v2Hash == metadata.v2Hash, "changed discovery or identity")
+      try require(try await queue.importTorrent(input) == ticket && queue.metadataRevision == revision + 1,
+        "repeated promotion")
+      try require(try Data(contentsOf: source) == (active ? Data(bytes.prefix(32768)) : bytes), "lost staged bytes")
+      if active { try bytes.write(to: source) }
+      queue.rehash(ticket)
+      try await wait(queue, id: ticket) { $0.readyToExport == true && !queue.isRunning(ticket) }
+      // Simulate a disk change between the worker's check and independent export.
+      var damaged = bytes
+      damaged[damaged.count - 1] ^= 1
+      try damaged.write(to: source)
+      queue.start(ticket)
+      try await wait(queue, id: ticket) { $0.phase == .failed && !queue.isRunning(ticket) }
+      try require(queue.job(ticket)?.readyToExport != true && queue.job(ticket)?.completed == 0
+        && !fm.fileExists(atPath: destination.appendingPathComponent("Test").path), "corruption skipped recheck")
+      try bytes.write(to: source)
+      queue.start(ticket)
+      try await wait(queue, id: ticket) { $0.phase == .complete && !queue.isRunning(ticket) }
+      try require(try Data(contentsOf: destination.appendingPathComponent("Test/b")) == bytes,
+        "could not recover hybrid after staging repair")
+      try await queue.remove(ticket, staging: true)
+    }
+  #endif
+
   @MainActor static func checkHybrid(_ root: URL) async throws {
     let fm = FileManager.default
     let data = Data((0..<65546).map { UInt8(truncatingIfNeeded: $0 / 17) })
@@ -42,6 +109,19 @@ extension TransferChecks {
     let fallback = try TorrentMetadata(missing, allowMissingLayers: true)
     try require(!fallback.hasV2PieceHashes && fallback.v2Hash == m.v2Hash, "metadata-only hash")
     try expectError("missing required layer") { _ = try TorrentMetadata(missing, allowMissingLayers: false) }
+    let empty = Data(missing.dropLast()) + Data("12:piece layersdee".utf8)
+    try require(try !TorrentMetadata(empty, allowMissingLayers: true).hasV2PieceHashes, "empty layer fallback")
+    try expectError("accepted empty required layer on import") { _ = try TorrentMetadata(empty) }
+    let outer = Data(raw.dropLast()) + Data("7:comment4:teste".utf8)
+    try require(try TorrentMetadata(outer).rawInfo == m.rawInfo, "outer metadata order")
+    let duplicate = Data(outer.dropLast()) + Data("7:comment4:teste".utf8)
+    try expectError("duplicate outer key") { _ = try TorrentMetadata(duplicate) }
+    var unsorted = raw
+    guard let fields = unsorted.range(of: Data("12:meta versioni2e4:name4:Test".utf8)) else {
+      throw TransferError("missing hybrid fields")
+    }
+    unsorted.replaceSubrange(fields, with: "4:name4:Test12:meta versioni2e".utf8)
+    try expectError("unsorted info") { _ = try TorrentMetadata(unsorted) }
     var corrupt = raw
     corrupt[corrupt.count - 3] ^= 1
     try expectError("altered binary piece layer") { _ = try TorrentMetadata(corrupt) }
@@ -67,7 +147,26 @@ extension TransferChecks {
     for dir in [payload, output, journal] { try fm.createDirectory(at: dir, withIntermediateDirectories: true) }
     let source = payload.appendingPathComponent(m.files[2].storageName)
     try data.write(to: source)
-    let wrong = try TorrentMetadata(alignedHybrid(data, conflict: true))
+    var reverse = raw
+    guard let hashes = reverse.range(of: m.hashes) else { throw TransferError("missing v1 hashes") }
+    reverse[hashes.upperBound - 1] ^= 1
+    let wrongBytes = alignedHybrid(data, conflict: true)
+    let wrong = try TorrentMetadata(wrongBytes)
+    try expectError("merged a different info dictionary") {
+      _ = try wrong.supplement(missing, from: wrongBytes, check: {})
+    }
+    try expectError("merged a corrupted layer") {
+      _ = try m.supplement(missing, from: corrupt, check: {})
+    }
+    var damaged = data
+    damaged[damaged.count - 1] ^= 1
+    try damaged.write(to: source)
+    do {
+      try VerifiedExport.run(metadata: m, selected: [2], staging: stage, privateRoot: journal,
+        destination: output) { _ in }
+      throw TransferError("published damaged staging")
+    } catch where VerifiedExport.requiresStagingRecheck(error) {}
+    try data.write(to: source)
     try require(wrong.hashes == m.hashes, "conflict must pass v1")
     do {
       try VerifiedExport.run(metadata: wrong, selected: [2], staging: stage, privateRoot: journal,
@@ -102,7 +201,8 @@ extension TransferChecks {
     defer { try? fm.removeItem(at: stageRoot) }
     try Data("abc".utf8).write(to: stored.appendingPathComponent(m.files[0].storageName))
     try data.write(to: stored.appendingPathComponent(m.files[2].storageName))
-    for bytes in [raw, missing, alignedHybrid(data, conflict: true)] {
+    for bytes in [raw, missing, empty, outer, reverse, wrongBytes] {
+      let conflict = bytes == reverse || bytes == wrongBytes
       let metadata = try TorrentMetadata(bytes, allowMissingLayers: true)
       let plan = WorkerPlan(hash: metadata.hash, magnet: "", selected: metadata.selectableFiles.map(\.storageName),
         downBPS: 0, upBPS: 0, listenPort: 0, discovery: false, publicMagnet: false, peerEncryption: .required)
@@ -114,9 +214,9 @@ extension TransferChecks {
               "incomplete hybrid rehash")
             return false
         }
-        try require(metadata.hash != wrong.hash, "worker accepted mismatched v2 piece")
+        try require(!conflict, "worker accepted mismatched v2 piece")
       } catch let error as TransferError where error.message == HybridMerkle.mismatch.message {
-        try require(metadata.hash == wrong.hash, "worker rejected valid hybrid")
+        try require(conflict, "worker rejected valid hybrid")
       }
     }
     print("OK: multi-file hybrid worker IPC, v1 padding, v2 short piece, missing layer and conflict")
@@ -149,7 +249,18 @@ extension TransferChecks {
         _ = try await queue.importMagnet(bad)
         throw TransferError("accepted wrong duplicate")
       } catch let error as TransferError where error.message.contains("InfoHash") {}
-      try await queue.remove(ticket, staging: true)
+      // A supplemental .torrent must never replace the Magnet's tracker set.
+      let incoming = Data("d8:announce20:https://invalid.test".utf8) + raw.dropFirst()
+      try incoming.write(to: input)
+      try require(try !TorrentMetadata(incoming).trackers.isEmpty, "fixture tracker missing")
+      try await checkLayerUpgrade(queue, ticket: ticket, input: input, metadata: fallback,
+        bytes: data, root: root, active: true)
+      queue.magnetFixture = empty
+      let paused = try await queue.importMagnet(link + topic)
+      try await wait(queue, id: paused) { $0.phase == .configure && !queue.hasWorkers }
+      try await checkLayerUpgrade(queue, ticket: paused, input: input, metadata: fallback,
+        bytes: data, root: root, active: false)
+      print("OK: active and paused layer upgrades preserve trackers and bytes, corrupt staging recovers")
     #endif
     print("OK: hybrid layout, layers, short tail, dual verification, partial export, saved seed and Magnet pins")
   }

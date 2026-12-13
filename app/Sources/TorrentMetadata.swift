@@ -46,7 +46,7 @@ private struct BDecoder {
   let data: Data
   var offset = 0
   var nodes = 0
-  var sortedKeys = true
+  var sortedNestedKeys = true
   let invalid = TransferError("Torrentの構造またはサイズが不正です。")
 
   mutating func value(depth: Int = 0, check: BlockingIO.Check) throws -> BValue {
@@ -79,7 +79,9 @@ private struct BDecoder {
       }
       guard let bytes = item.bytes, bytes.count <= 4096 else { throw invalid }
       let key = data.subdata(in: bytes)
-      if let previous, !previous.lexicographicallyPrecedes(key) { sortedKeys = false }
+      // Trackers can append outer fields. Keep info, piece layers and
+      // nested dictionaries canonical, and reject duplicate keys everywhere.
+      if depth > 0, let previous, !previous.lexicographicallyPrecedes(key) { sortedNestedKeys = false }
       previous = key
       guard fields[key] == nil else { throw invalid }
       fields[key] = try value(depth: depth + 1, check: check)
@@ -128,6 +130,7 @@ struct TorrentMetadata: Sendable {
   let isPrivate: Bool
   let v2Hash: String?
   let hasV2PieceHashes: Bool
+  private let pieceLayerRange: Range<Int>
   let multi: Bool
   let trackers: [[String]]
   let rawInfo: Data
@@ -197,7 +200,7 @@ struct TorrentMetadata: Sendable {
     try walk(tree)
     guard next == real.count else { throw invalid }
     // BEP 9 transfers only info. Old jobs can also lack the layer dictionary.
-    if layers == nil && !required.isEmpty {
+    if layerMap.isEmpty && !required.isEmpty {
       guard allowMissingLayers else {
         throw TransferError("v2のピース層がありません。完全なhybridのTorrentファイルを指定してください。")
       }
@@ -293,12 +296,25 @@ struct TorrentMetadata: Sendable {
       files.contains(where: { !$0.padding })
     else { throw invalid }
     if info["meta version"] != nil {
-      guard info["meta version"]?.integer == 2, decoder.sortedKeys else { throw invalid }
+      guard info["meta version"]?.integer == 2, decoder.sortedNestedKeys else { throw invalid }
       hasV2PieceHashes = try Self.validateHybrid(
         info: info, layers: root["piece layers"], data: data, piece: piece, multi: isMulti,
         files: &files, allowMissingLayers: allowMissingLayers, check: check)
     } else {
       hasV2PieceHashes = false
+    }
+    if let layers = root["piece layers"] {
+      pieceLayerRange = layers.range
+    } else if info["meta version"] != nil && !hasV2PieceHashes {
+      // Preserve canonical order for a canonical outer dictionary.
+      let key = Data("piece layers".utf8)
+      var position = 1
+      for (name, field) in root.fields ?? [:] where name.lexicographicallyPrecedes(key) {
+        position = max(position, field.range.upperBound)
+      }
+      pieceLayerRange = position..<position
+    } else {
+      pieceLayerRange = 0..<0
     }
     let privateValue = info["private"]?.integer ?? 0
     guard info["private"] == nil || info["private"]?.integer == 0 || info["private"]?.integer == 1
@@ -322,6 +338,30 @@ struct TorrentMetadata: Sendable {
     self.multi = isMulti
     self.isPrivate = privateValue == 1
     self.trackers = tiers
+  }
+
+  // Import only the authenticated layer. Trackers (including private URLs),
+  // extensions, and the original byte representation of info stay untouched.
+  func supplement(_ existing: Data, from incoming: Data, check: BlockingIO.Check) throws -> Data? {
+    let old = try TorrentMetadata(existing, allowMissingLayers: true, check: check)
+    guard old.hash == hash, old.v2Hash == v2Hash, old.rawInfo == rawInfo else {
+      throw TransferError("追加済みのTorrentとInfoHashが一致しません。")
+    }
+    guard hasV2PieceHashes, !old.hasV2PieceHashes, !pieceLayerRange.isEmpty else { return nil }
+    let key = old.pieceLayerRange.isEmpty ? Data("12:piece layers".utf8) : Data()
+    guard existing.count - old.pieceLayerRange.count + key.count + pieceLayerRange.count <= Self.maxBytes
+    else { throw TransferError("ピース層の補完後にメタデータが32 MiBを超えます。") }
+    var merged = Data(existing)
+    guard incoming.startIndex == 0, pieceLayerRange.upperBound <= incoming.endIndex else {
+      throw TransferError("ピース層を読み取れません。")
+    }
+    merged.replaceSubrange(old.pieceLayerRange, with: key + incoming[pieceLayerRange])
+    // The combined outer fields and layer must still fit the decoder's
+    // node budget and describe exactly the original torrent on next launch.
+    let verified = try TorrentMetadata(merged, check: check)
+    guard verified.hasV2PieceHashes, verified.rawInfo == old.rawInfo, verified.trackers == old.trackers
+    else { throw TransferError("ピース層の補完結果を確認できません。") }
+    return merged
   }
 }
 
