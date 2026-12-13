@@ -10,6 +10,7 @@ struct FileTree: Sendable {
     let files: ArraySlice<TorrentFile>
     let name: String
     let bytes: Int64
+    let hasLaunchableName: Bool
   }
 
   // A folder is a contiguous range in the sorted files. A Fenwick tree
@@ -77,6 +78,16 @@ struct FileTree: Sendable {
 
   let files: [TorrentFile]
   private let positions: [Int: Int]
+  let launchablePathIDs: Set<Int>
+
+  // Only a name hint. An app or installer can itself be a directory.
+  static func isLaunchableName(_ name: String) -> Bool {
+    guard let dot = name.lastIndex(of: "."), dot != name.startIndex else { return false }
+    switch name[name.index(after: dot)...].lowercased() {
+    case "app", "pkg", "mpkg", "command", "scpt", "scptd": return true
+    default: return false
+    }
+  }
 
   init(_ files: [TorrentFile], check: () throws -> Void = {}) throws {
     var comparisons = 0
@@ -85,7 +96,16 @@ struct FileTree: Sendable {
       if comparisons.isMultiple(of: 2048) { try check() }
       return $0.components.lexicographicallyPrecedes($1.components)
     }
-    positions = Dictionary(uniqueKeysWithValues: self.files.enumerated().lazy.map { ($1.id, $0 + 1) })
+    var index: [Int: Int] = [:]
+    index.reserveCapacity(self.files.count)
+    var flagged: Set<Int> = []
+    for (i, file) in self.files.enumerated() {
+      if i.isMultiple(of: 128) { try check() }
+      index[file.id] = i + 1
+      if file.components.contains(where: Self.isLaunchableName) { flagged.insert(file.id) }
+    }
+    positions = index
+    launchablePathIDs = flagged
   }
 
   func rows(expanded: Set<String>, check: () throws -> Void = {}) throws -> [Row] {
@@ -97,7 +117,8 @@ struct FileTree: Sendable {
         let file = files[i]
         guard level + 1 < file.components.count else {
           result.append(Row(id: .file(file.id), depth: level - 1, files: files[i...i],
-            name: file.components.last ?? file.path, bytes: file.length))
+            name: file.components.last ?? file.path, bytes: file.length,
+            hasLaunchableName: launchablePathIDs.contains(file.id)))
           i += 1
           continue
         }
@@ -105,13 +126,15 @@ struct FileTree: Sendable {
         let path = file.components.prefix(level + 1).joined(separator: "/")
         var end = i
         var bytes: Int64 = 0
+        var flagged = false
         while end < range.upperBound, files[end].components[level] == name {
           if end.isMultiple(of: 128) { try check() }
           bytes += files[end].length
+          flagged = flagged || launchablePathIDs.contains(files[end].id)
           end += 1
         }
         result.append(Row(id: .folder(path), depth: level - 1, files: files[i..<end],
-          name: name, bytes: bytes))
+          name: name, bytes: bytes, hasLaunchableName: flagged))
         if expanded.contains(path) { try visit(i..<end, level + 1) }
         i = end
       }

@@ -141,11 +141,19 @@ struct FileSelectionSheet: View {
             .uiFont(.headline)
             .lineLimit(1)
             .truncationMode(.middle)
+            .help(Text(verbatim: metadata.name))
           Text(
             "\(metadata.isPrivate ? "Private Torrent" : "Public Torrent") · 全\(realFiles.count)件 · \(UIFormat.bytes(metadata.selectableBytes))"
           )
           .uiFont(.caption)
           .foregroundStyle(.secondary)
+          if !model.tree.launchablePathIDs.isEmpty || FileTree.isLaunchableName(outputName) {
+            HStack(spacing: 4) {
+              FileNameWarning()
+              Text("アプリなどの拡張子があります。開く前に配布元を確認してください。")
+            }
+            .uiFont(.caption)
+          }
         }
         Spacer()
       }
@@ -166,7 +174,7 @@ struct FileSelectionSheet: View {
             Image(systemName: "magnifyingglass")
               .foregroundStyle(.secondary)
               .uiFont(.caption)
-            TextField("ファイル名で絞り込み", text: $filterText)
+            TextField("ファイル名・フォルダ名で絞り込み", text: $filterText)
               .textFieldStyle(.plain)
               .uiFont(.callout)
             if !filterText.isEmpty {
@@ -177,7 +185,7 @@ struct FileSelectionSheet: View {
                   .foregroundStyle(.secondary)
               }
               .buttonStyle(.borderless)
-              .accessibilityLabel("ファイル名の絞り込みをクリア")
+              .accessibilityLabel("ファイルの絞り込みをクリア")
             }
           }
           .padding(.horizontal, 8)
@@ -228,6 +236,7 @@ struct FileSelectionSheet: View {
                       .truncationMode(.head)
                   }
                 }
+                if model.tree.launchablePathIDs.contains(file.id) { FileNameWarning() }
                 Spacer(minLength: 8)
                 Text(UIFormat.bytes(file.length))
                   .uiFont(.caption, monospacedDigit: true)
@@ -235,6 +244,7 @@ struct FileSelectionSheet: View {
               }
             }
             .toggleStyle(.checkbox)
+            .help(Text(verbatim: file.path))
           }
         }
       }

@@ -104,10 +104,28 @@ extension TransferChecks {
     try require(selection.count(in: nested[2]) == 0 && selection.count(in: top[0]) == 1
       && selection.count(in: top[1]) == 1 && selection.ids == [1, 2] && selection.bytes == 5,
       "filtered toggle out of sync with nested selection")
+    let names = try FileTree([
+      file(0, "Docs/manual.pdf.APP/Contents/Info.plist"), file(1, "Docs/demo.mp4.Command"),
+      file(2, "Archive/photos.tar.gz"), file(3, "Archive/tool.app.txt"),
+      file(4, "Install.Pkg"), file(5, "example.scpt"), file(6, "Archive/p.app", pad: true),
+      file(7, "Docs/manual.pdf")
+    ])
+    let collapsed = try names.rows(expanded: [])
+    let opened = try names.rows(expanded: ["T/Docs", "T/Docs/manual.pdf.APP", "T/Docs/manual.pdf.APP/Contents"])
+    try require(names.launchablePathIDs == [0, 1, 4, 5]
+      && collapsed.first(where: { $0.name == "Docs" })?.hasLaunchableName == true
+      && collapsed.first(where: { $0.name == "Archive" })?.hasLaunchableName == false
+      && opened.first(where: { $0.id == .file(0) })?.hasLaunchableName == true
+      && opened.first(where: { $0.id == .file(7) })?.hasLaunchableName == false,
+      "extension hints missed a package or flagged an unrelated file")
+    let single = TorrentFile(id: 0, components: ["report.pdf.app"], offset: 0, length: 1, padding: false)
+    let singleRows = try FileTree([single]).rows(expanded: [])
+    try require(singleRows.first?.hasLaunchableName == true, "single-file extension hint missing")
     let start = ContinuousClock.now
-    let large = try FileTree((0..<50_000).map { file($0, "Folder/\($0)") })
+    let large = try FileTree((0..<50_000).map { file($0, "Folder/\($0)" + ($0 == 49_999 ? ".pkg" : ".txt")) })
     let rows = try large.rows(expanded: ["T/Folder"])
-    try require(rows.count == 50_001, "lost tree children")
+    try require(rows.count == 50_001 && rows[0].hasLaunchableName
+      && large.launchablePathIDs == [49_999], "lost tree children or folder hint")
     var many = FileTree.Selection(tree: large, selected: Set(0..<50_000))
     for index in stride(from: 0, to: large.files.count, by: 2) {
       many.set(large.files[index], false)

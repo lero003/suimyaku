@@ -69,6 +69,15 @@ final class FileTreeModel {
   }
 }
 
+struct FileNameWarning: View {
+  var body: some View {
+    Image(systemName: "exclamationmark.triangle.fill")
+      .foregroundStyle(.orange)
+      .accessibilityLabel("アプリ、インストーラ、スクリプトの拡張子を含みます")
+      .help("開く前に配布元を確認してください。")
+  }
+}
+
 struct FileTreeList: View {
   let model: FileTreeModel
   let change: (ArraySlice<TorrentFile>, Bool) -> Void
@@ -101,6 +110,7 @@ struct FileTreeList: View {
             .uiFont(.callout)
           }
           .buttonStyle(.plain)
+          .help(Text(verbatim: path))
           .accessibilityLabel("\(row.name)を一括\(all ? "解除" : "選択")")
           .accessibilityValue("\(row.files.count)件中\(count)件選択")
         case .file(let id):
@@ -109,8 +119,10 @@ struct FileTreeList: View {
               .uiFont(.callout).lineLimit(1).truncationMode(.middle)
           }
           .toggleStyle(.checkbox)
+          .help(Text(verbatim: row.files.first?.path ?? row.name))
           .padding(.leading, 22)
         }
+        if row.hasLaunchableName { FileNameWarning() }
         Spacer(minLength: 4)
         Text(UIFormat.bytes(row.bytes)).uiFont(.caption, monospacedDigit: true).foregroundStyle(.secondary)
       }
