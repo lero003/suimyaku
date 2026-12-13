@@ -13,3 +13,8 @@ func SuimyakuProbeQueue(old, next PeerInfo, discovered, v2 bool) (PeerInfo, bool
 	next.suimyakuMergeQueued(old)
 	return next, next.suimyakuV2, next.suimyakuAlternate
 }
+
+func SuimyakuProbeRetry(p PeerInfo) PeerInfo {
+	p.suimyakuSetRetry()
+	return p
+}

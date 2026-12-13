@@ -95,7 +95,7 @@ def main():
         # Retain the swarm of origin through the existing dial path, including
         # MSE retries. Merge alternate routes only for actual tracker/DHT sightings.
         patch(engine / "peer-info.go", "cdc255a5e713c27e090812ac089cca8ca38b67e242ce1390e596f93396e9f0f4",
-              "type PeerInfo struct {", "type PeerInfo struct {\n\tsuimyakuV2, suimyakuDiscovered, suimyakuAlternate bool")
+              "type PeerInfo struct {", "type PeerInfo struct {\n\tsuimyakuV2, suimyakuDiscovered, suimyakuAlternate, suimyakuRetry bool")
         patch(engine / "client-tracker-announcer.go", "a180b04f51423eac0772ac4a34cbc2a98b8effaa741e0219cc664e55d6c42e05",
               "res.t.addPeers(peerInfos(nil).AppendFromTracker(res.resp.Peers))",
               """peers := peerInfos(nil).AppendFromTracker(res.resp.Peers)

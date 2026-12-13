@@ -81,11 +81,11 @@ func (t *Torrent) suimyakuMarkRoute(peers []PeerInfo, v2 bool) {
 }
 
 func (t *Torrent) suimyakuMergeDial(p PeerInfo) bool {
-	if !p.suimyakuDiscovered {
-		return false
-	}
 	for _, pending := range t.halfOpen[p.Addr.String()] {
-		if pending.suimyakuDiscovered && pending.suimyakuV2 != p.suimyakuV2 {
+		if pending.suimyakuRetry {
+			return true
+		}
+		if p.suimyakuDiscovered && pending.suimyakuDiscovered && pending.suimyakuV2 != p.suimyakuV2 {
 			pending.suimyakuAlternate = true
 			return true
 		}
@@ -96,10 +96,16 @@ func (t *Torrent) suimyakuMergeDial(p PeerInfo) bool {
 // Keep the first tracker or DHT route across a PEX refresh.
 // PEX contributes peer attributes, never evidence for another swarm.
 func (p *PeerInfo) suimyakuMergeQueued(old PeerInfo) bool {
-	if !old.suimyakuDiscovered || old.Addr.String() != p.Addr.String() {
+	if old.Addr.String() != p.Addr.String() {
 		return false
 	}
-	if !p.suimyakuDiscovered && p.Source != PeerSourcePex {
+	// Refresh attributes without losing the retry route or rearming it.
+	if old.suimyakuRetry {
+		p.suimyakuV2, p.suimyakuRetry = old.suimyakuV2, true
+		p.suimyakuAlternate, p.suimyakuDiscovered = false, false
+		return true
+	}
+	if !old.suimyakuDiscovered || (!p.suimyakuDiscovered && p.Source != PeerSourcePex) {
 		return false
 	}
 	p.suimyakuAlternate = old.suimyakuAlternate || (p.suimyakuDiscovered && p.suimyakuV2 != old.suimyakuV2)
@@ -114,7 +120,11 @@ func (t *Torrent) suimyakuRetryPeer(p PeerInfo) {
 	if t.closed.IsSet() || t.hasPeerConnForAddr(p.Addr) || t.connectingToPeerAddr(p.Addr.String()) {
 		return
 	}
-	p.suimyakuAlternate, p.suimyakuDiscovered = false, false
-	p.suimyakuV2 = !p.suimyakuV2
+	p.suimyakuSetRetry()
 	t.addPeer(p)
+}
+
+func (p *PeerInfo) suimyakuSetRetry() {
+	p.suimyakuAlternate, p.suimyakuDiscovered = false, false
+	p.suimyakuV2, p.suimyakuRetry = !p.suimyakuV2, true
 }

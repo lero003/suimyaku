@@ -73,6 +73,21 @@ func TestQueuedHybridPEX(t *testing.T) {
 			if v2 != strings.HasPrefix(routes, "2") || alternate != (len(routes) == 2) {
 				t.Fatal("wrong route or unauthorized alternate", v2, alternate)
 			}
+			if alternate {
+				wantV2 := !v2
+				old = torrent.SuimyakuProbeRetry(old)
+				for _, source := range "pp12p21" {
+					next := torrent.PeerInfo{Addr: addr, Source: torrent.PeerSourceTracker}
+					if source == 'p' {
+						next.Source = torrent.PeerSourcePex
+						next.SupportsEncryption = true
+					}
+					old, v2, alternate = torrent.SuimyakuProbeQueue(old, next, source != 'p', source == '2')
+					if v2 != wantV2 || alternate || old.Source != next.Source || old.SupportsEncryption != next.SupportsEncryption {
+						t.Fatal("lost or rearmed retry during refresh", v2, alternate)
+					}
+				}
+			}
 		})
 	}
 }
