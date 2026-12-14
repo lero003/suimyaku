@@ -1079,9 +1079,9 @@ struct TransfersView: View {
       Button(row.finderAction) { queue.revealInFinder(row.id) }
     }
     if row.canRevealStaging && !queue.needsMigration {
-      Button("StagingをFinderで表示") { queue.revealStagingInFinder(row.id) }
+      Button("StagingをFinderで表示（未検証）") { queue.revealStagingInFinder(row.id) }
         .disabled(queue.cleaningStaging)
-        .help("受信途中のデータです。移動・変更・削除すると再受信が必要になることがあります。")
+        .help("独立検証・検疫確認前の一時データです。直接開いたり、移動・変更・削除したりしないでください。")
     }
 
     Divider()

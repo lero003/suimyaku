@@ -1058,22 +1058,41 @@ final class TransferQueue {
     save()
     schedule()
   }
+  private func canShowStaging(_ id: UUID) -> Bool {
+    !Task.isCancelled && !terminating && !needsMigration && !cleaningStaging && job(id)?.canRevealStaging == true
+  }
+
   func revealStagingInFinder(_ id: UUID) {
     finderTask?.cancel()
-    guard !terminating, !needsMigration, !cleaningStaging, job(id)?.canRevealStaging == true else { return }
+    guard canShowStaging(id) else { return }
     finderTask = Task {
-      let folder = try? await BlockingIO.run { _ in
-        try StagingDirectory.existingPayload(in: TransferSession.shared, id: id)
-      }
-      guard !Task.isCancelled, !terminating, !cleaningStaging, job(id)?.canRevealStaging == true else { return }
-      guard let folder else {
-        notice = "この転送のStagingフォルダが見つからないか、アクセスできません。"
-        return
-      }
-      if !NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: folder.path) {
-        notice = "StagingフォルダをFinderで表示できませんでした。"
+      do {
+        let target = try await BlockingIO.run { _ in
+          try StagingDirectory.existingPayload(in: TransferSession.shared, id: id)
+        }
+        try await presentStaging(target) {
+          NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: $0.path)
+        }
+      } catch {
+        guard canShowStaging(id) else { return }
+        switch error {
+        case StagingDirectory.FinderError.missing:
+          notice = "受信フォルダはまだ作成されていないか、すでに整理されています。受信開始後にもう一度お試しください。"
+        case StagingDirectory.FinderError.changed:
+          notice = "受信フォルダが変わったため、Finderでの表示を中止しました。"
+        default:
+          notice = "この転送のStagingフォルダにアクセスできません。"
+        }
       }
     }
+  }
+
+  func presentStaging(_ target: StagingDirectory.FinderTarget, open: (URL) -> Bool) async throws {
+    guard canShowStaging(target.id) else { return }
+    defer { withExtendedLifetime(target) {} }
+    let folder = try await BlockingIO.run { _ in try target.revalidatedURL() }
+    guard canShowStaging(target.id) else { return }
+    if !open(folder) { notice = "StagingフォルダをFinderで表示できませんでした。" }
   }
 
   func revealInFinder(_ id: UUID, onFailure: (@MainActor () -> Void)? = nil) {

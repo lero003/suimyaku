@@ -7,6 +7,7 @@ extension TransferChecks {
     let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? fm.removeItem(at: dir) }
     try checkStagingFinder(dir.appendingPathComponent("finder"))
+    try checkFinderMetadata(dir.appendingPathComponent("metadata"))
     let old = dir.appendingPathComponent("legacy")
     let fresh = dir.appendingPathComponent("private")
     let id = UUID()
@@ -55,7 +56,7 @@ extension TransferChecks {
     var row = TransferJob(hash: "test", title: "fixture", phase: .downloading)
     let job = root.appendingPathComponent(row.id.uuidString.lowercased())
     let folder = job.appendingPathComponent("payload")
-    func lookup() throws -> URL { try StagingDirectory.existingPayload(in: root, id: row.id) }
+    func lookup() throws -> StagingDirectory.FinderTarget { try StagingDirectory.existingPayload(in: root, id: row.id) }
     try require(row.canRevealStaging, "missing active Staging menu")
     row.phase = .paused
     try require(row.canRevealStaging, "missing paused Staging menu")
@@ -71,7 +72,10 @@ extension TransferChecks {
     try expectError("accepted missing Staging") { _ = try lookup() }
     try require(!fm.fileExists(atPath: root.path), "created Staging on lookup")
     try fm.createDirectory(at: job, withIntermediateDirectories: true)
-    try expectError("accepted missing payload") { _ = try lookup() }
+    do {
+      _ = try lookup()
+      throw TransferError("accepted missing payload")
+    } catch StagingDirectory.FinderError.missing {}
     try require(!fm.fileExists(atPath: folder.path), "created payload on lookup")
     let other = root.appendingPathComponent(UUID().uuidString.lowercased())
     let otherFolder = other.appendingPathComponent("payload")
@@ -80,12 +84,68 @@ extension TransferChecks {
     try expectError("followed payload symlink") { _ = try lookup() }
     try fm.removeItem(at: folder)
     try fm.createDirectory(at: folder, withIntermediateDirectories: false)
-    try require(try lookup().path == folder.path, "wrong job or payload")
+    let original = try lookup()
+    try require(try original.revalidatedURL().path == folder.path, "wrong job or payload")
+    try fm.moveItem(at: folder, to: job.appendingPathComponent("moved"))
+    try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+    try expectError("opened replacement payload") { _ = try original.revalidatedURL() }
+    let prior = try lookup()
+    try fm.moveItem(at: job, to: root.appendingPathComponent("old"))
+    try fm.createDirectory(at: job, withIntermediateDirectories: false)
+    try fm.moveItem(at: root.appendingPathComponent("old/payload"), to: folder)
+    try expectError("opened a different job with original payload") { _ = try prior.revalidatedURL() }
     try fm.removeItem(at: job)
     try expectError("recreated removed job") { _ = try lookup() }
     try fm.createSymbolicLink(at: job, withDestinationURL: other)
     try expectError("followed job symlink") { _ = try lookup() }
     print("OK: Finder targets only existing job payloads, no creation, links, Magnet or saved jobs")
+  }
+
+  private static func checkFinderMetadata(_ root: URL) throws {
+    let fm = FileManager.default
+    let id = UUID()
+    let job = root.appendingPathComponent(id.uuidString.lowercased())
+    let payload = job.appendingPathComponent("payload")
+    let file = payload.appendingPathComponent(String(repeating: "a", count: 64))
+    let metadata = payload.appendingPathComponent(".DS_Store")
+    let outside = root.appendingPathComponent("outside")
+    let data = Data(repeating: 1, count: 4096)
+    try fm.createDirectory(at: payload, withIntermediateDirectories: true)
+    try data.write(to: file)
+    try data.write(to: outside)
+    func measure() throws -> StagingDirectory.Usage {
+      let rows = try StagingDirectory.usage(in: root, check: {})
+      guard rows.count == 1, rows[0].id == id else { throw ProbeError.staging }
+      return rows[0]
+    }
+    func reject(_ url: URL) throws {
+      let row = try measure()
+      try require(!row.recognized, "unexpected Finder entry accepted")
+      try expectError("discarded unknown file") { try StagingDirectory.discard(row, in: root, protected: []) }
+      try fm.removeItem(at: url)
+    }
+    try fm.createSymbolicLink(at: metadata, withDestinationURL: outside)
+    try reject(metadata)
+    try fm.linkItem(at: outside, to: metadata)
+    try reject(metadata)
+    try fm.createDirectory(at: metadata, withIntermediateDirectories: false)
+    try reject(metadata)
+    let stray = payload.appendingPathComponent(".DS_Store.backup")
+    try data.write(to: stray)
+    try reject(stray)
+    let before = try measure()
+    try data.write(to: job.appendingPathComponent(".DS_Store"))
+    try data.write(to: metadata)
+    let row = try measure()
+    try require(row.recognized && row.files == 1 && row.bytes > before.bytes, "Finder metadata accounting")
+    try expectError("deleted active job") { try StagingDirectory.discard(row, in: root, protected: [id]) }
+    try fm.moveItem(at: metadata, to: root.appendingPathComponent("prior"))
+    try data.write(to: metadata)
+    try expectError("deleted replaced metadata") { try StagingDirectory.discard(row, in: root, protected: []) }
+    try require(try Data(contentsOf: file) == data, "stale confirmation removed payload")
+    try StagingDirectory.discard(measure(), in: root, protected: [])
+    try require(try !fm.fileExists(atPath: job.path) && Data(contentsOf: outside) == data, "unsafe cleanup")
+    print("OK: Finder metadata accounting, orphan cleanup, protected jobs, stale confirmation and links")
   }
 
   // Opt-in disk benchmark. Prepare distinct files, then recheck through

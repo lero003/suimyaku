@@ -203,8 +203,12 @@ import os
       "queue priority or concurrency")
     let occupied = output.appendingPathComponent("hybrid")
     try Data("existing".utf8).write(to: occupied, options: .withoutOverwriting)
+    let pendingPause = try StagingDirectory.existingPayload(in: TransferSession.shared, id: id)
     queue.pause(id)
     try await wait(queue, id: id) { _ in !queue.isRunning(id) }
+    var opened: [URL] = []
+    try await queue.presentStaging(pendingPause) { opened.append($0); return true }
+    try require(opened.map(\.path) == [payload.path], "pause changed Finder target")
     try await wait(queue, id: next) { $0.phase == .failed && !queue.isRunning(next) }
     queue = nil
     queue = TransferQueue(root: journal)
@@ -217,6 +221,7 @@ import os
     try require(stopped.failureStage == .checkingName && stopped.canRenameAfterConflict
       && stopped.message?.contains("保持") == true && stopped.message?.contains("errno") == false
       && stopped.diagnosticText.contains("export.check-name"), "lost name conflict on restart")
+    let pendingCompletion = try StagingDirectory.existingPayload(in: TransferSession.shared, id: next)
     try await queue.configure(next, metadata: hybridMeta, selection: [0], folder: output,
       up: 0, down: 0, outputName: "hybrid-renamed")
     try require(queue.job(next)?.readyToExport == true && queue.job(next)?.failureStage == nil,
@@ -238,7 +243,11 @@ import os
     queue.start(next)
     try require(
       queue.job(next)?.phase == .complete && !queue.isRunning(next), "restarted complete job")
+    try await queue.presentStaging(pendingCompletion) { opened.append($0); return true }
     try await queue.remove(next, staging: true)
+    try await queue.presentStaging(pendingCompletion) { opened.append($0); return true }
+    try require(opened.count == 1, "opened completed or removed job")
+    print("OK: pending Finder request survives pause, stops at completion and removal")
     // Open a fresh queue to check persisted pause and orphaned private snapshot recovery.
     let orphan = journal.appendingPathComponent("verify-" + UUID().uuidString)
     try fm.createDirectory(at: orphan, withIntermediateDirectories: false)
@@ -406,10 +415,22 @@ import os
     try queue.applySettings(settings)
     try require(queue.limits(for: id) == WorkerLimits(down: 0, up: 0), "unlimited reset")
     try await wait(queue, id: id) { _ in (queue.speeds[id]?.samples.last?.id ?? 0) >= beforeReset + 2 }
+    // Simulate an external move during a real, peerless receive session.
+    let moved = root.appendingPathComponent("moved-source")
+    let neighbor = payload.appendingPathComponent(m.files[0].storageName)
+    try fm.moveItem(at: neighbor, to: moved)
     queue.pause(id)
     try await wait(queue, id: id) { _ in !queue.isRunning(id) }
     try require(queue.speeds[id] == nil, "stale speed series")
     try members[1].1.write(to: selectedSource)
+    queue.rehash(id)
+    try await wait(queue, id: id) { $0.phase == .paused && !queue.isRunning(id) }
+    try require(try queue.job(id)?.completed == 2 && queue.job(id)?.readyToExport != true
+      && !fm.fileExists(atPath: published.path) && Data(contentsOf: moved) == members[0].1,
+      "moved boundary published or lost")
+    try members[0].1.write(to: neighbor)
+    print("OK: moved live boundary detected on rehash, original retained, publication blocked")
+    try Data("Finder".utf8).write(to: payload.appendingPathComponent(".DS_Store"))
     try require(chmod(selectedSource.path, 0o600) == 0, "staging mode")
     try require(try Data(contentsOf: selectedSource) == members[1].1, "fixture restoration failed")
     try require(savedEvents == 0, "save event before verification and publication")

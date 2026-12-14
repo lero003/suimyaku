@@ -30,21 +30,40 @@ final class StagingDirectory {
     return fstat(parent, &root) == 0 && fstat(child, &job) == 0 && root.st_dev == job.st_dev
   }
 
+  enum FinderError: Error { case missing, changed }
+
+  // Pin all three directories until the handoff. Finder still resolves a path,
+  // so a rename after our final check cannot be excluded.
+  struct FinderTarget: Sendable {
+    fileprivate let shared: URL
+    let id: UUID
+    fileprivate let root, job, payload: FileHandle
+
+    func revalidatedURL() throws -> URL {
+      let current = try existingPayload(in: shared, id: id)
+      for (before, after) in [(root, current.root), (job, current.job), (payload, current.payload)] {
+        var a = stat(), b = stat()
+        guard fstat(before.fileDescriptor, &a) == 0, fstat(after.fileDescriptor, &b) == 0,
+          a.st_dev == b.st_dev, a.st_ino == b.st_ino else { throw FinderError.changed }
+      }
+      return shared.appendingPathComponent(id.uuidString.lowercased(), isDirectory: true)
+        .appendingPathComponent("payload", isDirectory: true)
+    }
+  }
+
   // Finder lookups must never create a missing job or inspect individual files.
-  static func existingPayload(in shared: URL, id: UUID) throws -> URL {
-    let root = open(shared.path, flags)
-    guard root >= 0 else { throw ProbeError.staging }
-    defer { close(root) }
-    let name = id.uuidString.lowercased()
-    let job = openat(root, name, flags)
-    guard job >= 0 else { throw ProbeError.staging }
-    defer { close(job) }
-    guard sameVolume(root, job) else { throw ProbeError.staging }
-    let payload = openat(job, "payload", flags)
-    guard payload >= 0 else { throw ProbeError.staging }
-    defer { close(payload) }
-    guard sameVolume(job, payload) else { throw ProbeError.staging }
-    return shared.appendingPathComponent(name, isDirectory: true).appendingPathComponent("payload", isDirectory: true)
+  static func existingPayload(in shared: URL, id: UUID) throws -> FinderTarget {
+    func directory(_ fd: Int32) throws -> FileHandle {
+      if fd < 0 && errno == ENOENT { throw FinderError.missing }
+      guard fd >= 0 else { throw ProbeError.staging }
+      return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+    let root = try directory(open(shared.path, flags))
+    let job = try directory(openat(root.fileDescriptor, id.uuidString.lowercased(), flags))
+    guard sameVolume(root.fileDescriptor, job.fileDescriptor) else { throw ProbeError.staging }
+    let payload = try directory(openat(job.fileDescriptor, "payload", flags))
+    guard sameVolume(job.fileDescriptor, payload.fileDescriptor) else { throw ProbeError.staging }
+    return FinderTarget(shared: shared, id: id, root: root, job: job, payload: payload)
   }
 
   func openPayload() throws -> FileHandle {
@@ -156,7 +175,7 @@ final class StagingDirectory {
       defer { withExtendedLifetime(job) {} }
       guard sameVolume(source, child) else { result.unknown.insert(id); continue }
       try job.removeLegacyInputs()
-      let row = try job.measure(id: id, check: check)
+      let row = try job.measure(id: id, allowFinderMetadata: false, check: check)
       var state = stat()
       guard row.recognized, fstatat(source, name, &state, AT_SYMLINK_NOFOLLOW) == 0,
         state.st_mode & S_IFMT == S_IFDIR, state.st_ino == row.inode
@@ -194,6 +213,7 @@ final class StagingDirectory {
     let bytes: Int64
     let files: Int
     let recognized: Bool
+    let jobMetadata, payloadMetadata: ino_t?
   }
 
   static func usage(in shared: URL, check: BlockingIO.Check) throws -> [Usage] {
@@ -205,15 +225,29 @@ final class StagingDirectory {
     return rows.sorted { $0.bytes > $1.bytes }
   }
 
-  private func measure(id: UUID, check: BlockingIO.Check) throws -> Usage {
+  // Only the exact Finder filename is allowed, never a wildcard for hidden files.
+  private static func finderMetadata(in parent: Int32, device: dev_t) -> stat? {
+    var st = stat()
+    guard fstatat(parent, ".DS_Store", &st, AT_SYMLINK_NOFOLLOW) == 0,
+      st.st_mode & S_IFMT == S_IFREG, st.st_nlink == 1, st.st_dev == device, st.st_uid == getuid()
+    else { return nil }
+    return st
+  }
+
+  private func measure(id: UUID, allowFinderMetadata: Bool = true, check: BlockingIO.Check) throws -> Usage {
     var directory = stat()
     guard fstat(fd, &directory) == 0 else { throw ProbeError.staging }
     var known = true
     var count = 0
     var bytes: Int64 = 0
-    var payloadInode: ino_t?
+    var payloadInode, jobMetadata, payloadMetadata: ino_t?
     try Self.eachName(in: fd) { name in
       try check()
+      if allowFinderMetadata, name == ".DS_Store", let st = Self.finderMetadata(in: fd, device: directory.st_dev) {
+        jobMetadata = st.st_ino
+        bytes += st.st_blocks * 512
+        return
+      }
       guard name == "payload" else { known = false; return }
       let payload = openat(fd, name, Self.flags)
       guard payload >= 0 else { known = false; return }
@@ -227,6 +261,12 @@ final class StagingDirectory {
       try Self.eachName(in: payload) { file in
         try check()
         var st = stat()
+        if allowFinderMetadata, file == ".DS_Store",
+          let metadata = Self.finderMetadata(in: payload, device: directory.st_dev) {
+          payloadMetadata = metadata.st_ino
+          bytes += metadata.st_blocks * 512
+          return
+        }
         guard Self.isStorageName(file),
           fstatat(payload, file, &st, AT_SYMLINK_NOFOLLOW) == 0,
           st.st_mode & S_IFMT == S_IFREG, st.st_nlink == 1, st.st_dev == directory.st_dev
@@ -237,7 +277,8 @@ final class StagingDirectory {
     }
     return Usage(
       id: id, inode: directory.st_ino, payloadInode: payloadInode,
-      bytes: bytes, files: count, recognized: known)
+      bytes: bytes, files: count, recognized: known,
+      jobMetadata: jobMetadata, payloadMetadata: payloadMetadata)
   }
 
   private static func isStorageName(_ name: String) -> Bool {
@@ -259,6 +300,12 @@ final class StagingDirectory {
     guard sameVolume(root, child), try job.measure(id: row.id, check: {}) == row else {
       throw ProbeError.staging
     }
+    func removeMetadata(in parent: Int32, expected: ino_t?) throws {
+      guard let expected else { return }
+      var st = stat()
+      guard fstat(parent, &st) == 0, finderMetadata(in: parent, device: st.st_dev)?.st_ino == expected,
+        unlinkat(parent, ".DS_Store", 0) == 0 else { throw ProbeError.staging }
+    }
     if let inode = row.payloadInode {
       let payload = openat(child, "payload", flags)
       guard payload >= 0 else { throw ProbeError.staging }
@@ -267,15 +314,18 @@ final class StagingDirectory {
       guard fstat(payload, &st) == 0, st.st_ino == inode else { throw ProbeError.staging }
       var names: [String] = []
       try eachName(in: payload) { file in
+        if file == ".DS_Store", row.payloadMetadata != nil { return }
         guard isStorageName(file) else { throw ProbeError.staging }
         names.append(file)
       }
       guard names.count == row.files else { throw ProbeError.staging }
+      try removeMetadata(in: payload, expected: row.payloadMetadata)
       for file in names {
         guard unlinkat(payload, file, 0) == 0 else { throw ProbeError.staging }
       }
       guard unlinkat(child, "payload", AT_REMOVEDIR) == 0 else { throw ProbeError.staging }
     }
+    try removeMetadata(in: child, expected: row.jobMetadata)
     guard unlinkat(root, name, AT_REMOVEDIR) == 0 else { throw ProbeError.staging }
   }
 }
