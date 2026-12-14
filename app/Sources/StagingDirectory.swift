@@ -285,6 +285,10 @@ final class StagingDirectory {
     name.utf8.count == 64 && name.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
   }
 
+  #if SUIMYAKU_CHECKS
+    @TaskLocal static var beforeRemovingPayload: (@Sendable () throws -> Void)?
+  #endif
+
   // Recheck both directory identities after confirmation. Never recursively
   // delete an unexpected file, a symlink target, or another job's directory.
   static func discard(_ row: Usage, in shared: URL, protected: Set<UUID>) throws {
@@ -323,6 +327,9 @@ final class StagingDirectory {
       for file in names {
         guard unlinkat(payload, file, 0) == 0 else { throw ProbeError.staging }
       }
+      #if SUIMYAKU_CHECKS
+        try beforeRemovingPayload?()
+      #endif
       guard unlinkat(child, "payload", AT_REMOVEDIR) == 0 else { throw ProbeError.staging }
     }
     try removeMetadata(in: child, expected: row.jobMetadata)

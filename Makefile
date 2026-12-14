@@ -79,7 +79,7 @@ $(ICON): assets/Suimyaku.png
 	iconutil -c icns .build/Suimyaku.iconset -o "$@"
 	rm -rf .build/Suimyaku.iconset
 
-$(WORKER): $(GO_SRC) worker/go.mod worker/go.sum scripts/worker-go.py scripts/torrent-window.go scripts/torrent-hybrid.go Makefile
+$(WORKER): $(GO_SRC) worker/go.mod worker/go.sum scripts/worker-go.py scripts/torrent-window.go scripts/torrent-hybrid.go scripts/torrent-upload.go Makefile
 	mkdir -p "$(@D)"
 	python3 scripts/worker-go.py "$(GO)" build -trimpath -tags "$(GO_TAGS)" -o "$(abspath $@)" ./cmd/suimyaku-worker
 
@@ -92,6 +92,7 @@ $(MAIN): Makefile $(SWIFT_HEADER) $(SWIFT)
 	xcrun swiftc -swift-version 6 -import-objc-header "$(SWIFT_HEADER)" -target $$(uname -m)-apple-macos26.0 $(SWIFT_FLAGS) -parse-as-library $(SWIFT) -o "$@"
 
 test:
+	python3 -B tests/test_observe.py
 	python3 -B scripts/benchmark/test_split.py
 	python3 scripts/worker-go.py "$(GO)" test -tags nowebtorrent ./...
 	python3 scripts/worker-go.py "$(GO)" test -tags "nowebtorrent suimyaku_probe" ./...
@@ -193,3 +194,11 @@ selection-checks:
 	mkdir -p .build/ui-tests
 	xcrun swiftc -swift-version 6 -import-objc-header "$(SWIFT_HEADER)" -target $$(uname -m)-apple-macos26.0 -parse-as-library $(filter-out app/Sources/SuimyakuApp.swift,$(SWIFT)) tests/ui/Selection.swift -o .build/ui-tests/selection
 	.build/ui-tests/selection
+
+.PHONY: journal-trial
+journal-trial: .build/journal-trial
+	.build/journal-trial
+
+.build/journal-trial: $(CHECK_SRC) $(SWIFT_HEADER) scripts/benchmark/Journal.swift Makefile
+	mkdir -p .build
+	xcrun swiftc -O -swift-version 6 -import-objc-header "$(SWIFT_HEADER)" -target $$(uname -m)-apple-macos26.0 -parse-as-library $(CHECK_SRC) scripts/benchmark/Journal.swift -o $@

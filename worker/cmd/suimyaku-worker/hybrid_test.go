@@ -32,7 +32,7 @@ import (
 // A tracker result alone doesn't prove that the client actually speaks to
 // the corresponding swarm. This peer rejects a wrong initial wire hash.
 func TestHybridSwarm(t *testing.T) {
-	for _, route := range []string{"v1", "v2", "both", "upgrade", "no-layers", "conflict", "reverse", "corrupt", "mse-enabled", "mse-required"} {
+	for _, route := range []string{"staging-edit", "v1", "v2", "both", "upgrade", "no-layers", "conflict", "reverse", "corrupt", "mse-enabled", "mse-required"} {
 		t.Run(route, func(t *testing.T) { checkHybridSwarm(t, route) })
 	}
 }
@@ -204,6 +204,12 @@ func checkHybridSwarm(t *testing.T, route string) {
 		if err := json.Unmarshal(line, &status); err != nil {
 			t.Fatal(err)
 		}
+		if route == "staging-edit" && sent {
+			if status.Result != "stagingChanged" || status.Uploaded != 0 {
+				t.Fatal("expected worker stop after rejection", status.Result, status.Uploaded)
+			}
+			return
+		}
 		if status.Result == "ready" || status.Result == "hybridMismatch" {
 			if !sent || (status.Result == "hybridMismatch") != conflict {
 				t.Fatal(status.Result)
@@ -323,7 +329,31 @@ func checkHybridSwarm(t *testing.T, route string) {
 				}
 			}
 			decoder := pp.Decoder{R: bufio.NewReader(wire), MaxLength: 1 << 20}
-			for {
+			if route == "staging-edit" {
+				// Corrupt the other half of this already verified piece. A block-only
+				// check would still return bytes rather than stop the worker.
+				if _, err := out.WriteAt([]byte{payload[20000] ^ 1}, 20000); err != nil {
+					t.Fatal(err)
+				}
+				sendFixture(t, c, pp.Message{Type: pp.Interested})
+				requested := false
+				for !sent {
+					var reply pp.Message
+					if err := decoder.Decode(&reply); err != nil {
+						t.Fatal(err)
+					}
+					switch reply.Type {
+					case pp.Unchoke:
+						sendFixture(t, c, pp.Message{Type: pp.Request, Length: 16384})
+						requested = true
+					case pp.Piece:
+						t.Fatal("worker served changed piece")
+					case pp.Choke, pp.Reject:
+						sent = requested
+					}
+				}
+			}
+			for !sent {
 				var m pp.Message
 				if err := decoder.Decode(&m); err != nil {
 					t.Fatal(err)

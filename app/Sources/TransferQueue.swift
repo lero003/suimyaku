@@ -16,7 +16,7 @@ enum JobPhase: String, Codable {
   case failed = "停止"
 }
 
-struct TransferJob: Identifiable, Codable, Sendable {
+struct TransferJob: Identifiable, Codable, Sendable, Equatable {
   var id = UUID()
   // A btmh-only Magnet retains its 256-bit pin when it resolves to a
   // hybrid and adopts the same canonical key as an imported .torrent.

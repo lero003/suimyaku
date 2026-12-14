@@ -304,6 +304,32 @@ extension TransferChecks {
     job.phase = .paused
     let stopped = Journal(jobs: [job], settings: QueueSettings(), pendingRemovals: nil,
       active: nil, privateStaging: true, history: nil)
+    func inode() throws -> ino_t {
+      var st = stat()
+      guard lstat(file.path, &st) == 0 else { throw ProbeError.staging }
+      return st.st_ino
+    }
+    try writer.commit(progress)
+    let initial = try inode()
+    try await writer.progress(progress)
+    try require(try inode() == initial, "unchanged progress replaced journal")
+    try writer.commit(progress)
+    try require(try inode() != initial, "explicit checkpoint skipped")
+    try Data().write(to: file, options: .atomic)
+    try await writer.progress(progress)
+    try require(try JSONDecoder().decode(Journal.self, from: Data(contentsOf: file)) == progress,
+      "replaced journal not restored")
+    var metrics = TransferMetrics()
+    metrics.exportStage = .readingBack
+    metrics.verification = 0.5
+    let changed = Journal(jobs: progress.jobs, settings: progress.settings, pendingRemovals: nil,
+      active: [ActiveTransfer(id: job.id, metrics: metrics)], privateStaging: true, history: nil)
+    try await writer.progress(changed)
+    try await writer.progress(changed)
+    let crash = try JSONDecoder().decode(Journal.self, from: Data(contentsOf: file))
+    var interrupted = crash.jobs[0]
+    try require(crash == changed && interrupted.interruptIfActive(crash.active?.first)
+      && interrupted.diagnosticText.contains("50%"), "lost recovery context")
     // The next MainActor turn commits a pause while progress is on the writer.
     let finalCommit = Task { @MainActor in try writer.commit(stopped) }
     try await writer.progress(progress)
@@ -317,8 +343,11 @@ extension TransferChecks {
       throw TransferError("failed journal write reported success")
     } catch is OperationFailure {}
     try fm.removeItem(at: file)
+    try await writer.progress(progress)
+    try require(try JSONDecoder().decode(Journal.self, from: Data(contentsOf: file)) == progress,
+      "failed progress suppressed retry")
     try writer.commit(stopped)
-    print("OK: progress ordered before stop, journal failure and retry")
+    print("OK: unchanged progress skipped, active recovery, forced commits, progress ordered before stop, journal failure and retry")
   }
 
   @MainActor static func journalTrial() async throws {

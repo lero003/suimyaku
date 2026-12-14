@@ -2,7 +2,7 @@ import Foundation
 
 // A checkpoint describes the last operation, never the torrent, URL, or path.
 // Old queue journals have no active list and retain their original recovery rules.
-struct ActiveTransfer: Codable, Sendable {
+struct ActiveTransfer: Codable, Sendable, Equatable {
   let id: UUID
   let stage: String?
   let percent: Int?

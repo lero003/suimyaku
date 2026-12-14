@@ -12,7 +12,7 @@ extension FileHandle {
   }
 }
 
-struct FileIdentity: Codable, Sendable {
+struct FileIdentity: Codable, Sendable, Equatable {
   // device is retained to read receipts written before volume IDs were recorded.
   private let device: dev_t
   private let volumeUUID: UUID?

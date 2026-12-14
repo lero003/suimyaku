@@ -177,6 +177,7 @@ enum TransferSession {
           try checkMetadataWait(started.duration(to: .now), status: reply.result)
         }
         switch reply.result {
+        case "stagingChanged": throw VerifiedExport.stagingChanged
         case "seedChanged": throw TransferError("保存済みデータを検証できないためシードを停止しました。")
         case "resolved", "ready", "receiving", "metadata", "checking", "checked", "retryTracker", "seeding":
           guard reply.result == "retryTracker" || (reply.result == "seeding") == (seed != nil)

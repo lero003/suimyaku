@@ -43,7 +43,7 @@ private struct StagingView: View {
         Spacer()
         Text(UIFormat.bytes(bytes)).monospacedDigit()
       }
-      Text("一覧から削除したジョブの受信データだけを整理できます。保存先のファイルは残ります。")
+      Text("一覧から削除したジョブの受信データだけを整理できます。保存先のファイルは残ります。\nStagingは検証・検疫確認前です。直接開いたり、移動・変更・削除したりしないでください。")
         .uiFont(.caption).foregroundStyle(.secondary)
       Group {
         if let entries {
@@ -127,7 +127,9 @@ private struct StagingView: View {
         try await queue.discardStaging(item)
         await refresh()
       } catch {
-        self.error = "削除できませんでした。使用量を更新して対象を確認してください。"
+        // A metadata race can leave a partially removed job. Require fresh confirmation.
+        await refresh()
+        if self.error == nil { self.error = "整理を完了できませんでした。残っている項目を確認して再試行してください。" }
       }
     }
   }

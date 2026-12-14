@@ -6,8 +6,10 @@ import Foundation
 enum VerifiedExport {
   private static let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
   private struct StagingIntegrityFailure: LocalizedError {
-    var errorDescription: String? { "受信データが不足しているか、検証中に変更されました。" }
+    var errorDescription: String? = "受信データが不足しているか、検証中に変更されました。"
   }
+  static let stagingChanged: any LocalizedError = StagingIntegrityFailure(
+    errorDescription: "送信前の検証で受信データを確認できなかったため、転送を停止しました。再開すると受信済みのデータを再検証します。")
   private static let missing = StagingIntegrityFailure()
   static func requiresStagingRecheck(_ error: Error) -> Bool {
     error is StagingIntegrityFailure

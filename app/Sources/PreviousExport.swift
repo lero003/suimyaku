@@ -3,7 +3,7 @@ import Foundation
 
 /// Keep the prior authority and identities across a destination change. The new
 /// receipt will replace the old one even if the old drive is currently offline.
-struct PreviousExport: Codable, Sendable {
+struct PreviousExport: Codable, Sendable, Equatable {
   static let pendingMessage = "保存済みです。以前の保存先の一時データを整理できませんでした。元のドライブを接続し、再ハッシュで再試行できます。"
   let token: UUID
   private let bookmark: Data

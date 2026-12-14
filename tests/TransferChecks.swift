@@ -210,6 +210,7 @@ import os
     try await queue.presentStaging(pendingPause) { opened.append($0); return true }
     try require(opened.map(\.path) == [payload.path], "pause changed Finder target")
     try await wait(queue, id: next) { $0.phase == .failed && !queue.isRunning(next) }
+    try await checkFinderRelease(queue, id: id, payload: payload)
     queue = nil
     queue = TransferQueue(root: journal)
     queue.load()

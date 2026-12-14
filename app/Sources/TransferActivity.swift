@@ -1,7 +1,7 @@
 import Foundation
 
 // Persist only what is shown in the history. No URLs, hashes or bookmarks.
-struct DownloadRecord: Codable, Identifiable, Sendable {
+struct DownloadRecord: Codable, Identifiable, Sendable, Equatable {
   let id: UUID
   let name: String
   let finished: Date

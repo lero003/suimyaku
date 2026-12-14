@@ -91,7 +91,7 @@ def main():
 			if numPieces > maxInfoPieces {"""))
         patch(engine / "config.go", "9e3d4809ff869304e610f3781e969366977899d93adda8a31669e9d476616148",
               "MaxUnverifiedBytes int64",
-              "MaxUnverifiedBytes int64\n\tSuimyakuPipeline bool\n\tSuimyakuIdle chan<- struct{}\n\tSuimyakuV1Only bool\n\tSuimyakuHybridMismatch func()")
+              "MaxUnverifiedBytes int64\n\tSuimyakuPipeline bool\n\tSuimyakuIdle chan<- struct{}\n\tSuimyakuV1Only bool\n\tSuimyakuHybridMismatch func()\n\tSuimyakuUploadFailed func()")
         # Retain the swarm of origin through the existing dial path, including
         # MSE retries. Merge alternate routes only for actual tracker/DHT sightings.
         patch(engine / "peer-info.go", "cdc255a5e713c27e090812ac089cca8ca38b67e242ce1390e596f93396e9f0f4",
@@ -121,6 +121,7 @@ def main():
 	}"""))
         patch(engine / "torrent.go", "ea6aeddee3aea25f1130b57ccdb60f158e78f4e0504f4ab1bf8848ed550fa80d",
               "t.onPieceCompleted(piece)", "t.onPieceCompleted(piece)\n\t\tt.suimyakuNotifyIdle()",
+              ("storageLock sync.RWMutex", "storageLock sync.RWMutex\n\tsuimyakuUpload suimyakuUpload"),
               ("if replaced, ok := t.peers.AddReturningReplacedPeer(p); ok {", """if t.suimyakuMergeDial(p) {
 		return false
 	}
@@ -144,9 +145,16 @@ def main():
 		}
 		// Does the backend want to do its own hashing?"""))
         shutil.copyfile(ROOT / "scripts/torrent-hybrid.go", engine / "suimyaku_hybrid.go")
+        shutil.copyfile(ROOT / "scripts/torrent-upload.go", engine / "suimyaku_upload.go")
         patch(engine / "peerconn.go", "9755ce4e6889097f7ccf0c9b419e36207b095180f3ad76e16ccb1b07a73a0841",
               'if c.isLowOnRequests() {\n\t\t\t\tc.onNeedUpdateRequests("Peer.receiveChunk deleted request")',
-              'if c.isLowOnRequests() || (requested && c.suimyakuRefill()) {\n\t\t\t\tc.onNeedUpdateRequests("Peer.receiveChunk deleted request")')
+              'if c.isLowOnRequests() || (requested && c.suimyakuRefill()) {\n\t\t\t\tc.onNeedUpdateRequests("Peer.receiveChunk deleted request")',
+              ("n, err := c.t.readAt(b, p.Offset()+int64(r.Begin))", """var n int
+	if c.t.cl.config.SuimyakuUploadFailed != nil {
+		n, err = c.t.suimyakuReadUpload(b, int(r.Index), r.Begin.Int())
+	} else {
+		n, err = c.t.readAt(b, p.Offset()+int64(r.Begin))
+	}"""))
         # Only extend the candidate scan. Keep storage, hash and actual block
         # accounting intact, and bound extra work under the client lock.
         scan = "for item := range pro.tree.Scan {"

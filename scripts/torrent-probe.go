@@ -18,3 +18,7 @@ func SuimyakuProbeRetry(p PeerInfo) PeerInfo {
 	p.suimyakuSetRetry()
 	return p
 }
+
+func (t *Torrent) SuimyakuProbeUpload(dst []byte, piece, begin int) (int, error) {
+	return t.suimyakuReadUpload(dst, piece, begin)
+}

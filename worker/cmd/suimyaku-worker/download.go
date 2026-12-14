@@ -364,7 +364,10 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		status.TrackerHost = u.Hostname()
 	}
 	cfg := torrent.NewDefaultClientConfig()
-	var mismatch atomic.Bool
+	var mismatch, uploadFailed atomic.Bool
+	if !metadataOnly && !checkOnly && !input.seed {
+		cfg.SuimyakuUploadFailed = func() { uploadFailed.Store(true) }
+	}
 	cfg.SuimyakuV1Only = !dual && !pure
 	if dual {
 		cfg.SuimyakuHybridMismatch = func() { mismatch.Store(true) }
@@ -415,6 +418,9 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		}
 	}
 	rotate := func() error {
+		if uploadFailed.Load() {
+			return failed("stagingChanged")
+		}
 		if attempt+1 >= len(candidates) {
 			return failed("trackerFailed")
 		}
@@ -722,6 +728,9 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 		startDownload()
 	}
 	for {
+		if uploadFailed.Load() {
+			return failed("stagingChanged")
+		}
 		if spaceStopped {
 			return failed("space")
 		}
@@ -790,6 +799,9 @@ func downloadAttempt(ctx context.Context, id, job string, ops <-chan request, co
 			t.DisallowDataDownload()
 			if err := t.CloseWriters(); err != nil {
 				return failed("storage")
+			}
+			if uploadFailed.Load() {
+				return failed("stagingChanged")
 			}
 			status.Result = "ready"
 			return send()

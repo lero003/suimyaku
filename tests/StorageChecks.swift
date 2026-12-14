@@ -51,6 +51,35 @@ extension TransferChecks {
     print("OK: boundary FD grants, migration, no overwrite, ten journal commits in \(start.duration(to: .now))")
   }
 
+  @MainActor static func checkFinderRelease(_ queue: TransferQueue, id: UUID, payload: URL) async throws {
+    let root = try TransferSession.shared
+    let folders = try [root, payload.deletingLastPathComponent(), payload].map { url in
+      var st = stat()
+      guard stat(url.path, &st) == 0 else { throw ProbeError.staging }
+      return st
+    }
+    func pinned() -> Int {
+      var st = stat()
+      return (0..<getdtablesize()).count { fd in
+        fstat(fd, &st) == 0 && folders.contains { $0.st_dev == st.st_dev && $0.st_ino == st.st_ino }
+      }
+    }
+    let before = pinned()
+    for i in 0..<64 {
+      let task = Task { @MainActor in
+        let target = try StagingDirectory.existingPayload(in: root, id: id)
+        var opened = false
+        try await queue.presentStaging(target) { _ in opened = true; return true }
+        return opened
+      }
+      if i.isMultiple(of: 2) { task.cancel() }
+      let opened = try await task.value
+      try require(opened == !i.isMultiple(of: 2), "cancelled Finder handoff")
+    }
+    try require(pinned() == before, "Finder targets leaked directory descriptors")
+    print("OK: 32 Finder handoffs and 32 cancellations, no retained directory FDs")
+  }
+
   private static func checkStagingFinder(_ root: URL) throws {
     let fm = FileManager.default
     var row = TransferJob(hash: "test", title: "fixture", phase: .downloading)
@@ -143,6 +172,21 @@ extension TransferChecks {
     try data.write(to: metadata)
     try expectError("deleted replaced metadata") { try StagingDirectory.discard(row, in: root, protected: []) }
     try require(try Data(contentsOf: file) == data, "stale confirmation removed payload")
+    #if SUIMYAKU_CHECKS
+      // Deterministically recreate Finder metadata between unlink and rmdir.
+      let confirmed = try measure()
+      try StagingDirectory.$beforeRemovingPayload.withValue({ try data.write(to: metadata) }) {
+        try expectError("removed newly created metadata") {
+          try StagingDirectory.discard(confirmed, in: root, protected: [])
+        }
+      }
+      let remainder = try measure()
+      try require(remainder.recognized && remainder.files == 0 && remainder.payloadMetadata != nil
+        && remainder.bytes > 0 && !fm.fileExists(atPath: file.path), "lost partial cleanup state")
+      try expectError("reused stale confirmation") {
+        try StagingDirectory.discard(confirmed, in: root, protected: [])
+      }
+    #endif
     try StagingDirectory.discard(measure(), in: root, protected: [])
     try require(try !fm.fileExists(atPath: job.path) && Data(contentsOf: outside) == data, "unsafe cleanup")
     print("OK: Finder metadata accounting, orphan cleanup, protected jobs, stale confirmation and links")
