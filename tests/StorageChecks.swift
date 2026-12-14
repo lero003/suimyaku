@@ -6,6 +6,7 @@ extension TransferChecks {
     let fm = FileManager.default
     let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? fm.removeItem(at: dir) }
+    try checkStagingFinder(dir.appendingPathComponent("finder"))
     let old = dir.appendingPathComponent("legacy")
     let fresh = dir.appendingPathComponent("private")
     let id = UUID()
@@ -47,6 +48,44 @@ extension TransferChecks {
     let start = ContinuousClock.now
     for _ in 0..<10 { try DurableFile.replace(bytes, at: dir.appendingPathComponent("queue.json")) }
     print("OK: boundary FD grants, migration, no overwrite, ten journal commits in \(start.duration(to: .now))")
+  }
+
+  private static func checkStagingFinder(_ root: URL) throws {
+    let fm = FileManager.default
+    var row = TransferJob(hash: "test", title: "fixture", phase: .downloading)
+    let job = root.appendingPathComponent(row.id.uuidString.lowercased())
+    let folder = job.appendingPathComponent("payload")
+    func lookup() throws -> URL { try StagingDirectory.existingPayload(in: root, id: row.id) }
+    try require(row.canRevealStaging, "missing active Staging menu")
+    row.phase = .paused
+    try require(row.canRevealStaging, "missing paused Staging menu")
+    row.magnet = "pending"
+    try require(!row.canRevealStaging, "offered Magnet Staging")
+    row.magnet = nil
+    row.published = true
+    try require(!row.canRevealStaging, "offered published Staging")
+    row.published = false
+    row.stagingCleared = true
+    try require(!row.canRevealStaging, "offered cleared Staging")
+
+    try expectError("accepted missing Staging") { _ = try lookup() }
+    try require(!fm.fileExists(atPath: root.path), "created Staging on lookup")
+    try fm.createDirectory(at: job, withIntermediateDirectories: true)
+    try expectError("accepted missing payload") { _ = try lookup() }
+    try require(!fm.fileExists(atPath: folder.path), "created payload on lookup")
+    let other = root.appendingPathComponent(UUID().uuidString.lowercased())
+    let otherFolder = other.appendingPathComponent("payload")
+    try fm.createDirectory(at: otherFolder, withIntermediateDirectories: true)
+    try fm.createSymbolicLink(at: folder, withDestinationURL: otherFolder)
+    try expectError("followed payload symlink") { _ = try lookup() }
+    try fm.removeItem(at: folder)
+    try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+    try require(try lookup().path == folder.path, "wrong job or payload")
+    try fm.removeItem(at: job)
+    try expectError("recreated removed job") { _ = try lookup() }
+    try fm.createSymbolicLink(at: job, withDestinationURL: other)
+    try expectError("followed job symlink") { _ = try lookup() }
+    print("OK: Finder targets only existing job payloads, no creation, links, Magnet or saved jobs")
   }
 
   // Opt-in disk benchmark. Prepare distinct files, then recheck through

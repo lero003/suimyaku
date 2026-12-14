@@ -1078,6 +1078,11 @@ struct TransfersView: View {
     if row.bookmark != nil {
       Button(row.finderAction) { queue.revealInFinder(row.id) }
     }
+    if row.canRevealStaging && !queue.needsMigration {
+      Button("StagingをFinderで表示") { queue.revealStagingInFinder(row.id) }
+        .disabled(queue.cleaningStaging)
+        .help("受信途中のデータです。移動・変更・削除すると再受信が必要になることがあります。")
+    }
 
     Divider()
 

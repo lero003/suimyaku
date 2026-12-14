@@ -30,6 +30,23 @@ final class StagingDirectory {
     return fstat(parent, &root) == 0 && fstat(child, &job) == 0 && root.st_dev == job.st_dev
   }
 
+  // Finder lookups must never create a missing job or inspect individual files.
+  static func existingPayload(in shared: URL, id: UUID) throws -> URL {
+    let root = open(shared.path, flags)
+    guard root >= 0 else { throw ProbeError.staging }
+    defer { close(root) }
+    let name = id.uuidString.lowercased()
+    let job = openat(root, name, flags)
+    guard job >= 0 else { throw ProbeError.staging }
+    defer { close(job) }
+    guard sameVolume(root, job) else { throw ProbeError.staging }
+    let payload = openat(job, "payload", flags)
+    guard payload >= 0 else { throw ProbeError.staging }
+    defer { close(payload) }
+    guard sameVolume(job, payload) else { throw ProbeError.staging }
+    return shared.appendingPathComponent(name, isDirectory: true).appendingPathComponent("payload", isDirectory: true)
+  }
+
   func openPayload() throws -> FileHandle {
     if mkdirat(fd, "payload", 0o700) != 0 && errno != EEXIST { throw ProbeError.staging }
     let child = openat(fd, "payload", Self.flags)

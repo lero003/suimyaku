@@ -99,6 +99,14 @@ struct TransferJob: Identifiable, Codable, Sendable {
     guard let selectableCount, !selected.isEmpty else { return false }
     return selected.count < selectableCount
   }
+  var canRevealStaging: Bool {
+    guard magnet == nil, !published, stagingCleared != true else { return false }
+    switch phase {
+    case .downloading, .checking, .paused, .failed, .verifying: return true
+    case .queued: return completed > 0 || downloaded > 0
+    default: return false
+    }
+  }
   var canPlanSeed: Bool {
     !partialSelection && !published && magnet == nil && bookmark != nil && total > 0 && !selected.isEmpty && offlineCheck != true
       && [.queued, .checking, .downloading, .verifying].contains(phase)
@@ -1050,6 +1058,24 @@ final class TransferQueue {
     save()
     schedule()
   }
+  func revealStagingInFinder(_ id: UUID) {
+    finderTask?.cancel()
+    guard !terminating, !needsMigration, !cleaningStaging, job(id)?.canRevealStaging == true else { return }
+    finderTask = Task {
+      let folder = try? await BlockingIO.run { _ in
+        try StagingDirectory.existingPayload(in: TransferSession.shared, id: id)
+      }
+      guard !Task.isCancelled, !terminating, !cleaningStaging, job(id)?.canRevealStaging == true else { return }
+      guard let folder else {
+        notice = "この転送のStagingフォルダが見つからないか、アクセスできません。"
+        return
+      }
+      if !NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: folder.path) {
+        notice = "StagingフォルダをFinderで表示できませんでした。"
+      }
+    }
+  }
+
   func revealInFinder(_ id: UUID, onFailure: (@MainActor () -> Void)? = nil) {
     finderTask?.cancel()
     guard let job = job(id), let bookmark = job.bookmark else {
