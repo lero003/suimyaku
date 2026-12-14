@@ -1,6 +1,6 @@
-# Suimyaku v0.10.0 ビルド24 公開前の検証記録
+# Suimyaku v0.10.0 ビルド24の検証記録
 
-2026年12月14日。ビルド23（`33747de`）の受信中の送信で、外部から書き換えた内容が別のピアに届いたため、配布候補をビルド24に更新した。タグ作成と公開は最終確認後とする。
+2026年12月14日。ビルド23（`33747de`）の受信中の送信で、外部から書き換えた内容が別のピアに届いたため、配布候補をビルド24に更新した。[v0.10.0 の配布ページ](https://github.com/lero003/suimyaku/releases/tag/v0.10.0)にDMGと `SHA256SUMS` を掲載した。配布範囲は従来どおり非公開リポジトリの閲覧権限を持つ利用者に限る。
 
 ## 受信中にStagingが変わったとき
 
@@ -83,10 +83,18 @@ Apple M4 Max、macOS 27.2.1、Swift 6.4.2、Go 1.27.5。ローカルMacで試験
 - `GOPROXY=off GOTOOLCHAIN=local make -j 3 PROFILE=review check volume-checks fd-checks` 合格。独立検証・検疫・読み戻し、IPC切断、ワーカー権限、APFS再接続、HFS+コピー中断・再試行、exFATの非対応操作の拒否を含む。`hdiutil detach` の非推奨警告あり。
 - 通常・試験用Go vet、送信と外部変更のGo競合検査3回、`scripts/check-upgrade.sh` のv0.9.8・v0.9.9キュー引き継ぎ、バックアップ試験、計測スクリプトの単体試験に合格。
 - 再計測は `make journal-trial` と `CGO_ENABLED=0 python3 scripts/worker-go.py go test -tags 'nowebtorrent suimyaku_probe' -run '^$' -bench BenchmarkStagingUpload -benchmem -benchtime=300ms -count 3 ./cmd/suimyaku-worker` を使う。GoがPATHにない場合は実行ファイルのパスを指定する。
-- 未検証はSSD物理書き込み、実消費電力、24時間以上の耐久、macOS 26実機、実回線での資源効率、Transmissionとの同条件比較、物理ドライブ切断、配布版への実環境の上書き更新、ブラウザーE2E。公開後には再取得したDMGのSHA-256、署名、公証チケット、Gatekeeperを別途確認する。
+- 未検証はSSD物理書き込み、実消費電力、24時間以上の耐久、macOS 26実機、実回線での資源効率、Transmissionとの同条件比較、物理ドライブ切断、配布版への実環境の上書き更新、ブラウザーE2E。
 
 ### ローカル配布候補
 
-- 配布候補のソースは `8dacaf1a2ff2de1d2783807c3049c67721a73be4`。ワーカーのビルド情報でこのリビジョンと `vcs.modified=false` を確認した。タグは未作成。
+- 配布候補のソースは `8dacaf1a2ff2de1d2783807c3049c67721a73be4`。ワーカーのビルド情報でこのリビジョンと `vcs.modified=false` を確認した。タグ `v0.10.0` はこのコミットを指す。
 - `Suimyaku-0.10.0-macOS-arm64.dmg` のSHA-256は `85bda0e37e7126b5bd5e1b5c0cd4d53f667a87b116b1426b22e407b99933a655`。Developer ID署名、アプリとDMGのApple公証、チケット検証、Gatekeeper判定に合格。読み取り専用でマウントし、本体・ヘルパー・ワーカーの署名、権限、アーキテクチャ、アプリとヘルパーの版、同梱エンジンソースとライセンスを再照合した。配布版の起動・インストールは行っていない。
 - 配布候補作成後、[開発用の単一ピア比較](../scripts/benchmark/build.py)が未改変エンジンに存在しない送信検証設定を参照していたため、受信専用の比較試験で両条件とも送信要求を拒否するようにした。`--engine upstream` と `--engine patched` を別々にビルドし、`window.py` の `all`（256 MiB）と `wide`（512 MiB）で受信可能な範囲を重複なく取得した。これは開発用の比較処理だけの修正で、配布物のソースには影響しない。
+
+### GitHub Releasesからの再取得
+
+2026年12月14日、GitHubの最新リリースが `v0.10.0`（ドラフト・プレリリースともに無効）であることを確認した。macOS 27.2.1で [verify-release.py](../scripts/verify-release.py) を実行し、GitHub認証を使ってDMGと `SHA256SUMS` を新しい一時ディレクトリに取得した。
+
+- 2ファイルは配布前の手元のファイルとバイト単位で一致した。DMGのSHA-256は上記と一致し、ディスクイメージの整合性検査に合格した。
+- DMG、本体、ヘルパー、ワーカーのDeveloper ID署名を照合した。DMGと本体の公証チケットは有効で、Gatekeeperは両方を `accepted`（`Notarized Developer ID`）と判定した。
+- 本体・ヘルパーともに0.10.0（24）。ワーカーのリビジョン、権限設定、同梱したエンジンソースをタグと照合した。アプリの起動やインストールは行っていない。
