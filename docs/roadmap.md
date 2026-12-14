@@ -29,6 +29,18 @@ v0.10.0の長時間利用で目立った不具合は報告されていない。v
 - **ローカル試験**　Apple Silicon、macOS 27.2.1、Swift 6.4.2、Go 1.27.5。`GOPROXY=off GOTOOLCHAIN=local make -j 3 PROFILE=review check volume-checks fd-checks` と、画面の最終調整後の `make -j 3 PROFILE=review build selection-checks selection-stress smoke` が通過した。検索・選択を120回繰り返し、選択消失・意図しない選択・誤った削除候補・NSTableView警告はいずれも0件。ディスクイメージの取り外しで `hdiutil detach` の非推奨警告あり。
 - **移行と短時間の計測**　[移行試験](../scripts/check-upgrade.sh)でv0.9.8・v0.9.9・v0.10.0の試験用キューを読み込み、再起動後もID、進捗、ファイル選択、設定などが維持された。`check-soak.py --seconds 30 --idle 3` で待機5回の末尾を計測し、メインはFD各5本、RSS 15,664〜16,272 KiBだった。実際の上書き更新と長時間の増減は未確認。
 
+#### 配布物の再取得と検証
+
+2026年12月15日、[v0.11.0](https://github.com/lero003/suimyaku/releases/tag/v0.11.0) を非公開リポジトリの最新版として配布した。タグは [`c7680a6`](https://github.com/lero003/suimyaku/commit/c7680a6f3fe6b1907c38fd040a7fb70ec34c0950) を指す。公開前に通常・試験用のGo vetも通過した。
+
+- [配布検証スクリプト](../scripts/verify-release.py)でDMGと `SHA256SUMS` をダウンロードし直し、両方が手元の配布物とバイト単位で一致した。DMG内の `Applications` は `/Applications` を指す。
+- DMG、本体、ヘルパー、GoワーカーのDeveloper ID署名とアプリの権限を確認した。DMGと本体の公証チケットは有効で、Gatekeeperはいずれも `Notarized Developer ID` として許可した。
+- 本体とヘルパーは0.11.0（ビルド25）。ワーカーはタグと同じコミットで `vcs.modified=false`。本体のMIT許諾文と改変済みエンジンのソースZIPはタグから照合し、Goと依存46件のライセンス表示を確認した。
+
+```text
+a81980d4465dac40f1a1f8026f7ed72f5f4d2fe7557c6c58efebe4fb3883bec7  Suimyaku-0.11.0-macOS-arm64.dmg
+```
+
 ### 配布後の実機確認
 
 以下は優先順に記載。いずれも未実施。版、OS、操作、結果を記録し、[v1.0の公開判断](#v10の公開判断)に反映する。
@@ -79,7 +91,7 @@ v0.10.0の長時間利用で目立った不具合は報告されていない。v
 | v0.9.8（公開済み） | hybridの受信と検証 | [v2側からの受信と両形式の検証](hybrid-0.9.8.md)、Magnetのピース層の補完と再開 |
 | v0.9.9（公開済み） | v2専用の配布に対応し、探索・検証を最適化 | v2専用の `.torrent` とMagnetを、部分選択・中断再開・検証・保存・シードまで検査。libtorrentからの受信をループバックで確認 |
 | [v0.10.0](https://github.com/lero003/suimyaku/releases/tag/v0.10.0)（配布済み） | 受信中の送信整合性と日常操作 | 送信前検証、StagingのFinder表示、キューの定期保存削減。[再取得と検証結果](release-0.10.0.md) |
-| [v0.11.0](https://github.com/lero003/suimyaku/releases/tag/v0.11.0) | 日常操作と実機確認 | 複数選択、検索、詳細、ヘルプ、ライセンスを整備。[配布後の実機確認](#配布後の実機確認)を進める |
+| [v0.11.0](https://github.com/lero003/suimyaku/releases/tag/v0.11.0)（配布済み） | 日常操作と実機確認 | 複数選択、検索、詳細、ヘルプ、ライセンスを整備。[配布後の実機確認](#配布後の実機確認)を進める |
 | v0.11.1（必要に応じて） | 不具合修正 | 再現手順を回帰試験に残し、修正を確認する |
 | v1.0.0 RC（案） | 機能凍結・実機検証 | 旧版からの上書き更新、長時間運転、実回線、外付けドライブ、macOS 26・27での結果を揃える |
 | v1.0.0 | 安定版の正式公開 | 重大な問題を解消し、[公開判断](#v10の公開判断)に沿って性能比較、T-01〜T-08、v2の追加試験と配布物の検証記録を揃える |
