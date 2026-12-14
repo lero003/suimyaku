@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //go:build suimyaku_probe
 
 // Copied only for test and vet. These hooks let the worker's tests exercise

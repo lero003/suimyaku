@@ -1,7 +1,13 @@
 import AppKit
 import SwiftUI
 
-struct TransferRowView: View {
+struct TransferRowView: View, Equatable {
+  // Actions in the list are bound to the same queue and job throughout a row's lifetime.
+  nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.isSelected == rhs.isSelected && lhs.isRunning == rhs.isRunning
+      && lhs.job == rhs.job && lhs.metrics == rhs.metrics && lhs.speedSeries == rhs.speedSeries
+  }
+
   let job: TransferJob
   let metrics: TransferMetrics?
   var speedSeries: SpeedSeries? = nil

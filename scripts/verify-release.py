@@ -26,6 +26,20 @@ def require(condition, message):
         raise SystemExit(message)
 
 
+def verify_notices(metadata, notices):
+    # Compare the packaged worker's actual modules to the generated notice headings.
+    lines = metadata.splitlines()
+    components = {"Go " + lines[0].rsplit(maxsplit=1)[-1]}
+    for line in lines[1:]:
+        fields = line.split()
+        if fields[:1] == ["dep"]:
+            require(len(fields) >= 3, "Missing module version in worker metadata")
+            components.add(f"{fields[1]} {fields[2]}")
+    require(len(components) > 1, "Missing worker dependencies")
+    for component in sorted(components):
+        require(f"\n{component}\nSource: " in notices, f"Missing license notice for {component}")
+
+
 def verify_bundle(app, source, commit, team, go):
     helper = app / "Contents/Helpers/SuimyakuWorker.app"
     worker = helper / "Contents/Helpers/suimyaku-worker"
@@ -53,8 +67,13 @@ def verify_bundle(app, source, commit, team, go):
     for setting in ["vcs.revision=" + commit, "vcs.modified=false"]:
         require(setting in metadata, "Worker provenance differs from tag")
     resources = app / "Contents/Resources"
-    require("Suimyaku modifies anacrolix/torrent" in (resources / "ThirdPartyNotices.txt").read_text(),
-            "Missing engine notices")
+    notices = (resources / "ThirdPartyNotices.txt").read_text()
+    require("Suimyaku modifies anacrolix/torrent" in notices, "Missing engine notices")
+    # Tags through v0.10.0 predate the application license.
+    if (source / "LICENSE").is_file():
+        require(filecmp.cmp(source / "LICENSE", resources / "Suimyaku-LICENSE.txt", shallow=False),
+                "Application license differs from tag")
+        verify_notices(metadata, notices)
     expected_zip = source / "expected.zip"
     run(sys.executable, source / "scripts/worker-go.py", go, "source", expected_zip)
     require(filecmp.cmp(expected_zip, resources / "TorrentSource.zip", shallow=False),
@@ -89,7 +108,8 @@ def main():
         source, mount = root / "source", root / "mount"
         source.mkdir()
         mount.mkdir()
-        run("git", "archive", "--output", root / "tag.tar", commit, "app", "scripts", "worker")
+        license_paths = read("git", "ls-tree", "--name-only", commit, "--", "LICENSE").splitlines()
+        run("git", "archive", "--output", root / "tag.tar", commit, "app", "scripts", "worker", *license_paths)
         run("tar", "-xf", root / "tag.tar", "-C", source)
         run("gh", "release", "download", args.tag, "--repo", "lero003/suimyaku",
             "--pattern", name, "--pattern", "SHA256SUMS", "--dir", root)

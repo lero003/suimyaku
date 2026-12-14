@@ -1,6 +1,25 @@
 import AppKit
 import SwiftUI
 
+private struct InspectorActionStyle: ButtonStyle {
+  @Environment(\.isEnabled) private var enabled
+
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .uiFont(.caption, weight: .medium)
+      .foregroundStyle(SuimyakuTheme.streamText)
+      .padding(.horizontal, 9)
+      .padding(.vertical, 5)
+      .background(SuimyakuTheme.stream.opacity(configuration.isPressed ? 0.24 : 0.10),
+        in: RoundedRectangle(cornerRadius: 7))
+      .overlay {
+        RoundedRectangle(cornerRadius: 7).strokeBorder(SuimyakuTheme.streamText.opacity(0.60))
+      }
+      .contentShape(.rect(cornerRadius: 7))
+      .opacity(enabled ? 1 : 0.48)
+  }
+}
+
 struct TransferInspectorView: View {
   let availableWidth: CGFloat
   let queue: TransferQueue
@@ -41,6 +60,7 @@ struct TransferInspectorView: View {
 
   var body: some View {
     content
+      .foregroundStyle(Color(nsColor: .labelColor))
       .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { width in
         guard (minCol...maxCol).contains(width) else { return }
         if restoredWidth == nil { restoredWidth = savedWidth }
@@ -90,11 +110,11 @@ struct TransferInspectorView: View {
         if let m = metadata, m.hash == job.hash {
           Text(m.isPrivate ? "Private" : "Public")
             .uiFont(.caption2, weight: .medium)
-            .foregroundStyle(m.isPrivate ? Color.purple : Color.secondary)
+            .foregroundStyle(m.isPrivate ? Color.purple : Color(nsColor: .secondaryLabelColor))
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(
-              (m.isPrivate ? Color.purple : Color.secondary).opacity(0.12), in: Capsule())
+              (m.isPrivate ? Color.purple : Color(nsColor: .secondaryLabelColor)).opacity(0.12), in: Capsule())
         }
         Spacer()
         if job.bookmark != nil {
@@ -102,10 +122,8 @@ struct TransferInspectorView: View {
             queue.revealInFinder(job.id)
           } label: {
             Label(job.published ? "Finder" : "保存先", systemImage: "folder")
-              .uiFont(.caption)
           }
-          .buttonStyle(.bordered)
-          .controlSize(.small)
+          .buttonStyle(InspectorActionStyle())
           .help(job.finderAction)
         }
       }
@@ -170,8 +188,9 @@ struct TransferInspectorView: View {
         }
         if job.canSeed {
           Divider()
-          Button("シードを開始…") { onSeed(job) }
-            .controlSize(.small).disabled(queue.isRunning(job.id))
+          Button("シードを開始…", systemImage: "arrow.up.circle") { onSeed(job) }
+            .buttonStyle(InspectorActionStyle())
+            .disabled(queue.isRunning(job.id))
         }
       }
       DisclosureGroup("検証と保存の詳細") {
@@ -306,26 +325,15 @@ struct TransferInspectorView: View {
   }
 
   private func hashValue(_ hash: String) -> some View {
-    // Constrain the column width, leaving the selectable string intact.
-    let font = NSFont.monospacedSystemFont(ofSize: (UITextStyle.mono.baseSize * fontScale * 2).rounded() / 2, weight: .regular)
-    let advance = ("0" as NSString).size(withAttributes: [.font: font]).width
-    return ViewThatFits(in: .horizontal) {
-      Text(verbatim: hash).fixedSize()
-      if hash.utf8.count == 64 {
-        Text(verbatim: hash).frame(width: ceil(32 * advance))
-      }
-      Text(verbatim: hash).frame(width: ceil((hash.utf8.count == 64 ? 16 : 20) * advance))
-    }
-    .font(Font(font))
-    .fixedSize(horizontal: false, vertical: true)
-    .textSelection(.enabled)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .padding(6)
-    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+    InfoHashText(hash: hash)
+      .padding(6)
+      .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
   }
 
   private func hashCard(_ job: TransferJob) -> some View {
-    InspectorCard(title: "InfoHash 照合") {
+    let matching = metadata?.hash == job.hash ? metadata : nil
+    let hybridV2 = job.hybridV2Hash ?? (matching?.isV2Only == false ? matching?.v2Hash : nil)
+    return InspectorCard(title: "InfoHash 照合") {
       VStack(alignment: .leading, spacing: 6) {
         HStack {
           Text(job.hash.utf8.count == 64 ? "v2 InfoHash" : "v1 InfoHash")
@@ -336,7 +344,7 @@ struct TransferInspectorView: View {
         }
         hashValue(job.hash)
 
-        if let m = metadata, m.hash == job.hash, !m.isV2Only, let v2 = m.v2Hash {
+        if let v2 = hybridV2 {
           HStack {
             Text("v2 InfoHash")
               .uiFont(.caption2, weight: .semibold)
@@ -345,12 +353,17 @@ struct TransferInspectorView: View {
             CopyFeedbackButton(title: "コピー", value: v2, compact: true)
           }
           .padding(.top, 4)
-          Text(m.hasV2PieceHashes
-            ? "hybrid · 受信中にv1とv2を検証します。"
-            : "hybrid · ピース層がないためv1で受信し、保存前にv2も検証します。")
-            .uiFont(.caption2)
-            .foregroundStyle(SuimyakuTheme.supportingText)
-            .fixedSize(horizontal: false, vertical: true)
+          if job.magnet != nil {
+            Text("Magnetに指定された値です。メタデータの取得後に照合します。")
+              .uiFont(.caption2).foregroundStyle(SuimyakuTheme.supportingText)
+          } else if let m = matching, m.v2Hash == v2 {
+            Text(m.hasV2PieceHashes
+              ? "hybrid · 受信中にv1とv2を検証します。"
+              : "hybrid · ピース層がないためv1で受信し、保存前にv2も検証します。")
+              .uiFont(.caption2)
+              .foregroundStyle(SuimyakuTheme.supportingText)
+              .fixedSize(horizontal: false, vertical: true)
+          }
           hashValue(v2)
         }
 
@@ -362,8 +375,7 @@ struct TransferInspectorView: View {
         let trimmed = comparingHash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !trimmed.isEmpty {
           let v1Match = job.hash.utf8.count == 40 && trimmed == job.hash
-          let v2Match = job.v2Identity == trimmed
-            || (job.v2Identity == nil && metadata?.hash == job.hash && metadata?.v2Hash == trimmed)
+          let v2Match = (job.v2Identity ?? hybridV2) == trimmed
           HStack(spacing: 5) {
             Image(systemName: (v1Match || v2Match) ? "checkmark.circle.fill" : "xmark.circle.fill")
             Text(v1Match ? "v1 InfoHash と一致" : (v2Match ? "v2 InfoHash と一致" : "一致しません"))

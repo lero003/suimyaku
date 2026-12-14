@@ -4,6 +4,16 @@ import SwiftUI
 // Exercise the real SwiftUI list with synthetic events confined to an invisible
 // window. Report active/key to AppKit without activating over the user's app.
 @main struct SelectionTest {
+  static func checkSupportInfo() {
+    let os = ProcessInfo.processInfo.operatingSystemVersion
+    guard AppBuildInfo.versionLabel(version: "1.2.3", build: "45") == "v1.2.3（ビルド45）",
+      AppBuildInfo.versionLabel(version: nil, build: nil) == "開発版",
+      AppBuildInfo.supportInfo ==
+        "Suimyaku \(AppBuildInfo.version)\nmacOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"
+    else { exit(85) }
+    print("OK: support text contains only app version, build and numeric macOS version")
+  }
+
   @MainActor static func checkAppearanceAndBadge() {
     let suite = "dev.suimyaku.ui-tests.\(UUID())"
     let defaults = UserDefaults(suiteName: suite)!
@@ -116,9 +126,49 @@ import SwiftUI
     print("OK: metadata, slot, pause, drive, peer and data waits, sub-byte rate, partial summary")
   }
 
+  @MainActor static func checkRunSelection(_ root: URL) throws {
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    let jobs = (0..<4).map { index -> TransferJob in
+      var job = TransferJob(hash: String(repeating: "\(index)", count: 40), title: "Transfer \(index)")
+      if index < 3 {
+        job.magnet = "magnet:?xt=urn:btih:" + job.hash
+        job.phase = .paused
+        if index != 1 { job.scheduleMagnetRetry(after: nil) }
+      }
+      return job
+    }
+    try JournalWriter(root: root).commit(Journal(jobs: jobs, settings: QueueSettings(),
+      pendingRemovals: nil, active: nil, privateStaging: true, history: nil))
+    let queue = TransferQueue(root: root)
+    queue.load()
+    let commands = AppCommandsState()
+    commands.selectedJobIDs = [jobs[0].id, jobs[1].id, jobs[3].id]
+    guard commands.canStartSelection(in: queue), commands.canPauseSelection(in: queue) else { exit(89) }
+    commands.searchText = "Transfer 0"
+    commands.runSelection(.pause, in: queue)
+    commands.runSelection(.start, in: queue)
+    guard queue.jobs.map(\.phase) == jobs.map(\.phase) else { exit(90) }
+    commands.searchText = ""
+    commands.runSelection(.toggle, in: queue)
+    guard queue.jobs.map(\.phase) == [.paused, .paused, .queued, .configure],
+      !commands.canPauseSelection(in: queue) else { exit(91) }
+    // Cancel before the main actor yields. No worker or tracker is needed.
+    commands.runSelection(.toggle, in: queue)
+    guard queue.jobs.map(\.phase) == [.queued, .queued, .queued, .configure],
+      queue.jobs[2].magnetRetryAt != nil, !commands.canStartSelection(in: queue) else { exit(92) }
+    commands.runSelection(.pause, in: queue)
+    guard queue.jobs.map(\.phase) == [.paused, .paused, .queued, .configure] else { exit(93) }
+    commands.selectedJobID = jobs[3].id
+    commands.runSelection(.start, in: queue)
+    guard commands.requestConfigureSelectedCount == 1 else { exit(94) }
+    queue.prepareToQuit()
+    print("OK: mixed selection pauses first, resumes eligible rows only and rejects stale searches")
+  }
+
   @MainActor static func main() throws {
     _ = LocalApp.shared
     NSApp.setActivationPolicy(.prohibited)
+    checkSupportInfo()
     checkAppearanceAndBadge()
     checkRowHeight()
     try checkWaiting()
@@ -128,8 +178,11 @@ import SwiftUI
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: root) }
+    try checkRunSelection(root.appendingPathComponent("commands"))
     let rows = (0..<5).map { i -> TransferJob in
       var job = TransferJob(hash: String(repeating: "\(i)", count: 40), title: "Sample \(i)")
+      if i == 4 { job.hybridV2Hash = String(repeating: "abcd", count: 16) }
+      if i == 2 { job.hash = String(repeating: "ef", count: 32) }
       job.phase = .complete
       job.total = 10240
       job.selected = [0]
@@ -139,6 +192,12 @@ import SwiftUI
       job.bookmark = Data()
       return job
     }
+    let v2 = rows[4].hybridV2Hash!
+    let v2Link = try MagnetInput("magnet:?xt=urn:btmh:1220" + v2)
+    guard MagnetSheet.existingJob(for: v2Link, in: rows)?.id == rows[4].id,
+      MagnetSheet.existingJob(for: v2Link, in: Array(rows.dropLast())) == nil
+    else { exit(86) }
+    print("OK: v2-only Magnet finds a registered hybrid without a new destination")
     try JournalWriter(root: root).commit(
       Journal(
         jobs: rows, settings: QueueSettings(), pendingRemovals: nil, active: nil,
@@ -196,6 +255,28 @@ import SwiftUI
       for child in v.subviews { if let match = searchField(child) { return match } }
       return nil
     }
+    click(0, [])  // prime the synthetic window
+    for (index, value) in [(4, v2), (4, rows[4].hash), (2, rows[2].hash)] {
+      commands.selectedJobIDs = Set(rows.map(\.id))
+      tick()
+      guard let field = searchField(view), window.makeFirstResponder(field),
+        let editor = field.currentEditor() else { exit(80) }
+      editor.selectAll(nil)
+      editor.insertText(" " + value.uppercased() + " ")
+      tick()
+      guard tableIn(view)?.numberOfRows == 1 else { print("InfoHash search failed", index); exit(81) }
+      guard commands.selectedJobIDs == [rows[index].id] else {
+        print("Unexpected InfoHash result", index, commands.selectedJobIDs.count)
+        exit(82)
+      }
+      guard window.makeFirstResponder(field), let input = field.currentEditor() else { exit(83) }
+      input.selectAll(nil)
+      input.deleteBackward(nil)
+      tick()
+      guard table.numberOfRows == rows.count else { exit(84) }
+    }
+    window.makeFirstResponder(table)
+    print("OK: both hybrid InfoHashes and the full v2-only hash select the expected transfer")
     #if SUIMYAKU_SELECTION_STRESS
       // Do not display confirmation dialogs or mutate the queue. Capture
       // candidates at the last guard before a confirmation would be shown.
@@ -272,7 +353,7 @@ import SwiftUI
       print("Selection rounds 120, lost \(lost), unexpected \(wrong), incorrect removal targets \(unsafe)")
       guard lost == 0, wrong == 0, unsafe == 0 else { exit(55) }
     #else
-    click(0, [])  // prime the synthetic window
+    click(0, [])
     click(1, [])
     click(3, .shift)
     let range =
@@ -373,11 +454,11 @@ import SwiftUI
 
     let scrollRoot = root.appendingPathComponent("scroll")
     try FileManager.default.createDirectory(at: scrollRoot, withIntermediateDirectories: false)
-    let many = (0..<36).map { index in
+    let many = (0..<100).map { index in
       var row = rows[0]
       row.id = UUID()
       row.hash = String(format: "%040x", index)
-      row.title = "Archive \(index)"
+      row.title = "Archive \(index) 日本語"
       return row
     }
     try JournalWriter(root: scrollRoot).commit(Journal(jobs: many, settings: QueueSettings(),
@@ -394,6 +475,18 @@ import SwiftUI
     tick()
     let origin = source.rows(in: source.visibleRect).location
     guard origin > 0, window.makeFirstResponder(search), let input = search.currentEditor() else { exit(72) }
+    var tables: [NSTableView] = []
+    for character in "日本語" {
+      input.insertText(String(character))
+      tick()
+      guard let current = tableIn(listView), current.numberOfRows == many.count,
+        window.firstResponder === input else { exit(87) }
+      tables.append(current)
+    }
+    let tableCount = Set(tables.map(ObjectIdentifier.init)).count
+    print("100 completed transfers, distinct tables for three matching prefixes:", tableCount)
+    guard tableCount == 1 else { exit(88) }
+    input.selectAll(nil)
     input.insertText("Nothing matches")
     tick()
     guard tableIn(listView) == nil else { exit(73) }

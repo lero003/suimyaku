@@ -568,6 +568,21 @@ import os
     let active = try await queue.importMagnet("magnet:?xt=urn:btih:" + String(repeating: "a", count: 40))
     let waiting = try await queue.importMagnet("magnet:?xt=urn:btih:" + String(repeating: "b", count: 40))
     try require(queue.isRunning(active) && !queue.isRunning(waiting), "one active transfer slot")
+    let other = try await queue.importMagnet("magnet:?xt=urn:btih:" + String(repeating: "c", count: 40))
+    let selected: Set<UUID> = [active, waiting]
+    queue.pause(selected)
+    try require(queue.job(active)?.phase == .paused && queue.job(waiting)?.phase == .paused
+      && queue.job(other)?.phase == .queued, "selected pause changed a hidden transfer")
+    queue.pause(other)
+    queue.resume(selected)
+    try require(queue.job(active)?.phase == .queued && queue.job(waiting)?.phase == .queued
+      && queue.job(other)?.phase == .paused && queue.activeWorkerCount == 1,
+      "selected resume crossed selection or duplicated a worker")
+    queue.pause([])
+    queue.resume([])
+    try require(queue.job(active)?.phase == .queued && queue.job(other)?.phase == .paused,
+      "empty selection changed the queue")
+    print("OK: selected pause/resume isolates unselected transfers and preserves the slot limit")
     queue.pauseAll()
     try require(queue.jobs.allSatisfy { $0.phase == .paused }, "pause queued and active transfers")
     try require(queue.canResumeAny, "resume while the previous worker is stopping")

@@ -16,7 +16,7 @@ compile_trial() {
         -target "$(uname -m)-apple-macos26.0" "$@" "${files[@]}" tests/upgrade/Journal.swift -o "$target"
 }
 compile_trial "$PWD" "$root/current"
-for version in v0.9.8 v0.9.9; do
+for version in v0.9.8 v0.9.9 v0.10.0; do
     trial="$root/$version"
     mkdir "$trial"
     git archive "refs/tags/$version" app | tar -x -C "$trial"

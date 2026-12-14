@@ -1039,22 +1039,32 @@ final class TransferQueue {
   }
   func pauseAll() {
     plannedSeeds.removeAll()
-    guard canPauseAny else { return }
-    for i in jobs.indices where jobs[i].canPause {
+    pause(Set(jobs.map(\.id)))
+  }
+  func pause(_ ids: Set<UUID>) {
+    var changed = false
+    for i in jobs.indices where ids.contains(jobs[i].id) && jobs[i].canPause {
       pauseJob(at: i)
+      changed = true
     }
+    guard changed else { return }
     save()
     schedule()
   }
   func resumeAll() {
-    guard canResumeAny else { return }
-    for i in jobs.indices where jobs[i].canResume {
+    resume(Set(jobs.map(\.id)))
+  }
+  func resume(_ ids: Set<UUID>) {
+    var changed = false
+    for i in jobs.indices where ids.contains(jobs[i].id) && jobs[i].canResume {
       // A cancelled worker may still be exiting. schedule() starts its replacement after teardown.
       jobs[i].phase = .queued
       jobs[i].offlineCheck = nil
       jobs[i].waitingForVolume = nil
       jobs[i].message = nil
+      changed = true
     }
+    guard changed else { return }
     save()
     schedule()
   }

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """Build, test or export source using the same patched copy of the torrent engine."""
 import hashlib
 import json

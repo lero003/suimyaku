@@ -292,6 +292,8 @@ struct QueuePreferencesView: View {
             presetButton("5 MiB/s", d: 5120, u: 1024)
             presetButton("20 MiB/s", d: 20480, u: 5120)
           }
+          Text(UIFormat.bandwidthUnits)
+            .uiFont(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
 
         Section("時間帯別の帯域上限") {

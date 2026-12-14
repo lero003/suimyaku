@@ -72,6 +72,7 @@ def build(which, limits=False, io=False, engine=None, inspector=False, interop=F
         for name in ("app", "assets", "scripts", "worker"):
             shutil.copytree(ROOT / name, work / name)
         shutil.copy(ROOT / "Makefile", work)
+        shutil.copy(ROOT / "LICENSE", work)
     else:
         subprocess.run(["git", "archive", "--format=tar", "-o", work / "src.tar", which,
                         "app", "assets", "scripts", "worker", "Makefile"], cwd=ROOT, check=True)
@@ -97,8 +98,8 @@ def build(which, limits=False, io=False, engine=None, inspector=False, interop=F
         shutil.copy(Path(__file__).with_name("SeedTrial.swift"), src / "SuimyakuApp.swift")
     else:
         shutil.copy(Path(__file__).with_name("Trial.swift"), src)
-        replace(src / "SuimyakuApp.swift", "    dockProgress.start(observing: queue)",
-                """    dockProgress.start(observing: queue)
+        hook = "    queue.load()" if which == "current" else "    dockProgress.start(observing: queue)"
+        replace(src / "SuimyakuApp.swift", hook, hook + """
     Task {
       await runTrial(queue, commands)
       NSApp.terminate(nil)

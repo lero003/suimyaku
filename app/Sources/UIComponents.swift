@@ -229,6 +229,8 @@ enum UIFormat {
     bytesPerSecond < 1000 ? "\(max(0, bytesPerSecond)) B/s" : bytes(bytesPerSecond) + "/s"
   }
 
+  static let bandwidthUnits = "一覧の速度は10進表記です。上限の5 MiB/s（5,120 KiB/s）は、一覧では約5.2 MB/sです。"
+
   static func bandwidth(_ bps: Int) -> String {
     guard bps > 0 else { return "無制限" }
     if bps.isMultiple(of: 1 << 20) { return "\(bps >> 20) MiB/s" }
@@ -432,6 +434,8 @@ final class AppCommandsState {
   #if SUIMYAKU_SELECTION_STRESS
     @ObservationIgnored var removalCandidates: Set<UUID>?
   #endif
+  var filter: TransferFilter = .all
+  var searchText = ""
   var selectedJobIDs = Set<UUID>()
   var selectedJobID: UUID? {
     get { selectedJobIDs.count == 1 ? selectedJobIDs.first : nil }
@@ -478,6 +482,50 @@ final class AppCommandsState {
 
   func focusSearch() {
     requestFocusSearchCount += 1
+  }
+
+  func visibleJobs(in jobs: [TransferJob]) -> [TransferJob] {
+    let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    if filter == .all && q.isEmpty { return jobs }
+    return jobs.filter { job in
+      guard filter.matches(job) else { return false }
+      return q.isEmpty || job.title.localizedCaseInsensitiveContains(q)
+        || job.hash.localizedCaseInsensitiveContains(q)
+        || job.hybridV2Hash?.localizedCaseInsensitiveContains(q) == true
+        || (job.destinationName?.localizedCaseInsensitiveContains(q) ?? false)
+    }
+  }
+
+  var startTitle: String { selectedJobIDs.count > 1 ? "選択した転送を再開" : "開始・再開" }
+  var pauseTitle: String { selectedJobIDs.count > 1 ? "選択した転送を一時停止" : "一時停止" }
+
+  func canStartSelection(in queue: TransferQueue) -> Bool {
+    if let id = selectedJobID { return queue.job(id)?.canStart == true && !queue.isRunning(id) }
+    return selectedJobIDs.count > 1 && queue.jobs.contains { selectedJobIDs.contains($0.id) && $0.canResume }
+  }
+
+  func canPauseSelection(in queue: TransferQueue) -> Bool {
+    !selectedJobIDs.isEmpty && queue.jobs.contains { selectedJobIDs.contains($0.id) && $0.canPause }
+  }
+
+  enum RunAction { case start, pause, toggle }
+
+  func runSelection(_ action: RunAction, in queue: TransferQueue) {
+    // The menu can fire before SwiftUI has pruned a newly hidden selection.
+    let ids = selectedJobIDs
+    guard !ids.isEmpty, ids.isSubset(of: visibleJobs(in: queue.jobs).map(\.id)) else { return }
+    if action == .pause || (action == .toggle && canPauseSelection(in: queue)) {
+      queue.pause(ids)
+    } else if let job = queue.job(selectedJobID) {
+      guard job.canStart, !queue.isRunning(job.id) else { return }
+      if job.phase == .configure || (action == .toggle && job.canRenameAfterConflict) {
+        requestConfigureSelected()
+      } else {
+        queue.start(job.id)
+      }
+    } else {
+      queue.resume(ids)
+    }
   }
 
   func requestDeleteSelected() {
@@ -555,6 +603,29 @@ struct SlimProgressBar: View {
       }
       .frame(height: 5)
     }
+  }
+}
+
+struct InfoHashText: View {
+  let hash: String
+  var style: UITextStyle = .mono
+  @Environment(\.uiFontScale) private var fontScale
+
+  var body: some View {
+    // Constrain the column width, leaving the selectable string intact.
+    let font = NSFont.monospacedSystemFont(ofSize: (style.baseSize * fontScale * 2).rounded() / 2, weight: .regular)
+    let advance = ("0" as NSString).size(withAttributes: [.font: font]).width
+    return ViewThatFits(in: .horizontal) {
+      Text(verbatim: hash).fixedSize()
+      if hash.utf8.count == 64 {
+        Text(verbatim: hash).frame(width: ceil(32 * advance))
+      }
+      Text(verbatim: hash).frame(width: ceil((hash.utf8.count == 64 ? 16 : 20) * advance))
+    }
+    .font(Font(font))
+    .fixedSize(horizontal: false, vertical: true)
+    .textSelection(.enabled)
+    .frame(maxWidth: .infinity, alignment: .leading)
   }
 }
 

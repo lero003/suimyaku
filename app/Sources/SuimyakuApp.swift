@@ -110,6 +110,16 @@ private struct SuimyakuApp: App {
     .defaultLaunchBehavior(.suppressed)
     .commandsRemoved()
 
+    Window("Suimyakuの使い方とトラブル対処", id: "help") {
+      SuimyakuHelpView()
+        .environment(\.uiFontScale, clampedFontScale)
+    }
+    .defaultSize(width: 550, height: 580)
+    .windowResizability(.contentMinSize)
+    .restorationBehavior(.disabled)
+    .defaultLaunchBehavior(.suppressed)
+    .commandsRemoved()
+
     Settings {
       QueuePreferencesView(queue: delegate.queue)
         .environment(\.uiFontScale, clampedFontScale)
@@ -148,6 +158,11 @@ private struct SuimyakuCommands: Commands {
       Button("Suimyakuについて") { openWindow(id: "about") }
     }
 
+    CommandGroup(replacing: .help) {
+      Button("Suimyakuの使い方とトラブル対処") { openWindow(id: "help") }
+        .keyboardShortcut("?", modifiers: .command)
+    }
+
     CommandGroup(replacing: .newItem) {
       Button("Torrentファイルを開く…") {
         commands.openMainWindow?()
@@ -169,22 +184,13 @@ private struct SuimyakuCommands: Commands {
     }
 
     CommandMenu("転送") {
-      Button("開始・再開") {
-        guard let job = selectedJob else { return }
-        if job.phase == .configure {
-          commands.requestConfigureSelected()
-        } else {
-          queue.start(job.id)
-        }
-      }
-      .keyboardShortcut("r", modifiers: .command)
-      .disabled(selectedJob?.canStart != true || selectedJob.map { queue.isRunning($0.id) } == true)
+      Button(commands.startTitle) { commands.runSelection(.start, in: queue) }
+        .keyboardShortcut("r", modifiers: .command)
+        .disabled(!commands.canStartSelection(in: queue))
 
-      Button("一時停止") {
-        if let id = selectedJob?.id { queue.pause(id) }
-      }
-      .keyboardShortcut(".", modifiers: .command)
-      .disabled(selectedJob?.canPause != true)
+      Button(commands.pauseTitle) { commands.runSelection(.pause, in: queue) }
+        .keyboardShortcut(".", modifiers: .command)
+        .disabled(!commands.canPauseSelection(in: queue))
 
       Divider()
 

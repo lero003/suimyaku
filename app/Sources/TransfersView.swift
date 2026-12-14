@@ -36,8 +36,6 @@ struct TransfersView: View {
   @Environment(\.uiFontScale) private var fontScale
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @AppStorage(AppCommandsState.suggestClipboardKey) private var suggestClipboardMagnet = false
-  @State private var filter: TransferFilter = .all
-  @State private var searchText = ""
   @State private var position = SearchPosition()
   @FocusState private var searchFocused: Bool
   @State private var setup: TransferJob?
@@ -84,16 +82,7 @@ struct TransfersView: View {
     queue.job(commands.selectedJobID)
   }
 
-  private var filteredJobs: [TransferJob] {
-    let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-    return queue.jobs.filter { job in
-      guard filter.matches(job) else { return false }
-      guard !q.isEmpty else { return true }
-      return job.title.localizedCaseInsensitiveContains(q)
-        || job.hash.localizedCaseInsensitiveContains(q)
-        || (job.destinationName?.localizedCaseInsensitiveContains(q) ?? false)
-    }
-  }
+  private var filteredJobs: [TransferJob] { commands.visibleJobs(in: queue.jobs) }
 
   var body: some View {
     commandControls
@@ -132,14 +121,6 @@ struct TransfersView: View {
           queue.notice = "この転送はすでに一覧から削除されています。"
         }
       }
-      .onChange(of: filteredJobs.map(\.id)) { _, visibleIDs in
-        if let id = pendingMagnetSetup, commands.selectedJobID == id,
-          !visibleIDs.contains(id), queue.job(id)?.phase == .configure, !searchFocused {
-          selectImported(id)
-        } else {
-          commands.selectedJobIDs.formIntersection(visibleIDs)
-        }
-      }
       .onChange(of: commands.requestFocusSearchCount) {
         if !queue.jobs.isEmpty { searchFocused = true }
       }
@@ -167,10 +148,12 @@ struct TransfersView: View {
   }
 
   private var transferLayout: some View {
-    VStack(spacing: 0) {
+    let rows = filteredJobs
+    let rowIDs = rows.map(\.id)
+    return VStack(spacing: 0) {
       if queue.needsMigration { LegacyMigrationView(queue: queue) }
       if !queue.jobs.isEmpty {
-        filterBar
+        filterBar(rows)
         Divider()
       }
       if let candidate = clipboardMagnet, !commands.showMagnetSheet {
@@ -178,7 +161,7 @@ struct TransfersView: View {
         Divider()
       }
 
-      contentArea
+      contentArea(rows, ids: rowIDs)
 
       if let row = selectedJob {
         if let limit = queue.plannedSeeds[row.id] {
@@ -203,6 +186,14 @@ struct TransfersView: View {
       }
     }
     .toolbar { toolbarContent }
+    .onChange(of: rowIDs) { _, visibleIDs in
+      if let id = pendingMagnetSetup, commands.selectedJobID == id,
+        !visibleIDs.contains(id), queue.job(id)?.phase == .configure, !searchFocused {
+        selectImported(id)
+      } else {
+        commands.selectedJobIDs.formIntersection(visibleIDs)
+      }
+    }
     .onAppear {
       mainViewVisible = true
       commands.dockBadge.viewingTransfers = windowState == .key
@@ -418,10 +409,10 @@ struct TransfersView: View {
     } catch { return }
   }
 
-  private var activeSummary: String {
+  private func activeSummary(_ rows: [TransferJob]) -> String {
     var counts = [String: Int]()
     var order = [String]()
-    for job in filteredJobs {
+    for job in rows {
       let label: String
       switch job.phase {
       case .checking: label = "再ハッシュ中"
@@ -439,10 +430,10 @@ struct TransfersView: View {
     HStack(spacing: 4) {
       ForEach(TransferFilter.allCases) { item in
         let count = queue.jobs.count(where: item.matches)
-        let active = filter == item
+        let active = commands.filter == item
         Button {
-          if item != filter { position.restore = nil }
-          filter = item
+          if item != commands.filter { position.restore = nil }
+          commands.filter = item
         } label: {
           HStack(spacing: 4) {
             Text(item.rawValue)
@@ -466,7 +457,7 @@ struct TransfersView: View {
       }
     }
     .fixedSize(horizontal: true, vertical: false)
-    .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: filter)
+    .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: commands.filter)
   }
 
   private var filterActions: some View {
@@ -494,23 +485,24 @@ struct TransfersView: View {
           .uiFont(.caption)
           .foregroundStyle(.secondary)
         TextField("検索 (⌘F)", text: Binding(
-          get: { searchText },
+          get: { commands.searchText },
           set: { query in
-            if searchText.isEmpty, !query.isEmpty { position.capture(in: filteredJobs) }
-            searchText = query
+            if commands.searchText.isEmpty, !query.isEmpty { position.capture(in: filteredJobs) }
+            commands.searchText = query
           }
         ))
           .textFieldStyle(.plain)
           .uiFont(.callout)
           .focused($searchFocused)
+          .help("転送名、保存先の名前、v1・v2のInfoHashで検索")
           .frame(minWidth: 72, maxWidth: (170 * (1 + (fontScale - 1) * 0.45)).rounded())
           .onExitCommand {
-            searchText = ""
+            commands.searchText = ""
             searchFocused = false
           }
-        if !searchText.isEmpty {
+        if !commands.searchText.isEmpty {
           Button {
-            searchText = ""
+            commands.searchText = ""
           } label: {
             Image(systemName: "xmark.circle.fill")
               .uiFont(.caption)
@@ -527,7 +519,7 @@ struct TransfersView: View {
     .fixedSize(horizontal: true, vertical: false)
   }
 
-  private var filterBar: some View {
+  private func filterBar(_ rows: [TransferJob]) -> some View {
     VStack(alignment: .leading, spacing: 8) {
       ViewThatFits(in: .horizontal) {
         HStack(spacing: 12) {
@@ -540,8 +532,8 @@ struct TransfersView: View {
           HStack { Spacer(); filterActions }
         }
       }
-      if filter == .active, !filteredJobs.isEmpty {
-        Text(activeSummary)
+      if commands.filter == .active, !rows.isEmpty {
+        Text(activeSummary(rows))
           .uiFont(.caption, monospacedDigit: true)
           .foregroundStyle(.secondary)
           .fixedSize(horizontal: false, vertical: true)
@@ -591,24 +583,27 @@ struct TransfersView: View {
   }
 
   @ViewBuilder
-  private var contentArea: some View {
+  private func contentArea(_ rows: [TransferJob], ids: [UUID]) -> some View {
     if queue.jobs.isEmpty {
-      emptyStateView
-    } else if filteredJobs.isEmpty {
+      ViewThatFits(in: .vertical) {
+        emptyStateView.fixedSize(horizontal: false, vertical: true)
+        ScrollView { emptyStateView }
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+    } else if rows.isEmpty {
       ContentUnavailableView {
         Label("一致する転送はありません", systemImage: "line.3.horizontal.decrease.circle")
       } description: {
         Text("フィルタや検索キーワードを変更してください。")
       } actions: {
         Button("すべて表示") {
-          filter = .all
-          searchText = ""
+          commands.filter = .all
+          commands.searchText = ""
         }
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
     } else {
-      let rows = filteredJobs
-      let restoreIndex = searchText.isEmpty ? position.restoreIndex(in: rows) : nil
+      let restoreIndex = commands.searchText.isEmpty ? position.restoreIndex(in: rows) : nil
       List(selection: $commands.selectedJobIDs) {
         ForEach(rows) { row in
           TransferRowView(
@@ -621,8 +616,9 @@ struct TransfersView: View {
             onConfigure: { configure(row) },
             onReveal: { queue.revealInFinder(row.id) }
           )
+          .equatable()
           .background {
-            if searchText.isEmpty && (position.table == nil || position.restore != nil) {
+            if commands.searchText.isEmpty && (position.table == nil || position.restore != nil) {
               ListProbe(position: position, restoreIndex: restoreIndex)
             }
           }
@@ -637,31 +633,32 @@ struct TransfersView: View {
         .onMove(perform: canReorder ? { queue.move(fromOffsets: $0, toOffset: $1) } : nil)
       }
       .listStyle(.inset)
-      // AppKit can reenter the table delegate when filter changes move a
-      // selected row. Give each query its own table, never each progress tick.
-      .id(searchText)
+      // Separate search results to prevent AppKit delegate reentry. Keep the
+      // same table while typing if membership and ordering are unchanged.
+      .id(commands.searchText.isEmpty ? nil : ids)
       .onKeyPress(.space) {
-        guard !searchFocused, let job = selectedJob else { return .ignored }
-        toggleRunState(job)
+        guard !searchFocused, !commands.selectedJobIDs.isEmpty else { return .ignored }
+        commands.runSelection(.toggle, in: queue)
         return .handled
       }
     }
   }
 
   private var emptyStateView: some View {
-    VStack(spacing: 16) {
+    VStack(spacing: 12) {
       if let icon = appIconImage() {
         Image(nsImage: icon)
           .resizable()
           .interpolation(.high)
           .frame(width: 72, height: 72)
+          .accessibilityHidden(true)
           .shadow(color: SuimyakuTheme.stream.opacity(0.22), radius: 12, y: 4)
       }
 
       VStack(spacing: 6) {
         Text("Suimyaku")
           .uiFont(.title2)
-        Text("受信データをStagingに隔離し、独立検証できたファイルだけを保存します。")
+        Text("受信データは一時保管場所（Staging）に置きます。\n検証が終わると、選んだフォルダに保存されます。")
           .uiFont(.callout)
           .foregroundStyle(.secondary)
           .multilineTextAlignment(.center)
@@ -694,13 +691,15 @@ struct TransfersView: View {
       }
       .buttonStyle(.link)
 
-      Text(".torrentファイルをここへドラッグ＆ドロップ · ⌘O で開く · ⌘U でMagnet追加")
+      Text(".torrentファイルをここにドロップ · ⌘O で開く · ⌘U でMagnet追加")
         .uiFont(.caption)
-        .foregroundStyle(.tertiary)
-        .padding(.top, 4)
+        .foregroundStyle(.secondary)
+      Button("使い方とトラブル対処") { openWindow(id: "help") }
+        .buttonStyle(.link)
+        .uiFont(.callout)
     }
-    .padding(32)
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .padding(20)
+    .frame(maxWidth: .infinity)
   }
 
   private func continueMagnet(_ row: TransferJob) -> some View {
@@ -942,7 +941,7 @@ struct TransfersView: View {
   }
 
   private var canReorder: Bool {
-    filter == .all && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    commands.filter == .all && commands.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
 
   private var dropOverlay: some View {
@@ -1008,23 +1007,20 @@ struct TransfersView: View {
 
     ToolbarItemGroup(placement: .automatic) {
       Button {
-        if let job = selectedJob {
-          if job.phase == .configure { configure(job) } else { queue.start(job.id) }
-        }
+        commands.runSelection(.start, in: queue)
       } label: {
-        Label("開始・再開", systemImage: "play.fill")
+        Label(commands.startTitle, systemImage: "play.fill")
       }
-      .help("開始・再開 (⌘R)")
-      .disabled(
-        selectedJob?.canStart != true || selectedJob.map { queue.isRunning($0.id) } == true)
+      .help(commands.startTitle + " (⌘R)")
+      .disabled(!commands.canStartSelection(in: queue))
 
       Button {
-        if let id = selectedJob?.id { queue.pause(id) }
+        commands.runSelection(.pause, in: queue)
       } label: {
-        Label("一時停止", systemImage: "pause.fill")
+        Label(commands.pauseTitle, systemImage: "pause.fill")
       }
-      .help("一時停止 (⌘.)")
-      .disabled(selectedJob?.canPause != true)
+      .help(commands.pauseTitle + " (⌘.)")
+      .disabled(!commands.canPauseSelection(in: queue))
 
       Button {
         if let id = selectedJob?.id { queue.revealInFinder(id) }
@@ -1112,9 +1108,11 @@ struct TransfersView: View {
 
     Divider()
 
-    Button("InfoHashをコピー") {
-      NSPasteboard.general.clearContents()
-      NSPasteboard.general.setString(row.hash, forType: .string)
+    if let v2 = row.hybridV2Hash {
+      Button("v1 InfoHashをコピー") { copyInfoHash(row.hash) }
+      Button("v2 InfoHashをコピー") { copyInfoHash(v2) }
+    } else {
+      Button("InfoHashをコピー") { copyInfoHash(row.hash) }
     }
 
     Button("詳細を表示") {
@@ -1155,6 +1153,11 @@ struct TransfersView: View {
     } else {
       commands.openInspector(tab: .overview)
     }
+  }
+
+  private func copyInfoHash(_ hash: String) {
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(hash, forType: .string)
   }
 
   private func editTransfer(_ job: TransferJob) {
@@ -1210,8 +1213,8 @@ struct TransfersView: View {
   private func selectImported(_ id: UUID) {
     if !filteredJobs.contains(where: { $0.id == id }) {
       position.restore = nil
-      filter = .all
-      searchText = ""
+      commands.filter = .all
+      commands.searchText = ""
     }
     commands.selectedJobID = id
   }

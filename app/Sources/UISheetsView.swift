@@ -521,6 +521,12 @@ struct MagnetSheet: View {
   @State private var identity: FileIdentity?
   @State private var error: String?
 
+  static func existingJob(for input: MagnetInput, in jobs: [TransferJob]) -> TransferJob? {
+    // Match importMagnet's preference for already resolved metadata.
+    jobs.first { $0.magnet == nil && $0.overlaps(input) }
+      ?? jobs.first { $0.overlaps(input) }
+  }
+
   private func needsTracker(_ link: String) -> Bool {
     guard !(publicDiscovery && queue.settings.allowDiscovery) else { return false }
     let items = URLComponents(string: link)?.queryItems ?? []
@@ -536,7 +542,7 @@ struct MagnetSheet: View {
     let link = magnet.trimmingCharacters(in: .whitespacesAndNewlines)
     let result = Result { try MagnetInput(link) }
     let preview = try? result.get()
-    let existingJob = preview.flatMap { parsed in queue.jobs.first { $0.hash == parsed.hash } }
+    let existingJob = preview.flatMap { Self.existingJob(for: $0, in: queue.jobs) }
     let hasMetadata = existingJob != nil && existingJob?.magnet == nil
     let missingTracker = !hasMetadata && preview != nil && needsTracker(link)
     VStack(alignment: .leading, spacing: 14) {
@@ -569,9 +575,8 @@ struct MagnetSheet: View {
             Text(parsed.name)
               .uiFont(.caption, weight: .medium)
               .lineLimit(1)
-            Text(parsed.hash == parsed.v2Hash ? "v2 InfoHash: \(parsed.hash)" : "v1 InfoHash: \(parsed.hash)")
-              .uiFont(.monoSmall)
-              .foregroundStyle(.secondary)
+            if let v1 = parsed.v1Hash { hashRow("v1 InfoHash", value: v1) }
+            if let v2 = parsed.v2Hash { hashRow("v2 InfoHash", value: v2) }
           }
         }
         .padding(8)
@@ -584,20 +589,23 @@ struct MagnetSheet: View {
       }
 
       if hasMetadata {
-        Text("この転送は追加済みです。一覧から転送の状態を確認できます。")
+        Text("同じInfoHashの転送があります。「転送を表示」で一覧から確認できます。")
           .uiFont(.caption).foregroundStyle(.secondary)
       } else {
         VStack(alignment: .leading, spacing: 6) {
           TransferDestinationPicker(job: existingJob, folder: $folder, identity: $identity, error: $error)
-          Text("メタデータを3分間で取得できない場合は、10分後から再検索します。待ち時間は20分、40分、最大60分に延びます。")
+          Text("3分で取得できない場合は10分後に再検索します。以降の待ち時間は20分、40分、最大60分です。")
+            .fixedSize(horizontal: false, vertical: true)
             .uiFont(.caption).foregroundStyle(.secondary)
           Toggle("メタデータ取得後に全ファイルを自動受信", isOn: $autoReceiveAll)
           Text(autoReceiveAll
-            ? "保存先と空き容量を確認して受信を始めます。アプリなどの拡張子がある場合は、開始前にファイル選択に進みます。"
+            ? "保存先と空き容量を確認して受信します。アプリなどを含む場合は、開始前にファイルを選びます。"
             : "メタデータ取得後にファイルを選んで受信を開始します。")
+            .fixedSize(horizontal: false, vertical: true)
             .uiFont(.caption).foregroundStyle(.secondary)
         }
         discoveryOptions(needsTracker: missingTracker)
+          .fixedSize(horizontal: false, vertical: true)
       }
       if let error { Text(error).uiFont(.caption).foregroundStyle(.red) }
 
@@ -631,6 +639,14 @@ struct MagnetSheet: View {
     }
     .frame(width: (480 * (1 + (fontScale - 1) * 0.4)).rounded())
     .uiFont(.callout)
+  }
+
+  private func hashRow(_ label: String, value: String) -> some View {
+    HStack(alignment: .firstTextBaseline, spacing: 8) {
+      Text(label).uiFont(.monoSmall).fixedSize()
+      InfoHashText(hash: value, style: .monoSmall)
+    }
+    .foregroundStyle(SuimyakuTheme.supportingText)
   }
 
   private func discoveryOptions(needsTracker: Bool) -> some View {
@@ -699,6 +715,8 @@ struct JobBandwidthSheet: View {
         preset(uploadOnly ? "5 MiB/s" : "20 MiB/s", down: 20480, up: 5120)
         Spacer()
       }
+      Text(UIFormat.bandwidthUnits)
+        .uiFont(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
 
       HStack {
         Spacer()
