@@ -42,6 +42,10 @@ def single_peer_engine(work, engine):
             'return failed("invalid")')
     replace(go / "download.go", "cfg.SuimyakuHybridMismatch = func() { mismatch.Store(true) }",
             'return failed("invalid")')
+    # The upstream client lacks the Staging verification hook. Both arms of
+    # this receive-only loopback comparison must decline upload requests.
+    replace(go / "download.go", "cfg.SuimyakuUploadFailed = func() { uploadFailed.Store(true) }",
+            "spec.DisallowDataUpload = true")
     if engine == "upstream":
         # Keep module version, checksum verification, build flags, source
         # archive and temporary replace identical. Omit only the engine edits.
