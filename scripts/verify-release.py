@@ -2,6 +2,7 @@
 import argparse
 import filecmp
 import hashlib
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -40,7 +41,22 @@ def verify_notices(metadata, notices):
         require(f"\n{component}\nSource: " in notices, f"Missing license notice for {component}")
 
 
-def verify_bundle(app, source, commit, team, go):
+def verify_worker_revision(tag, commit, metadata):
+    revisions = re.findall(r"^\s*build\s+vcs\.revision=(\S+)$", metadata, re.M)
+    modified = re.findall(r"^\s*build\s+vcs\.modified=(\S+)$", metadata, re.M)
+    require(len(revisions) == 1 and modified == ["false"], "Missing or dirty worker revision")
+    revision = revisions[0]
+    # The signed workers through v0.11.0 retain their original Git IDs.
+    # Pin both IDs together so moving a tag or swapping a worker fails.
+    pins = json.loads(Path(__file__).with_name("legacy-worker-revisions.json").read_text())
+    if tag in pins:
+        pair = hashlib.sha256(f"{commit} {revision}".encode()).hexdigest()
+        require(pair == pins[tag], "Worker provenance differs from archived release")
+    else:
+        require(revision == commit, "Worker provenance differs from tag")
+
+
+def verify_bundle(app, source, tag, commit, team, go):
     helper = app / "Contents/Helpers/SuimyakuWorker.app"
     worker = helper / "Contents/Helpers/suimyaku-worker"
     binaries = [app / "Contents/MacOS/Suimyaku", helper / "Contents/MacOS/WorkerLauncher", worker]
@@ -64,8 +80,7 @@ def verify_bundle(app, source, commit, team, go):
     run("xcrun", "stapler", "validate", app)
     run("spctl", "--assess", "--type", "execute", "--verbose=2", app)
     metadata = read(go, "version", "-m", worker)
-    for setting in ["vcs.revision=" + commit, "vcs.modified=false"]:
-        require(setting in metadata, "Worker provenance differs from tag")
+    verify_worker_revision(tag, commit, metadata)
     resources = app / "Contents/Resources"
     notices = (resources / "ThirdPartyNotices.txt").read_text()
     require("Suimyaku modifies anacrolix/torrent" in notices, "Missing engine notices")
@@ -126,7 +141,7 @@ def main():
         run("hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount, dmg)
         try:
             require(os.readlink(mount / "Applications") == "/Applications", "Unexpected install link")
-            verify_bundle(mount / "Suimyaku.app", source, commit, team[1], go)
+            verify_bundle(mount / "Suimyaku.app", source, args.tag, commit, team[1], go)
         finally:
             run("hdiutil", "detach", mount)
         print("Verified", args.tag, commit, digest)

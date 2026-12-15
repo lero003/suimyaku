@@ -31,11 +31,13 @@ v0.10.0の長時間利用で目立った不具合は報告されていない。v
 
 #### 配布物の再取得と検証
 
+履歴の整理に伴い、v0.11.0 までのタグのコミットIDが変わった。署名済みDMGは変更していない。[検証スクリプト](../scripts/verify-release.py) は旧版について、現在のタグが指すコミットID、半角スペース、ワーカーに記録されたビルド時のIDをこの順で連結し、SHA-256 を[配布時の記録との対応表](../scripts/legacy-worker-revisions.json)と照合する。以後の配布ではタグとワーカーのIDの完全一致を確認する。
+
 2026年12月15日、[v0.11.0](https://github.com/lero003/suimyaku/releases/tag/v0.11.0) を非公開リポジトリの最新版として配布した。タグは [`c7680a6`](https://github.com/lero003/suimyaku/commit/c7680a6f3fe6b1907c38fd040a7fb70ec34c0950) を指す。公開前に通常・試験用のGo vetも通過した。
 
 - [配布検証スクリプト](../scripts/verify-release.py)でDMGと `SHA256SUMS` をダウンロードし直し、両方が手元の配布物とバイト単位で一致した。DMG内の `Applications` は `/Applications` を指す。
 - DMG、本体、ヘルパー、GoワーカーのDeveloper ID署名とアプリの権限を確認した。DMGと本体の公証チケットは有効で、Gatekeeperはいずれも `Notarized Developer ID` として許可した。
-- 本体とヘルパーは0.11.0（ビルド25）。ワーカーはタグと同じコミットで `vcs.modified=false`。本体のMIT許諾文と改変済みエンジンのソースZIPはタグから照合し、Goと依存46件のライセンス表示を確認した。
+- 本体とヘルパーは0.11.0（ビルド25）。配布時にワーカーのコミットと当時のタグが一致し、`vcs.modified=false` だった。本体のMIT許諾文と改変済みエンジンのソースZIPはタグから照合し、Goと依存46件のライセンス表示を確認した。
 
 ```text
 a81980d4465dac40f1a1f8026f7ed72f5f4d2fe7557c6c58efebe4fb3883bec7  Suimyaku-0.11.0-macOS-arm64.dmg

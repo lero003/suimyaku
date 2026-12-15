@@ -94,6 +94,7 @@ $(MAIN): Makefile $(SWIFT_HEADER) $(SWIFT)
 
 test:
 	python3 -B tests/test_observe.py
+	python3 -B tests/test_release_revision.py
 	python3 -B scripts/benchmark/test_split.py
 	python3 scripts/worker-go.py "$(GO)" test -tags nowebtorrent ./...
 	python3 scripts/worker-go.py "$(GO)" test -tags "nowebtorrent suimyaku_probe" ./...
